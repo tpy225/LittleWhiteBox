@@ -53,7 +53,18 @@ ${imageModelName} 不接收用户自定义的整图负向提示词：用户预�
 `;
 }
 
-export function buildScenePlannerSystemPrompt({ opening = '', guide = '', sceneRules = '', profile } = {}) {
+/** Built-in creative brief for the bonus image; count rules live in the limits line. */
+export function buildEasterEggSection() {
+    return `## 彩蛋图
+images 的最后一项是随本次出图附赠的彩蛋，与正文插图分开对待：
+- 它是对正文的轻松再演绎，不是剧情补充；画面本身须是独立完整的一张图，并保留背景 tag 作点缀。
+- 气质与正文统一，但基调更松弛：诙谐反差、可爱夸张、轻微擦边暧昧均可，二选一即可，不堆叠。
+- 题材思路（择一）：关系或性格对调的另一种可能、Q版夸张化、拟兽化、条漫式分格、严肃角色的日常脱线，或自行发挥。
+- 反差感优先：让角色做平时不会做的事，依赖其既有可辨识特征（发色、眼睛、标志物）保证认得出；多角色时各自独立成组，不融合特征。
+- 风格标签明确写出（如 Q 版/条漫类对应 tag），动作选互动性强的（追逐、戳弄、拽尾巴、叠坐之类）；避免空泛的赞美词，避免写实照片系的美式夸张变形。`;
+}
+
+export function buildScenePlannerSystemPrompt({ opening = '', guide = '', sceneRules = '', easterEgg = false, profile } = {}) {
     const effective = normalizeScenePlannerProfile(profile);
     const guideText = String(guide || '').trim();
     const rulesText = String(sceneRules || '').trim();
@@ -62,6 +73,7 @@ export function buildScenePlannerSystemPrompt({ opening = '', guide = '', sceneR
         buildScenePlannerFrameText(effective),
         guideText ? `## ${effective.imageModelName} Tag 指南\n\n${guideText}` : '',
         rulesText ? `## 场景规则\n\n${rulesText}` : '',
+        easterEgg ? buildEasterEggSection() : '',
     ]);
 }
 

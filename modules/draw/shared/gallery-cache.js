@@ -841,6 +841,7 @@ export async function storePreview(opts) {
         vibeNames = '',
         continuityChars = null,
         swipeIndex = null,
+        easterEgg = false,
     } = opts;
     const database = await openDB();
     const ctx = getContext();
@@ -917,6 +918,7 @@ export async function storePreview(opts) {
                     vibeNames: String(vibeNames || ''),
                     continuityChars: Array.isArray(continuityChars) ? continuityChars : null,
                     swipeIndex: Number.isFinite(Number(swipeIndex)) ? Number(swipeIndex) : null,
+                    easterEgg: easterEgg === true,
                     timestamp: Date.now()
                 });
             };

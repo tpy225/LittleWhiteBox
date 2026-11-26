@@ -530,6 +530,7 @@ test('prepared scene planner input is serializable and executes without browser 
         'centerMode',
         'effectiveMaxCharactersPerImage',
         'effectiveMaxImages',
+        'easterEgg',
         'maxPlanImages',
         'sceneSource',
     ]);
@@ -554,4 +555,49 @@ test('prepared scene planner input is serializable and executes without browser 
     });
     assert.equal(tasks.length, 1);
     assert.equal(tasks[0].scene, 'opening door, indoor');
+});
+
+test('easter egg planning adds one bonus image and injects the brief into system prompt and limits', async () => {
+    const task = await buildScenePlannerTask({
+        messageText: '雨声停了。阿璃推开门，抱住了旅人。',
+        maxImages: 2,
+        promptDefaults: NOVEL_SCENE_PROMPTS,
+        expansionOptions: NOOP_EXPANSION_OPTIONS,
+        easterEgg: true,
+    });
+    assertSingleUserTask(task);
+    const userTask = task.messages[0].content;
+    assert.match(userTask, /images 必须恰好包含 3 项（正文插图 2 张 \+ 彩蛋 1 张，彩蛋固定为数组最后一项）/);
+    assert.match(task.systemPrompt, /## 彩蛋图/);
+    assert.equal(countOccurrences(task.systemPrompt, '## 彩蛋图'), 1);
+    const images = task.tools[0].function.parameters.properties.images;
+    assert.equal(images.minItems, 3);
+    assert.equal(images.maxItems, 3);
+    assert.match(images.description, /彩蛋/);
+});
+
+test('easter egg stays out of the request when the toggle is off', async () => {
+    const task = await buildScenePlannerTask({
+        messageText: '雨声停了。阿璃推开门，抱住了旅人。',
+        maxImages: 2,
+        promptDefaults: NOVEL_SCENE_PROMPTS,
+        expansionOptions: NOOP_EXPANSION_OPTIONS,
+    });
+    assert.equal(task.messages[0].content.includes('彩蛋'), false);
+    assert.equal(task.systemPrompt.includes('彩蛋图'), false);
+    assert.equal(task.tools[0].function.parameters.properties.images.description.includes('彩蛋'), false);
+});
+
+test('easter egg occupies the capacity budget and still rejects an oversized batch', async () => {
+    await assert.rejects(prepareScenePlannerInput({
+        messageText: '一。'.repeat(21),
+        maxImages: 20,
+        maxPlanImages: 20,
+        easterEgg: true,
+        promptDefaults: NOVEL_SCENE_PROMPTS,
+        expansionOptions: NOOP_EXPANSION_OPTIONS,
+        agentOptions: {
+            providerConfig: { provider: 'openai-compatible', model: 'test', apiKey: 'secret' },
+        },
+    }), error => error?.code === 'IMAGE_LIMIT_EXCEEDED');
 });

@@ -3800,6 +3800,7 @@ async function buildComfyScenePlannerOptions({
             promptDefaults: DEFAULT_PROMPT_CONFIG,
             worldbookEntries,
             maxImages: preset.maxImages || 0,
+            easterEgg: sharedDrawSettings.easterEggEnabled === true,
             maxCharactersPerImage: preset.maxCharactersPerImage || 0,
             plannerProfile: COMFY_PLANNER_PROFILE,
             onDiagnosticUpdate: diagnostic => onStateChange?.('llm', toScenePlannerProgress(diagnostic)),

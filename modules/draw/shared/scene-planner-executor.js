@@ -61,6 +61,7 @@ export async function executePreparedScenePlanner(prepared, options = {}) {
                 maxPlanImages: validationContext.maxPlanImages,
                 maxCharactersPerImage: validationContext.effectiveMaxCharactersPerImage,
                 centerMode: validationContext.centerMode,
+                easterEgg: validationContext.easterEgg === true,
                 presetName: providerConfig.currentPresetName,
                 provider: providerConfig.provider,
                 model: providerConfig.model,

@@ -22,6 +22,7 @@ export function prepareImageInput(provider, tasks, recipe) {
         positive: novel ? promptData.scene : promptData.positive,
         characterPrompts: promptData.characterPrompts,
         negativePrompt: novel ? promptData.negativePrompt : promptData.negative,
+        easterEgg: task.kind === 'easter_egg',
     }));
     return { compiledBatch, requests, metadata };
 }

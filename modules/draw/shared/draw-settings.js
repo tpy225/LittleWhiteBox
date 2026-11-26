@@ -20,6 +20,8 @@ const DEFAULT_SHARED_DRAW_SETTINGS = {
     imageTitleMode: DEFAULT_IMAGE_TITLE_MODE,
     // 要求出图数（全局，不跟随预设）；0 = 不指定
     maxImages: 2,
+    // 彩蛋图：在正文张数之外额外规划一张轻松向的赠图（不计入正文张数）
+    easterEggEnabled: false,
     characterTags: [],
     characterGroups: [],
     characterGroupPresets: [],
@@ -149,6 +151,7 @@ export function normalizeSharedDrawSettings(saved = {}) {
         maxImages: Number.isFinite(Number(source.maxImages))
             ? Math.max(0, Math.min(20, Math.floor(Number(source.maxImages))))
             : DEFAULT_SHARED_DRAW_SETTINGS.maxImages,
+        easterEggEnabled: source.easterEggEnabled === true,
         characterTags,
         characterGroups,
         characterGroupPresets,

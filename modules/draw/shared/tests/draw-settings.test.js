@@ -136,3 +136,10 @@ test('api presets and selected id pass through the NovelAI provider whitelist ac
     assert.deepEqual(sharedSave.apiPresets, apiPresets);
     assert.equal(sharedSave.selectedApiPresetId, 'custom-1');
 });
+
+test('easter egg toggle defaults to off and only accepts an explicit boolean true', () => {
+    assert.equal(normalizeSharedDrawSettings({}).easterEggEnabled, false);
+    assert.equal(normalizeSharedDrawSettings({ easterEggEnabled: true }).easterEggEnabled, true);
+    assert.equal(normalizeSharedDrawSettings({ easterEggEnabled: 'yes' }).easterEggEnabled, false);
+    assert.equal(normalizeSharedDrawSettings({ easterEggEnabled: 1 }).easterEggEnabled, false);
+});

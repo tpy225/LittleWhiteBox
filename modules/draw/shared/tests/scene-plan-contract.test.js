@@ -538,3 +538,39 @@ test('scene planner reports prompt expansion failures as their own category', ()
         ScenePlannerErrorCategory.PROMPT,
     );
 });
+
+test('easter egg marking pins the last submitted image and leaves normal plans untouched', () => {
+    const images = [
+        { index: 1, insert_after: 1, scene: 'sfw, solo', title: '门后的第一眼', characters: [] },
+        { index: 2, insert_after: 1, scene: 'sfw, solo', title: '门后的第二眼', characters: [] },
+    ];
+    const options = { ...parseOptions, maxImages: 2 };
+
+    const withoutEgg = parseSubmittedScenePlan(buildResult(buildParameters({ images })), options);
+    assert.deepEqual(withoutEgg.tasks.map(task => task.kind ?? ''), ['', '']);
+
+    const withEgg = parseSubmittedScenePlan(buildResult(buildParameters({ images })), { ...options, easterEgg: true });
+    assert.deepEqual(withEgg.tasks.map(task => task.kind ?? ''), ['', 'easter_egg']);
+    // 只打标不改内容：正文图与彩蛋的 title、placement 保持原样
+    assert.equal(withEgg.tasks[0].title, '门后的第一眼');
+    assert.equal(withEgg.tasks[1].title, '门后的第二眼');
+    assert.deepEqual(withEgg.tasks[0].placement, withoutEgg.tasks[0].placement);
+});
+
+test('a single-image plan with easter egg marks that one image as the egg', () => {
+    const parsed = parseSubmittedScenePlan(
+        buildResult(buildParameters({ images: [
+            { index: 1, insert_after: 1, scene: 'sfw, solo', title: '唯一的彩蛋', characters: [] },
+        ] })),
+        { ...parseOptions, maxImages: 1, easterEgg: true },
+    );
+    assert.equal(parsed.tasks.length, 1);
+    assert.equal(parsed.tasks[0].kind, 'easter_egg');
+});
+
+test('easter egg tool note is appended only when enabled', () => {
+    const base = createSubmitScenePlanTool({ maxImages: 2 });
+    const egg = createSubmitScenePlanTool({ maxImages: 2, easterEgg: true });
+    assert.equal(base.function.parameters.properties.images.description.includes('彩蛋'), false);
+    assert.equal(egg.function.parameters.properties.images.description.includes('彩蛋'), true);
+});

@@ -1319,6 +1319,7 @@ function getRuntimeSettings() {
         messageFilterRules: sharedSettings.messageFilterRules,
         imageTitleMode: sharedSettings.imageTitleMode,
         maxImages: sharedSettings.maxImages,
+        easterEggEnabled: sharedSettings.easterEggEnabled,
     };
 }
 
@@ -3025,6 +3026,7 @@ async function buildNovelScenePlannerOptions({
         promptDefaults: DEFAULT_PROMPT_CONFIG,
         worldbookEntries,
         maxImages: settings.maxImages || 0,
+        easterEgg: settings.easterEggEnabled === true,
         maxCharactersPerImage: preset.maxCharactersPerImage || 0,
         absoluteMaxCharactersPerImage: capability.maxCharactersPerImage,
         modelGuide: getEffectiveNovelModelGuide(model, customPrompts),
@@ -3598,6 +3600,7 @@ async function _doSendInitData() {
             imageTitleMode: getSharedDrawSettings().imageTitleMode,
             autoGenerateImages: getSharedDrawSettings().autoGenerateImages !== false,
             maxImages: getSharedDrawSettings().maxImages,
+            easterEggEnabled: getSharedDrawSettings().easterEggEnabled === true,
             saveAsJpeg: getSharedDrawSettings().saveAsJpeg === true,
             jpegQuality: getSharedDrawSettings().jpegQuality,
             autoSaveImages: getSharedDrawSettings().autoSaveImages === true,
@@ -4148,6 +4151,19 @@ async function handleFrameMessage(event) {
                 if (iframe) postToIframe(iframe, { type: 'STATE_PATCH', patch: { maxImages: nextMax } }, 'LittleWhiteBox-NovelDraw');
             }
             postStatus(ok ? 'success' : 'error', ok ? '已保存要求出图数' : '保存失败', 'api');
+            break;
+        }
+
+        case 'SAVE_EASTER_EGG': {
+            const nextEnabled = data.easterEggEnabled === true;
+            const ok = await updateSharedDrawSettingsPersistent((settings) => {
+                settings.easterEggEnabled = nextEnabled;
+            }, '已保存', { notify: false, silent: false });
+            if (ok) {
+                const iframe = document.getElementById('xiaobaix-novel-draw-iframe');
+                if (iframe) postToIframe(iframe, { type: 'STATE_PATCH', patch: { easterEggEnabled: nextEnabled } }, 'LittleWhiteBox-NovelDraw');
+            }
+            postStatus(ok ? 'success' : 'error', ok ? (nextEnabled ? '已开启彩蛋图' : '已关闭彩蛋图') : '保存失败', 'api');
             break;
         }
 
