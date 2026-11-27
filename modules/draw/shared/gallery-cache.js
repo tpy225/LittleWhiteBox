@@ -26,6 +26,8 @@ const CACHE_SYNC_CHANNEL_NAME = 'xb_novel_draw_preview_changes';
 
 let db = null;
 let dbOpening = null;
+// 旧版扩展可能已把同一个库升到更高版本；此时按现有版本降级打开，避免预览整批渲染失败。
+let dbOpenFallback = false;
 let galleryOverlayCreated = false;
 let currentGalleryData = null;
 
@@ -604,7 +606,7 @@ function isDbValid() {
 export async function openDB() {
     if (dbOpening) return dbOpening;
 
-    if (isDbValid() && db.objectStoreNames.contains(DB_SELECTIONS_STORE)) {
+    if (isDbValid() && (dbOpenFallback || db.objectStoreNames.contains(DB_SELECTIONS_STORE))) {
         return db;
     }
 
@@ -614,20 +616,35 @@ export async function openDB() {
     }
 
     dbOpening = new Promise((resolve, reject) => {
-        const request = indexedDB.open(DB_NAME, DB_VERSION);
-
-        request.onerror = () => {
-            dbOpening = null;
-            reject(request.error);
-        };
-
-        request.onsuccess = () => {
-            db = request.result;
+        const adopt = (database) => {
+            db = database;
             db.onclose = () => { db = null; };
             db.onversionchange = () => { db.close(); db = null; };
             dbOpening = null;
             resolve(db);
         };
+        const request = indexedDB.open(DB_NAME, DB_VERSION);
+
+        request.onerror = () => {
+            // VersionError：库已被更高版本的扩展升级过，用不带版本号的方式打开当前库，
+            // 至少让已有预览可读，而不是让所有图位渲染失败。
+            if (request.error?.name === 'VersionError') {
+                const fallback = indexedDB.open(DB_NAME);
+                fallback.onerror = () => {
+                    dbOpening = null;
+                    reject(fallback.error);
+                };
+                fallback.onsuccess = () => {
+                    dbOpenFallback = true;
+                    adopt(fallback.result);
+                };
+                return;
+            }
+            dbOpening = null;
+            reject(request.error);
+        };
+
+        request.onsuccess = () => adopt(request.result);
 
         request.onupgradeneeded = (e) => {
             const database = e.target.result;
