@@ -159,6 +159,7 @@ import { createSceneSource, normalizeMessageSceneSourceText } from "../../shared
 import { createDrawImageSlotRegex, stripDrawImageSlots } from "../../shared/image-marker-syntax.js";
 import { ScenePlacementError, assertSceneSourceUnchanged } from "../../shared/scene-placement.js";
 import { submitPreparedChatImages, registerPreparedImageProvider } from "../../shared/prepared-chat-images.js";
+import { EASTER_EGG_TASK_KIND } from "../../shared/scene-plan-contract.js";
 import { prepareImageInput } from '../../shared/prepared-image-input.js';
 import { acquireFloorImageJob, getFloorImageJob, getFloorImageJobs, getFloorImagePhase, getFloorImageState, releaseFloorImageJob, observeFloorImageJob, failFloorImageJob, clearFloorImageJobs, resolveFloorImageJobTarget, rebaseFloorImageJobsAfterSwipeDeletion } from '../../shared/floor-image-job.js';
 import { createImageRequestAttempt, imageHttpFailure, withImageRequestOutcome, ImageRequestOutcome } from '../../shared/image-request-outcome.js';
@@ -3256,7 +3257,9 @@ async function runPreparedNovelSlots(input) {
         // 失败/被丢弃的计划不进锚点
         const metadata = prepared.metadata.map((data, index) => ({
             ...data,
-            continuityChars: Array.isArray(tasks[index]?.chars) ? tasks[index].chars : [],
+            continuityChars: tasks[index]?.kind === EASTER_EGG_TASK_KIND || !Array.isArray(tasks[index]?.chars)
+                ? []
+                : tasks[index].chars,
         }));
         job.phase = 'gen';
         const monitorGeneration = backendJobMonitors.captureGeneration();

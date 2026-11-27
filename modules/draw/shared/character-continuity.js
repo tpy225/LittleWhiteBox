@@ -13,6 +13,7 @@
  * - 纯数据 + 纯函数，图片记录由宿主查询后注入，便于单测与后台任务复用。
  */
 import { isGenericCharacterName } from './generic-char-name.js';
+import { EASTER_EGG_TASK_KIND } from './scene-plan-contract.js';
 
 const CONTINUITY_VERSION = 1;
 const MAX_ENTRIES = 40;
@@ -111,6 +112,8 @@ export function mergePlanIntoContinuity(entries, tasks, { knownNames = [], now =
     const timestamp = Number.isFinite(Number(now)) ? Number(now) : Date.now();
 
     for (const task of Array.isArray(tasks) ? tasks : []) {
+        // 彩蛋是番外，服装/场景不构成正文连续性事实，不能写进锚点。
+        if (task?.kind === EASTER_EGG_TASK_KIND) continue;
         for (const char of Array.isArray(task?.chars) ? task.chars : []) {
             const name = String(char?.name || '').trim();
             if (!name || isGenericCharacterName(name)) continue;

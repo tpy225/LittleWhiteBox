@@ -9,6 +9,7 @@ import { isSceneSlotAlive } from './scene-placement.js';
 import { saveChatAndConfirm, withConfirmableChatMutation } from './confirmable-chat-save.js';
 import { findImageJobDeliverySlot } from './image-job-delivery-target.js';
 import { DRAW_SLOT_COPY, hasPreviewImage } from './image-record.js';
+import { EASTER_EGG_TASK_KIND } from './scene-plan-contract.js';
 
 const redraws = new Map();
 
@@ -63,6 +64,8 @@ async function redraw(provider, container) {
         if (!tags?.trim()) throw new Error(DRAW_SLOT_COPY.emptyTags);
         return await generatePreparedChatImages(provider, { ctx, message, messageId, sourceText, swipeIndex,
             tasks: [{ scene: tags, title: record?.title ?? container.dataset.title ?? '',
+                // 重绘要保留彩蛋身份，否则 Q 版注入与负向剔除都会失效
+                kind: record?.easterEgg === true ? EASTER_EGG_TASK_KIND : undefined,
                 characterPrompts: record?.characterPrompts ?? [],
                 // 供应商侧成功后回写画面记忆（上镜锚点）需要规划时的原始角色快照
                 chars: Array.isArray(record?.continuityChars) ? record.continuityChars : [],
