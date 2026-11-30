@@ -678,6 +678,10 @@ async function toggleAllFeatures(enabled) {
             if (isXiaobaixEnabled && !document.getElementById('xb-worldbook'))
                 document.head.appendChild(Object.assign(document.createElement('script'), { id: 'xb-worldbook', type: 'module', src: `${extensionFolderPath}/bridges/worldbook-bridge.js` }));
         } catch (e) { }
+        try {
+            if (isXiaobaixEnabled && !document.getElementById('xb-drawbridge'))
+                document.head.appendChild(Object.assign(document.createElement('script'), { id: 'xb-drawbridge', type: 'module', src: `${extensionFolderPath}/bridges/draw-bridge.js` }));
+        } catch (e) { }
         if (extension_settings[EXT_ID].storySummary?.enabled) {
             $(document).trigger(STORY_SUMMARY_TOGGLE_EVENT, [true]);
         }
@@ -1130,6 +1134,11 @@ jQuery(async () => {
         try {
             if (isXiaobaixEnabled && !document.getElementById('xb-contextbridge'))
                 document.head.appendChild(Object.assign(document.createElement('script'), { id: 'xb-contextbridge', type: 'module', src: `${extensionFolderPath}/bridges/context-bridge.js` }));
+        } catch (e) { }
+
+        try {
+            if (isXiaobaixEnabled && !document.getElementById('xb-drawbridge'))
+                document.head.appendChild(Object.assign(document.createElement('script'), { id: 'xb-drawbridge', type: 'module', src: `${extensionFolderPath}/bridges/draw-bridge.js` }));
         } catch (e) { }
 
         if (isXiaobaixEnabled) {
