@@ -269,10 +269,15 @@ export function compile(scenePlan, generationRecipe) {
         throw new TypeError('NovelAI generationRecipe.continuityEnabled 必须是布尔值');
     }
     const artifacts = tasks.map((task) => {
-        const promptData = compileNovelPromptForTask(task, recipe);
+        // 彩蛋专用预设：按任务 kind 匹配覆盖（彩蛋恒为单张，不依赖位置），
+        // 其余任务沿用批次级 recipe，行为与旧版完全一致。
+        const override = task?.kind === EASTER_EGG_TASK_KIND ? recipe.easterEggOverride || null : null;
+        const taskRecipe = override ? { ...recipe, ...override } : recipe;
+        const promptData = compileNovelPromptForTask(task, taskRecipe);
         return {
             task,
             promptData,
+            taskRecipe,
             tags: task?.scene || '',
             providerMetadata: {
                 autoLearnCharacters: recipe.autoLearnEnabled && Array.isArray(task?.chars)
@@ -291,13 +296,13 @@ export function compile(scenePlan, generationRecipe) {
         provider: 'novelai',
         context: { key: String(recipe.apiKey || ''), insecure: recipe.insecureTLS === true },
         delay: { min: minDelay, max: maxDelay },
-        items: artifacts.map(({ task, promptData }, index) => {
+        items: artifacts.map(({ task, promptData, taskRecipe }, index) => {
             const prepared = compileNovelImageRequest({
                 ...promptData,
                 orientation: task.orientation,
-                params: recipe.params,
-                vibeReferences: recipe.vibeReferences,
-            }, recipe, normalizeSeed(recipe.seeds[index], index));
+                params: taskRecipe.params,
+                vibeReferences: taskRecipe.vibeReferences,
+            }, taskRecipe, normalizeSeed(recipe.seeds[index], index));
             return {
                 request: {
                     transport: prepared.transport,

@@ -1321,6 +1321,7 @@ function getRuntimeSettings() {
         imageTitleMode: sharedSettings.imageTitleMode,
         maxImages: sharedSettings.maxImages,
         easterEggEnabled: sharedSettings.easterEggEnabled,
+        easterEggParamsPresetId: sharedSettings.easterEggParamsPresetId,
     };
 }
 
@@ -1931,6 +1932,65 @@ function createNovelRequestSeed(params = {}) {
         return rawSeed;
     }
     return Math.floor(Math.random() * (MAX_SEED + 1));
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 彩蛋专用画师串预设：彩蛋任务（kind = easter_egg）改用该预设的画师串/参数/Vibe
+// ═══════════════════════════════════════════════════════════════════════════
+
+function resolveEasterEggPreset(settings) {
+    const id = String(settings.easterEggParamsPresetId || '').trim();
+    if (!id) return null;
+    return (settings.paramsPresets || []).find(p => p.id === id) || null;
+}
+
+// 返回彩蛋任务的专用预设覆盖（按任务 kind 匹配，不依赖位置，后端 Draw Run 同样生效）；
+// 未配置专用预设 / 与正文同预设时返回空壳。tasks 缺省时（如后端模式规划前）仍返回覆盖块，
+// 供规划完成后由编译层按 kind 命中；eggIndex 仅用于前端种子定位。
+// skipVibes 对应手动槽位模式：与正文预设一样延迟到逐张生成时再取 Vibe。
+async function buildEasterEggTaskOverrides({ settings, tasks = null, preset, signal, skipVibes = false }) {
+    const empty = { eggIndex: -1, eggOverride: null, eggPreset: null, eggVibeNames: '', eggSeed: null };
+    const eggIndex = Array.isArray(tasks)
+        ? tasks.findIndex(task => task?.kind === EASTER_EGG_TASK_KIND)
+        : -1;
+    const eggPreset = resolveEasterEggPreset(settings);
+    if (!eggPreset || eggPreset.id === preset?.id) return empty;
+
+    const eggVibeReferences = skipVibes
+        ? []
+        : await ensurePresetVibeReady(settings, eggPreset, { signal });
+    // 尺寸跟随逻辑与正文一致：悬浮窗显式选择优先，否则用彩蛋预设自身的尺寸模式
+    const globalSizeOverride = String(settings.overrideSize || 'default');
+    return {
+        eggIndex,
+        eggPreset,
+        eggVibeNames: eggVibeReferences.map(v => v.name).filter(Boolean).join('、'),
+        eggSeed: (() => {
+            const raw = Number(eggPreset.params?.seed);
+            return Number.isInteger(raw) && raw >= 0 ? raw : null;
+        })(),
+        eggOverride: {
+            positivePrefix: eggPreset.positivePrefix || '',
+            negativePrefix: eggPreset.negativePrefix || '',
+            params: { ...DEFAULT_PARAMS_PRESET.params, ...(eggPreset.params || {}) },
+            vibeReferences: eggVibeReferences,
+            overrideSize: globalSizeOverride !== 'default'
+                ? globalSizeOverride
+                : (eggPreset.overrideSize === 'auto' ? 'auto' : 'default'),
+        },
+    };
+}
+
+// 把彩蛋覆盖写进 recipe：kind 匹配的覆盖块 + 独立种子（彩蛋预设固定种子时用它，否则随机）
+function applyEasterEggOverridesToRecipe(recipe, eggExtras) {
+    if (!recipe || eggExtras.eggIndex < 0 || !eggExtras.eggOverride) return recipe;
+    recipe.easterEggOverride = eggExtras.eggOverride;
+    if (Array.isArray(recipe.seeds) && eggExtras.eggIndex < recipe.seeds.length) {
+        recipe.seeds[eggExtras.eggIndex] = eggExtras.eggSeed != null
+            ? eggExtras.eggSeed
+            : Math.floor(Math.random() * (MAX_SEED + 1));
+    }
+    return recipe;
 }
 
 export function createNovelGenerationRecipe({
@@ -3109,18 +3169,21 @@ async function generateImagesFromText(options = {}) {
 
         const vibeReferences = await ensurePresetVibeReady(settings, preset, { signal });
         const vibeNamesForStore = vibeReferences.map(v => v.name).filter(Boolean).join('、');
+        const eggExtras = await buildEasterEggTaskOverrides({ settings, tasks, preset, signal });
         const compiledBatch = compileNovelScenePlan(
             tasks,
-            createNovelGenerationRecipe({
+            applyEasterEggOverridesToRecipe(createNovelGenerationRecipe({
                 settings,
                 preset,
                 itemCount: tasks.length,
                 resolveForBackend: settings.sendMode === 'backend',
                 vibeReferences,
-            }),
+            }), eggExtras),
         );
         const batchItems = compiledBatch.artifacts.map(({ task, promptData }) => {
             const { scene, characterPrompts, negativePrompt } = promptData;
+            const isEgg = task?.kind === EASTER_EGG_TASK_KIND && eggExtras.eggPreset;
+            const itemPreset = isEgg ? eggExtras.eggPreset : preset;
             return {
                 task,
                 slotId: generateSlotId(),
@@ -3129,11 +3192,14 @@ async function generateImagesFromText(options = {}) {
                 tagsForStore: task.scene || '',
                 titleForStore: task.title || '',
                 negativePrompt,
+                presetId: itemPreset.id,
+                presetName: itemPreset.name,
+                vibeNames: isEgg ? eggExtras.eggVibeNames : vibeNamesForStore,
                 request: {
                     scene,
                     characterPrompts,
                     negativePrompt,
-                    params: preset.params || {},
+                    params: itemPreset.params || {},
                 },
             };
         });
@@ -3159,9 +3225,9 @@ async function generateImagesFromText(options = {}) {
                     positive: item.scene,
                     characterPrompts: item.characterPrompts,
                     negativePrompt: item.negativePrompt,
-                    presetId: preset.id,
-                    presetName: preset.name,
-                    vibeNames: vibeNamesForStore,
+                    presetId: item.presetId,
+                    presetName: item.presetName,
+                    vibeNames: item.vibeNames,
                 });
                 await setSlotSelection(item.slotId, imgId);
                 // 开了「自动保存新生成的图片」就在送达后存进酒馆；后台执行，不阻塞出图
@@ -3196,9 +3262,9 @@ async function generateImagesFromText(options = {}) {
                     errorMessage: errorType.desc,
                     characterPrompts: item.characterPrompts,
                     negativePrompt: item.negativePrompt,
-                    presetId: preset.id,
-                    presetName: preset.name,
-                    vibeNames: vibeNamesForStore,
+                    presetId: item.presetId,
+                    presetName: item.presetName,
+                    vibeNames: item.vibeNames,
                 });
                 images[index] = {
                     slotId: item.slotId,
@@ -3243,13 +3309,17 @@ async function runPreparedNovelSlots(input) {
             signal: job.controller.signal,
         });
         const vibeNames = vibeReferences.map(v => v.name).filter(Boolean).join('、');
-        const recipe = createNovelGenerationRecipe({
+        const eggExtras = await buildEasterEggTaskOverrides({
+            settings, tasks, preset, skipVibes: input.manual === true,
+            signal: job.controller.signal,
+        });
+        const recipe = applyEasterEggOverridesToRecipe(createNovelGenerationRecipe({
             settings,
             preset,
             itemCount: tasks.length,
             vibeReferences,
             resolveForBackend: resolveNovelImageTransport(settings) !== 'frontend',
-        });
+        }), eggExtras);
         const prepared = prepareImageInput('novelai', tasks, recipe);
         const compiledBatch = prepared.compiledBatch;
         const requests = prepared.requests;
@@ -3260,6 +3330,11 @@ async function runPreparedNovelSlots(input) {
             continuityChars: tasks[index]?.kind === EASTER_EGG_TASK_KIND || !Array.isArray(tasks[index]?.chars)
                 ? []
                 : tasks[index].chars,
+            ...(index === eggExtras.eggIndex && eggExtras.eggPreset ? {
+                presetId: eggExtras.eggPreset.id,
+                presetName: eggExtras.eggPreset.name,
+                vibeNames: eggExtras.eggVibeNames,
+            } : {}),
         }));
         job.phase = 'gen';
         const monitorGeneration = backendJobMonitors.captureGeneration();
@@ -3334,6 +3409,8 @@ async function generateAndInsertImages({
             job.phase = 'submitting';
             // Vibe 编码在浏览器侧完成（/ai/encode-vibe 直连），编码结果随 recipe 一起提交给后端
             const vibeReferences = await ensurePresetVibeReady(settings, preset, { signal });
+            // 彩蛋专用预设的 Vibe 同样在提交前备好；覆盖块随 recipe 提交，后端编译层按 kind 命中
+            const eggExtras = await buildEasterEggTaskOverrides({ settings, preset, signal });
             return await submitProviderDrawRun({
                 ctx,
                 message,
@@ -3355,13 +3432,13 @@ async function generateAndInsertImages({
                         maxPlanImages,
                     });
                 },
-                createGenerationRecipe: prepared => createNovelGenerationRecipe({
+                createGenerationRecipe: prepared => applyEasterEggOverridesToRecipe(createNovelGenerationRecipe({
                     settings,
                     preset,
                     itemCount: prepared.planner.validationContext.maxPlanImages,
                     resolveForBackend: true,
                     vibeReferences,
-                }),
+                }), eggExtras),
                 automatic,
                 getCurrentContext: getContext,
                 syncActiveSwipe: syncMesToSwipe,
@@ -3739,6 +3816,7 @@ async function _doSendInitData() {
             autoGenerateImages: getSharedDrawSettings().autoGenerateImages !== false,
             maxImages: getSharedDrawSettings().maxImages,
             easterEggEnabled: getSharedDrawSettings().easterEggEnabled === true,
+            easterEggParamsPresetId: getSharedDrawSettings().easterEggParamsPresetId || null,
             saveAsJpeg: getSharedDrawSettings().saveAsJpeg === true,
             jpegQuality: getSharedDrawSettings().jpegQuality,
             autoSaveImages: getSharedDrawSettings().autoSaveImages === true,
@@ -4302,6 +4380,20 @@ async function handleFrameMessage(event) {
                 if (iframe) postToIframe(iframe, { type: 'STATE_PATCH', patch: { easterEggEnabled: nextEnabled } }, 'LittleWhiteBox-NovelDraw');
             }
             postStatus(ok ? 'success' : 'error', ok ? (nextEnabled ? '已开启彩蛋图' : '已关闭彩蛋图') : '保存失败', 'api');
+            break;
+        }
+
+        case 'SAVE_EASTER_EGG_PRESET': {
+            const rawId = data.easterEggParamsPresetId;
+            const nextId = rawId == null || String(rawId).trim() === '' ? null : String(rawId);
+            const ok = await updateSharedDrawSettingsPersistent((settings) => {
+                settings.easterEggParamsPresetId = nextId;
+            }, '已保存', { notify: false, silent: false });
+            if (ok) {
+                const iframe = document.getElementById('xiaobaix-novel-draw-iframe');
+                if (iframe) postToIframe(iframe, { type: 'STATE_PATCH', patch: { easterEggParamsPresetId: nextId } }, 'LittleWhiteBox-NovelDraw');
+            }
+            postStatus(ok ? 'success' : 'error', ok ? '已保存彩蛋画师串预设' : '保存失败', 'api');
             break;
         }
 

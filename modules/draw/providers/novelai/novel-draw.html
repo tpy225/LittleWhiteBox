@@ -1535,6 +1535,15 @@ button.nd-vibe-badge:disabled { cursor: default; }
                             <label class="form-label" for="nd_easter_egg" style="margin:0;">彩蛋图（正文之外额外赠送一张，标题栏带「彩蛋」徽章）</label>
                         </div>
                     </div>
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label class="form-label">彩蛋画师串预设</label>
+                            <select id="nd_easter_egg_preset" class="input">
+                                <option value="">跟随正文当前预设</option>
+                            </select>
+                            <p class="form-hint">彩蛋图单独使用的画师串预设（画师串、模型、参数、Vibe 均跟随该预设）；留空则与正文一致。</p>
+                        </div>
+                    </div>
                 </div>
 
                 <div class="card">
@@ -2173,6 +2182,7 @@ let state = {
     autoGenerateImages: true,
     maxImages: 2,
     easterEggEnabled: false,
+    easterEggParamsPresetId: null,
 };
 
 let gallerySummary = {};
@@ -4073,6 +4083,11 @@ function applyStateToUI() {
         $('nd_auto_generate_images').checked = state.autoGenerateImages !== false;
         $('nd_max_images').value = Math.max(0, Math.min(20, Math.floor(Number(state.maxImages) || 0)));
         if ($('nd_easter_egg')) $('nd_easter_egg').checked = state.easterEggEnabled === true;
+        if ($('nd_easter_egg_preset')) {
+            $('nd_easter_egg_preset').innerHTML = '<option value="">跟随正文当前预设</option>'
+                + (state.paramsPresets || []).map(p => `<option value="${p.id}">${escapeHtml(p.name || p.id)}</option>`).join('');
+            $('nd_easter_egg_preset').value = state.easterEggParamsPresetId || '';
+        }
         $('nd_cache_count').textContent = state.cacheStats?.count || 0;
         $('nd_cache_size').textContent = (state.cacheStats?.sizeMB || 0) + ' MB';
 
@@ -5362,6 +5377,10 @@ window.addEventListener('message', event => {
                     state.easterEggEnabled = patch.easterEggEnabled === true;
                     if ($('nd_easter_egg')) $('nd_easter_egg').checked = state.easterEggEnabled;
                 }
+                if (patch.easterEggParamsPresetId !== undefined) {
+                    state.easterEggParamsPresetId = patch.easterEggParamsPresetId || null;
+                    if ($('nd_easter_egg_preset')) $('nd_easter_egg_preset').value = state.easterEggParamsPresetId || '';
+                }
             } finally {
                 suppressChangeEvents = false;
             }
@@ -5769,6 +5788,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const enabled = $('nd_easter_egg').checked;
         state.easterEggEnabled = enabled;
         postToParent({ type: 'SAVE_EASTER_EGG', easterEggEnabled: enabled });
+    });
+
+    $('nd_easter_egg_preset').addEventListener('change', () => {
+        if (suppressChangeEvents) return;
+        const id = $('nd_easter_egg_preset').value || '';
+        state.easterEggParamsPresetId = id || null;
+        postToParent({ type: 'SAVE_EASTER_EGG_PRESET', easterEggParamsPresetId: id || null });
     });
 
     $('nd_test_api').addEventListener('click', () => postToParent({

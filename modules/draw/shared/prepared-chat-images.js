@@ -78,8 +78,9 @@ export async function submitPreparedChatImages({ ctx, message, messageId, source
     const plannedText = nativeMessage ? null : placePreparedImageSlots(sourceText, tasks, ids);
     const owner = {};
     const items = metadata.map((data, index) => ({ ...data, ...ids[index], messageId,
-        presetId: String(presetId || ''), presetName: String(presetName || ''),
-        vibeNames: String(vibeNames || ''),
+        // 逐条元数据可自带预设归属（如彩蛋专用预设），缺省时回落批次级值
+        presetId: String(data.presetId || presetId || ''), presetName: String(data.presetName || presetName || ''),
+        vibeNames: String(data.vibeNames || vibeNames || ''),
         // 顶层分支号随图入库，供画面记忆按「当前有效分支」过滤
         swipeIndex: Number.isFinite(Number(swipeIndex)) ? Number(swipeIndex) : null,
         chatId, characterName: message.name || '',
