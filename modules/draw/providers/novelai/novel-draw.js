@@ -1127,6 +1127,7 @@ function normalizeSettings(saved = {}) {
         autoLearnCharacters: source.autoLearnCharacters !== false,
         autoLearnMode: source.autoLearnMode,
         continuityEnabled: source.continuityEnabled !== false,
+        ...normalizeContinuityLimits(source),
         overrideSize: String(source.overrideSize || 'default'),
         showFloorButton: source.showFloorButton !== false,
         showFloatingButton: source.showFloatingButton === true,
