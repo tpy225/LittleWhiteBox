@@ -37,6 +37,7 @@ import {
     warmSlotPreviewNeighbors,
     getThumbnailCandidates,
     getContinuityImageRecords,
+    getRecentEasterEggTitles,
 } from "../../shared/gallery-cache.js";
 import { autoSaveDeliveredImage, imageFilePrefix } from "../../shared/image-autosave.js";
 import { ScenePlannerError, generateAndParseScenePlan, prepareScenePlannerInput } from "../../shared/scene-planner.js";
@@ -3067,6 +3068,17 @@ export async function applyNovelDrawRunAutoLearn(record = {}) {
 }
 
 
+// 彩蛋防撞车：读取本聊天最近的彩蛋标题喂给规划器（未开彩蛋或读取失败都返回空数组，不挡主流程）。
+async function collectEasterEggHistory({ chatId, beforeMessageId = null } = {}) {
+    if (!chatId || getSharedDrawSettings()?.easterEggEnabled !== true) return [];
+    try {
+        return await getRecentEasterEggTitles({ chatId, beforeMessageId, limit: 10 });
+    } catch (e) {
+        console.warn('[NovelDraw] 读取彩蛋历史失败:', e);
+        return [];
+    }
+}
+
 async function buildNovelScenePlannerOptions({
     sceneSource,
     presentCharacters,
@@ -3077,6 +3089,7 @@ async function buildNovelScenePlannerOptions({
     onStateChange,
     continuityText = '',
     continuityRecords = null,
+    easterEggHistory = null,
 }) {
     let worldbookEntries = null;
     const customPrompts = getActivePromptPreset(settings) || DEFAULT_PROMPT_CONFIG;
@@ -3113,6 +3126,7 @@ async function buildNovelScenePlannerOptions({
         worldbookEntries,
         maxImages: settings.maxImages || 0,
         easterEgg: settings.easterEggEnabled === true,
+        easterEggHistory: Array.isArray(easterEggHistory) ? easterEggHistory : [],
         maxCharactersPerImage: preset.maxCharactersPerImage || 0,
         absoluteMaxCharactersPerImage: capability.maxCharactersPerImage,
         modelGuide: getEffectiveNovelModelGuide(model, customPrompts),
@@ -3124,7 +3138,8 @@ async function buildNovelScenePlannerOptions({
 }
 
 async function buildTextSourceTasks(options) {
-    return generateAndParseScenePlan(await buildNovelScenePlannerOptions(options));
+    const easterEggHistory = await collectEasterEggHistory({ chatId: buildTextSourceGalleryMeta(options).chatId });
+    return generateAndParseScenePlan(await buildNovelScenePlannerOptions({ ...options, easterEggHistory }));
 }
 
 async function generateImagesFromText(options = {}) {
@@ -3220,6 +3235,7 @@ async function generateImagesFromText(options = {}) {
                 presetId: itemPreset.id,
                 presetName: itemPreset.name,
                 vibeNames: isEgg ? eggExtras.eggVibeNames : vibeNamesForStore,
+                isEasterEgg: isEgg,
                 request: {
                     scene,
                     characterPrompts,
@@ -3253,6 +3269,7 @@ async function generateImagesFromText(options = {}) {
                     presetId: item.presetId,
                     presetName: item.presetName,
                     vibeNames: item.vibeNames,
+                    easterEgg: item.isEasterEgg === true,
                 });
                 await setSlotSelection(item.slotId, imgId);
                 // 开了「自动保存新生成的图片」就在送达后存进酒馆；后台执行，不阻塞出图
@@ -3290,6 +3307,7 @@ async function generateImagesFromText(options = {}) {
                     presetId: item.presetId,
                     presetName: item.presetName,
                     vibeNames: item.vibeNames,
+                    easterEgg: item.isEasterEgg === true,
                 });
                 images[index] = {
                     slotId: item.slotId,
@@ -3419,6 +3437,8 @@ async function generateAndInsertImages({
             beforeMessageId: messageId,
             swipeIndex: message.swipe_id ?? 0,
         });
+        // 彩蛋防撞车：本楼层之前的彩蛋标题，规划时要求避开重复题材。
+        const easterEggHistory = await collectEasterEggHistory({ chatId: getContext().chatId, beforeMessageId: messageId });
         const continuityText = buildContinuityBlockForRequest({
             records: continuityRecords || [],
             presentCharacters,
@@ -3453,6 +3473,7 @@ async function generateAndInsertImages({
                             onStateChange,
                             continuityText,
                             continuityRecords,
+                            easterEggHistory,
                         }),
                         maxPlanImages,
                     });
@@ -3487,6 +3508,7 @@ async function generateAndInsertImages({
                 signal,
                 onStateChange,
                 continuityText,
+                easterEggHistory,
             }));
         } catch (e) {
             console.error('[NovelDraw] 场景分析原始错误:', e);
