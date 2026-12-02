@@ -82,6 +82,11 @@ export function createChatImageSession({ context, provider, changed, report, aut
     }
 
     return {
+        isBusy(message) {
+            const ctx = context();
+            return Boolean(observation && validTarget(ctx, observation, ctx.chat.indexOf(message)))
+                || [...(claims.get(message)?.values() || [])].some(branch => branch.some(own => own.phase === 'preparing'));
+        },
         connect() {
             unsubscribe ??= subscribeChatImagePlacement(change => {
                 if (change.restoreMessage) {
