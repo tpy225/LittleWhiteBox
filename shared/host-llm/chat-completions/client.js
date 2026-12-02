@@ -1,6 +1,7 @@
 import { readSseEventsFromResponse } from './sse.js';
 import { resolveModelFamily } from '../model-family.js';
 import { getHostRequestHeaders } from '../../host-request-headers.js';
+import { extractModelListIds } from '../../common/model-list.js';
 export { setHostRequestHeadersProvider as setHostChatCompletionsRequestHeadersProvider } from '../../host-request-headers.js';
 
 export const HOST_CHAT_COMPLETIONS_SOURCE_OPENAI = 'openai';
@@ -42,7 +43,7 @@ async function buildHeaders(provider = requestHeadersProvider) {
     if (typeof provider !== 'function') {
         throw new Error('宿主请求头未注册，无法调用酒馆后端。');
     }
-    const providedHeaders = await Promise.resolve(provider() || {});
+    const providedHeaders = await provider();
     return {
         'Content-Type': 'application/json',
         ...providedHeaders,
@@ -336,10 +337,7 @@ async function fetchModels(
         throw new Error(`酒馆后端模型列表拉取失败：${message}`);
     }
 
-    const models = Array.isArray(data?.data)
-        ? data.data.map((item) => String(item?.id || item?.name || '').trim()).filter(Boolean)
-        : [];
-    return [...new Set(models)];
+    return [...new Set(extractModelListIds(data))];
 }
 
 export async function fetchHostChatCompletionsModels(
@@ -376,6 +374,7 @@ async function createCompletion(payload = {}, options = {}, dependencies = {}) {
     } catch (error) {
         const parseError = new Error(`酒馆后端生成失败：${normalizeHostFailureMessage(rawText, String(error?.message || error), response)}`);
         parseError.status = response.status;
+        parseError.headers = response.headers;
         parseError.body = rawText;
         throw parseError;
     }
@@ -388,6 +387,7 @@ async function createCompletion(payload = {}, options = {}, dependencies = {}) {
         );
         const error = new Error(`酒馆后端生成失败：${message}`);
         error.status = response.status;
+        error.headers = response.headers;
         error.error = data?.error;
         throw error;
     }
@@ -432,7 +432,14 @@ async function streamCompletion(payload = {}, onEvent, options = {}, dependencie
             response,
         ));
         error.status = response.status;
+        error.headers = response.headers;
         error.body = text;
+        try {
+            error.error = JSON.parse(text)?.error;
+        } catch (parseError) {
+            if (!(parseError instanceof SyntaxError)) throw parseError;
+            // Non-JSON failures retain their original body and HTTP metadata.
+        }
         throw error;
     }
     if (typeof options.onResponseAccepted === 'function') {
@@ -445,7 +452,11 @@ async function streamCompletion(payload = {}, onEvent, options = {}, dependencie
                 event.error?.message || event.message || JSON.stringify(event.error),
                 '酒馆后端流式生成失败',
             );
-            throw new Error(message);
+            const error = new Error(message);
+            error.status = response.status;
+            error.headers = response.headers;
+            error.error = event.error;
+            throw error;
         }
         console.debug('[HostLLM] stream event', source, {
             model: event?.model || event?.modelVersion,

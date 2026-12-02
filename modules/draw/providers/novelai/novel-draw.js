@@ -105,7 +105,12 @@ import {
     NOVEL_PROMPT_GUIDES,
 } from "./novel-model-capabilities.js";
 import { NovelV5RequestError, V5_QUALITY_IDS, V5_UC_IDS } from "./novel-v5-request.js";
-import { compile as compileNovelScenePlan, compileNovelImageRequest } from "./compiler.js";
+import { compile as compileNovelScenePlan, compileNovelImageRequest, getNovelVibeNames } from "./compiler.js";
+import { validateDrawInput } from '../../shared/public-api.js';
+import { imageBlob } from '../../shared/image-collection.js';
+import { runPublicImageJob } from '../../shared/public-image-job.js';
+import { MediaApiError } from '../../../../shared/media-api.js';
+import { isNovelFixedDrawSize } from '../../shared/draw-size.js';
 import { readNovelV5ErrorText, readNovelV5FinalImage, NovelV5StreamError } from "./novel-v5-stream.js";
 import { decodeNovelBackendJobResult, hasNovelV5FinalImageCapability } from "./novel-backend-job-result.js";
 import {
@@ -5707,3 +5712,67 @@ export {
     abortGeneration,
     isGenerating,
 };
+
+// ═══ 对外公共生图适配器（供 plugin-entry 的 createDrawPublicApi 使用，随上游 3.2.x 引入）
+export const novelPublicGeneration = {
+    presetsKey: 'paramsPresets', selectedKey: 'selectedParamsPresetId',
+    snapshot() {
+        return settingsLoaded && settingsCache ? structuredClone(getRuntimeSettings())
+            : NovelDrawStorage.getStrict(SERVER_FILE_KEY, null).then(saved => ({ ...normalizeSettings(saved || {}), timeout: getSharedDrawSettings().timeout }));
+    },
+    async generate(request, settings, { signal, onProgress, onPrepared }) {
+        const preset = settings.paramsPresets.find(item => item.id === settings.selectedParamsPresetId) || settings.paramsPresets[0];
+        if (!preset || !settings.apiKey) throw new MediaApiError('not_configured');
+        const defaults = normalizeParamsPreset(DEFAULT_PARAMS_PRESET, 0).params;
+        validateDrawInput(request, defaults, { isFixedSizeSupported: isNovelFixedDrawSize });
+        const params = { ...DEFAULT_PARAMS_PRESET.params, ...preset.params, ...request.params };
+        const model = String(params.model);
+        const isV5 = isNovelV5Model(model);
+        for (const [field, allowedIds] of [['v5QualityPresetId', V5_QUALITY_IDS], ['v5UcPresetId', V5_UC_IDS]]) {
+            if (request.params?.[field] !== undefined && !allowedIds.includes(request.params[field])) throw new MediaApiError('invalid_request', { field: `params.${field}` });
+        }
+        const isV3 = model.includes('nai-diffusion-3') || model.includes('furry-3');
+        const common = ['model', 'sampler', 'scheduler', 'steps', 'scale', 'width', 'height', 'seed'];
+        const allowed = isV5 ? [...common, 'cfg_rescale', 'v5QualityPresetId', 'v5UcPresetId', 'transparentBackground']
+            : isV3 ? [...common, 'ucPreset', 'sm', 'sm_dyn', 'decrisper']
+                : [...common, 'ucPreset', 'qualityToggle', 'autoSmea', 'cfg_rescale', ...(model.includes('4-5') ? ['variety_boost'] : [])];
+        for (const field of Object.keys(request.params || {})) {
+            if (!allowed.includes(field)) throw new MediaApiError('unsupported_field', { field: `params.${field}` });
+        }
+        const requestConfig = snapshotNovelRequestConfig(settings, settings, DEFAULT_SETTINGS.timeout);
+        const config = { ...requestConfig,
+            overrideSize: request.params?.width !== undefined || request.params?.height !== undefined ? 'default' : requestConfig.overrideSize };
+        let prepared, vibeReferences;
+        try {
+            // An explicit size belongs to this call, not the floating-panel size override.
+            if (request.params?.width !== undefined || request.params?.height !== undefined) {
+                const sized = prepareNovelImageRequest({ params }, requestConfig);
+                params.width = request.params?.width ?? sized.payload.parameters.width;
+                params.height = request.params?.height ?? sized.payload.parameters.height;
+            }
+            vibeReferences = await ensurePresetVibeReady(settings, { ...preset, params }, { signal });
+            prepared = prepareNovelImageRequest({
+                scene: joinTags(request.positivePrefix ?? preset.positivePrefix, request.prompt),
+                negativePrompt: request.negativePrompt ?? preset.negativePrefix ?? '',
+                characterPrompts: request.characterPrompts || [], params,
+                vibeReferences,
+            }, config);
+        } catch (cause) { throw new MediaApiError('invalid_request', { cause }); }
+        onPrepared?.({ presetId: preset.id, vibeNames: getNovelVibeNames(model, vibeReferences) });
+        const cooldownMs = randomDelay(settings.requestDelay?.min, settings.requestDelay?.max);
+        const result = await novelImageRequestQueue.enqueue(() => isNovelImageBackendJobEnabled(config)
+            ? runPublicImageJob(imageBackendJobsClient, {
+                provider: 'novelai', context: { key: config.apiKey, insecure: config.insecureTLS },
+                delay: settings.requestDelay,
+                items: [{ request: { transport: prepared.transport, url: prepared.apiUrl, payload: prepared.payload }, timeout: config.timeout }],
+            }, { signal, onProgress })
+            : executePreparedNovelRequest(prepared, config, signal), {
+            signal, scope: 'public',
+            cooldownMs,
+            onQueued: data => onProgress?.({ state: 'queued', ...data }),
+            onStart: () => onProgress?.({ state: 'generating' }),
+        });
+        return Array.isArray(result) ? result : [imageBlob(result)];
+    },
+};
+

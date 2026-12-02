@@ -1,5 +1,5 @@
 // 角色标签库界面（SD WebUI / ComfyUI 共用）：分组、折叠、多选与批量、复制、拖拽排序、导入导出。
-// 与 NovelAI 面板的区别：这里的角色列表是“每个角色一张展开的整表单卡”，DOM 才是真值，点“保存角色”才落盘。
+// 与 NovelAI 面板的区别：表单节点持有草稿，折叠不销毁，点“保存角色”才落盘。
 // 因此所有库操作都作用在“草稿”上：先 getLibrary() 从表单读出当前草稿（含未保存的编辑），
 // 交给 character-library.js 的纯函数得到新库，再 render() 重绘；本模块从不写盘，保存由宿主页面完成。
 //
@@ -7,6 +7,8 @@
 // 用户文本（分组名、角色名、文件名）只用 textContent / 属性赋值，不拼 innerHTML。
 // 样式见 character-library-ui.css（由宿主页面自行引入）。
 
+import { getCharacterSearchFields } from './character-forms.js';
+import { bindInlineRename } from './inline-rename.js';
 import {
     MAX_IMPORT_FILE_BYTES,
     UNGROUPED_ID,
@@ -19,18 +21,24 @@ import {
     exportCharacters,
     getGroupedView,
     isGroupEnabled,
+    isGroupLocked,
     moveCharacters,
     moveGroup,
     parseCharacterImport,
     placeGroup,
     renameGroup,
     setCharactersEnabled,
+    setCharactersLocked,
     setGroupEnabled,
+    setGroupLocked,
     shiftCharacter,
 } from './character-library.js';
 import { buildCharacterExportFileName, openCharacterExportDialog, openCharacterImportDialog } from './character-library-dialog.js';
 import { getCharacterEnabledFromCard } from './character-enabled-control.js';
 import { autoScrollForPointer } from './character-list-scroll.js';
+import { createCardMenuController } from './character-card-menu.js';
+import { createGroupHeightController } from './character-group-height.js';
+import { CHARACTER_LOCK_COPY as LOCK_COPY } from './character-lock-copy.js';
 
 // 与 NovelAI 面板共用同一个键：折叠状态按分组 id 记录，三个面板看到的分组一致。
 export const GROUP_COLLAPSE_STORAGE_KEY = 'lwb.draw.charGroupCollapsed';
@@ -39,10 +47,25 @@ const CARD_CLASS = 'sd-char-card';
 const DRAG_START_THRESHOLD_PX = 3;
 const DOWNLOAD_REVOKE_DELAY_MS = 1000;
 // 分组开关的文案：开关是分组自己的状态，与组内各角色自己的启用开关互相独立（有效启用 = 分组开 且 角色开）。
-const GROUP_SWITCH_TITLE_ON = '关闭分组：组内角色不再参与出图，各角色自己的开关保持不变';
-const GROUP_SWITCH_TITLE_OFF = '开启分组：组内角色按各自的开关参与出图';
+const GROUP_SWITCH_TITLE_ON = '已开启。点击关闭分组：组内角色不再参与出图，各角色自己的开关保持不变';
+const GROUP_SWITCH_TITLE_OFF = '已关闭。点击开启分组：组内角色按各自的开关参与出图';
+const GROUP_SWITCH_TEXT_ON = '已开启';
+const GROUP_SWITCH_TEXT_OFF = '已关闭';
 const GROUP_OFF_NOTE = '分组已关闭';
 const GROUP_OFF_NOTE_TITLE = '本分组已关闭，组内角色当前不参与出图；角色自己的开关保持不变';
+// 上锁只保护导入替换；角色锁与分组锁独立，显示文案与 NovelAI 共用。
+const {
+    characterLockedTitle: CARD_LOCK_TITLE_ON,
+    characterUnlockedTitle: CARD_LOCK_TITLE_OFF,
+    characterInheritedTitle: CARD_LOCK_TITLE_INHERITED,
+    lockAction: CARD_LOCK_ACTION_OFF,
+    unlockAction: CARD_LOCK_ACTION_ON,
+    groupLockedTitle: GROUP_LOCK_TITLE_ON,
+    groupUnlockedTitle: GROUP_LOCK_TITLE_OFF,
+    ownLabel: LOCK_NOTE_OWN,
+    groupLabel: LOCK_NOTE_GROUP,
+    groupInheritedTitle: LOCK_NOTE_GROUP_TITLE,
+} = LOCK_COPY;
 
 // ── 纯函数（可单测）──────────────────────────────────────
 
@@ -98,26 +121,35 @@ function stripGroupId(character) {
     return rest;
 }
 
+/** locked 只在为 true 时保留该键（与 character-library.js 的规范化一致）。 */
+function withLocked(character, locked) {
+    const rest = { ...character };
+    delete rest.locked;
+    return locked ? { ...rest, locked: true } : rest;
+}
+
 /**
  * 创建角色库界面。
  * @param {object} options
  * @param {Document} options.document 宿主页面（设置 iframe）的 document
  * @param {Element} options.listElement 角色列表容器；本模块在其中渲染分组与卡片
  * @param {Element} options.toolbarElement 工具栏容器；本模块在其中渲染“新建分组 / 多选”和批量栏
- * @param {function} options.readCharacters ({ keepEmpty }) => 从表单读出的角色数组。每个角色必须带 id（卡片的 dataset.characterId）；
+ * @param {HTMLInputElement} [options.searchInput] 仅筛选当前草稿，不重建卡片
+ * @param {Function} options.readCharacters ({ keepEmpty }) => 从表单读出的角色数组。每个角色必须带 id（卡片的 dataset.characterId）；
  *        keepEmpty 为 true 时不丢弃全空的新卡片（库操作期间要保留它们，只有保存时才丢弃）
- * @param {function} options.renderCard ({ character, ordinal }) => 卡片元素。根节点 class 含 sd-char-card、dataset.characterId 为角色 id；
+ * @param {Function} options.renderCard ({ character, ordinal }) => 卡片元素。根节点 class 含 sd-char-card、dataset.characterId 为角色 id；
  *        头部含 .sd-char-card-header > .sd-char-card-title 与 .btn-group，本模块往里加拖拽手柄、复选框与复制按钮
- * @param {function} options.renderEmpty () => 没有任何角色也没有分组时显示的占位元素
- * @param {function} [options.onChange] 列表重绘或卡片增删后调用，参数 { count }
- * @param {{success: function, warning: function, error: function}} [options.notify] 提示（toastr）
- * @param {function} [options.confirm] 默认 document.defaultView.confirm
- * @param {function} [options.prompt] 默认 document.defaultView.prompt
- * @param {function} [options.getStorage] 返回 Storage（折叠状态用），默认 window.localStorage；任何异常都会被忽略
- * @param {function} [options.makeId] 透传给 character-library.js（测试用）
- * @param {function} [options.hitTest] (x, y) => Element，默认 document.elementFromPoint（测试用）
- * @param {function} [options.getRect] (element) => { top, bottom }，默认 getBoundingClientRect（测试用）
- * @param {function} [options.download] (fileName, data) => 触发下载，默认用 Blob + a[download]（测试用）
+ * @param {Function} options.renderEmpty () => 没有任何角色也没有分组时显示的占位元素
+ * @param {Function} [options.onChange] 列表重绘或卡片增删后调用，参数 { count }
+ * @param {{success: Function, warning: Function, error: Function}} [options.notify] 提示（toastr）
+ * @param {Function} [options.confirm] 默认 document.defaultView.confirm
+ * @param {Function} [options.prompt] 默认 document.defaultView.prompt
+ * @param {Function} [options.getStorage] 返回 Storage（折叠状态用），默认 window.localStorage；任何异常都会被忽略
+ * @param {Function} [options.makeId] 透传给 character-library.js（测试用）
+ * @param {Function} [options.hitTest] (x, y) => Element，默认 document.elementFromPoint（测试用）
+ * @param {Function} [options.getRect] (element) => { top, bottom }，默认 getBoundingClientRect（测试用）
+ * @param {Function} [options.getViewport] () => { width, height }，卡片“…”菜单定位用的视口尺寸，默认取 document 的视口（测试用）
+ * @param {Function} [options.download] (fileName, data) => 触发下载，默认用 Blob + a[download]（测试用）
  * @param {string} [options.nameFieldSelector] 新建角色后聚焦的输入框选择器
  */
 export function createCharacterLibraryUi(options = {}) {
@@ -125,6 +157,7 @@ export function createCharacterLibraryUi(options = {}) {
         document,
         listElement: list,
         toolbarElement: toolbar,
+        searchInput,
         readCharacters,
         renderCard,
         renderEmpty,
@@ -149,6 +182,17 @@ export function createCharacterLibraryUi(options = {}) {
     const hitTest = options.hitTest || ((x, y) => document.elementFromPoint?.(x, y) ?? null);
     const getRect = options.getRect || (element => element.getBoundingClientRect());
     const download = options.download || ((fileName, data) => downloadJson(fileName, data));
+    // 角色卡“…”菜单：同一时间只开一个；整体重绘、点外面、Esc、选中菜单项都会关闭。
+    const cardMenu = createCardMenuController({ document, getViewport: options.getViewport });
+
+    // 分组滚动区高度（用户可拖手柄调整，存本机 localStorage；见 character-group-height.js）
+    const groupHeights = createGroupHeightController({
+        list,
+        document,
+        getStorage: () => (options.getStorage ? options.getStorage() : (win?.localStorage ?? null)),
+        groupSelector: '.lwb-cl-group',
+        bodySelector: '.lwb-cl-group-body',
+    });
 
     const state = {
         groups: [],
@@ -180,12 +224,32 @@ export function createCharacterLibraryUi(options = {}) {
     }
 
     function saveCollapsed() {
-        try { storage()?.setItem(GROUP_COLLAPSE_STORAGE_KEY, JSON.stringify(state.collapsed)); } catch { /* 隐私模式等 */ }
+        try { storage()?.setItem(GROUP_COLLAPSE_STORAGE_KEY, JSON.stringify(state.collapsed)); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "saveCollapsed" }, caughtError); }
     }
 
     // ── 草稿读取 ─────────────────────────────────────────
     function cardsIn(root = list) {
         return Array.from(root.querySelectorAll(`.${CARD_CLASS}`));
+    }
+
+    function visibleCardsIn(root = list) {
+        return cardsIn(root).filter(card => !card.classList.contains('filtered-hidden'));
+    }
+
+    function filterCards() {
+        const query = String(searchInput?.value || '').trim().toLowerCase();
+        const matches = new Set(readCharacters({ keepEmpty: true }).filter(character => !query
+            || getCharacterSearchFields(character)
+                .filter(Boolean).join(' ').toLowerCase().includes(query)).map(character => character.id));
+        for (const card of cardsIn()) {
+            const hidden = !matches.has(cardId(card));
+            card.classList.toggle('filtered-hidden', hidden);
+            if (hidden) state.selected.delete(cardId(card));
+        }
+        for (const section of list.querySelectorAll('.lwb-cl-group')) {
+            section.classList.toggle('filtered-empty', Boolean(query) && !visibleCardsIn(section).length);
+        }
+        syncSelectionControls();
     }
 
     function cardId(card) {
@@ -204,12 +268,14 @@ export function createCharacterLibraryUi(options = {}) {
     /** 当前草稿：表单里的所有字段（含未保存的编辑）+ 卡片所在分组 + 记录的数组顺序。 */
     function getLibrary({ keepEmpty = true } = {}) {
         const groupOf = new Map(cardsIn().map(card => [cardId(card), groupIdOfCard(card)]));
+        // 角色自己的锁以卡片上的状态为准（与启用开关一样：DOM 才是草稿的真值），已保存记录里的旧值不会回流。
+        const lockedOf = new Map(cardsIn().map(card => [cardId(card), card.dataset?.characterLocked === 'true']));
         const rank = new Map(state.order.map((id, index) => [id, index]));
         const characters = readCharacters({ keepEmpty })
             .map((character, domIndex) => {
                 const id = String(character.id || '');
                 const groupId = groupOf.get(id) || UNGROUPED_ID;
-                const base = stripGroupId(character);
+                const base = withLocked(stripGroupId(character), lockedOf.get(id) === true);
                 return {
                     character: groupId ? { ...base, groupId } : base,
                     rank: rank.has(id) ? rank.get(id) : Number.MAX_SAFE_INTEGER,
@@ -243,12 +309,17 @@ export function createCharacterLibraryUi(options = {}) {
     }
 
     function render(library) {
+        cardMenu.close(); // 重绘会换掉所有卡片：已打开的菜单随之失效
         const groupScroll = captureGroupScroll();
         const characters = Array.isArray(library?.characters) ? library.characters : [];
         // 分组开关 enabled 随分组一起带着，只在关闭时保留该键（与 character-library.js 的规范化一致）。
-        state.groups = (Array.isArray(library?.groups) ? library.groups : []).map(group => (
-            group.enabled === false ? { id: group.id, name: group.name, enabled: false } : { id: group.id, name: group.name }
-        ));
+        // 分组锁 locked 同理：只在上锁时保留该键。
+        state.groups = (Array.isArray(library?.groups) ? library.groups : []).map(group => ({
+            id: group.id,
+            name: group.name,
+            ...(group.enabled === false ? { enabled: false } : {}),
+            ...(group.locked === true ? { locked: true } : {}),
+        }));
         state.order = characters.map(character => String(character.id || ''));
         const existing = new Set(state.order);
         for (const id of [...state.selected]) if (!existing.has(id)) state.selected.delete(id);
@@ -276,8 +347,9 @@ export function createCharacterLibraryUi(options = {}) {
             }
         }
         restoreGroupScroll(groupScroll);
+        groupHeights.apply({ validGroupIds: state.groups.map(group => group.id) });
         renderToolbar();
-        syncSelectionControls();
+        filterCards();
         emitChange();
     }
 
@@ -323,7 +395,10 @@ export function createCharacterLibraryUi(options = {}) {
                 },
             }));
         }
-        header.appendChild(create(document, 'span', { className: 'lwb-cl-group-name', text: group.name, attrs: { title: group.name } }));
+        // 分组名：真实分组是就地改名输入框（未分组只是文字）。
+        header.appendChild(group.virtual
+            ? create(document, 'span', { className: 'lwb-cl-group-name', text: group.name, attrs: { title: group.name } })
+            : create(document, 'input', { className: 'lwb-cl-group-name inline-name', attrs: { type: 'text', value: group.name, placeholder: '分组名称', title: '点一下改名（Enter 确认，Esc 还原）', 'aria-label': `分组名称 ${group.name}`, autocomplete: 'off' } }));
         // 窄栏里分组名优先：计数只写“自己开着数/总数”，完整含义放在 title 里（updateGroupHeader 会按卡片当前状态刷新）。
         header.appendChild(create(document, 'span', {
             className: 'lwb-cl-group-count',
@@ -332,7 +407,7 @@ export function createCharacterLibraryUi(options = {}) {
         }));
 
         const actions = create(document, 'div', { className: 'lwb-cl-group-actions' });
-        const addAction = (action, title, icon, extraClass = '') => {
+        const addAction = (action, title, icon, extraClass = '', labelText = '') => {
             actions.appendChild(create(document, 'button', {
                 className: `lwb-cl-icon-btn${extraClass}`,
                 attrs: {
@@ -341,14 +416,38 @@ export function createCharacterLibraryUi(options = {}) {
                     title,
                     'aria-label': `${title} ${group.name}`,
                 },
-            }, [iconNode(document, icon)]));
+            }, [iconNode(document, icon), ...(labelText ? [create(document, 'span', { className: 'lwb-cl-switch-text', text: labelText, attrs: { 'data-role': 'switch-text' } })] : [])]));
         };
         // 分组开关只给真实分组：未分组没有开关，始终参与出图。文案与状态由 updateGroupHeader 填。
-        if (!group.virtual) addAction('toggle-enabled', '', 'fa-solid fa-toggle-on', ' lwb-cl-group-switch');
+        if (!group.virtual) {
+            addAction('toggle-enabled', '', 'fa-solid fa-toggle-on', ' lwb-cl-group-switch', GROUP_SWITCH_TEXT_ON);
+        }
         addAction('add', '在本组添加角色', 'fa-solid fa-plus');
         if (!group.virtual) {
-            addAction('rename', '重命名分组', 'fa-solid fa-pen');
-            addAction('delete', '删除分组', 'fa-solid fa-trash');
+            // 上锁分组与删除分组收进最右边的“…”菜单（与角色卡同一个菜单控制器，同一时间只开一个）。
+            const menuItem = (extraClass, action, title, iconClass, text) => create(document, 'button', {
+                className: `lwb-cl-menu-item${extraClass}`,
+                attrs: { type: 'button', role: 'menuitem', 'data-lwb-group-action': action, title, 'aria-label': `${title} ${group.name}` },
+            }, [iconNode(document, iconClass), create(document, 'span', { className: 'lwb-cl-menu-label', text })]);
+            const moreButton = create(document, 'button', {
+                className: 'lwb-cl-icon-btn lwb-cl-menu-button',
+                attrs: {
+                    type: 'button',
+                    'data-lwb-group-action': 'menu',
+                    title: '更多操作',
+                    'aria-label': `更多操作 ${group.name}`,
+                    'aria-haspopup': 'menu',
+                    'aria-expanded': 'false',
+                },
+            }, [iconNode(document, 'fa-solid fa-ellipsis')]);
+            const menu = create(document, 'div', {
+                className: 'lwb-cl-menu',
+                attrs: { role: 'menu', 'aria-label': `更多操作 ${group.name}`, hidden: '' },
+            }, [
+                menuItem(' lwb-cl-group-lock', 'toggle-lock', '', 'fa-solid fa-lock-open', CARD_LOCK_ACTION_OFF),
+                menuItem(' lwb-cl-menu-danger', 'delete', '删除分组', 'fa-solid fa-trash', '删除分组'),
+            ]);
+            actions.appendChild(create(document, 'span', { className: 'lwb-cl-menu-wrap', attrs: { 'data-card-menu': '' } }, [moreButton, menu]));
         }
         header.appendChild(actions);
         section.appendChild(header);
@@ -389,14 +488,66 @@ export function createCharacterLibraryUi(options = {}) {
             toggle.setAttribute('aria-pressed', String(enabled));
             toggle.classList.toggle('active', enabled);
             toggle.querySelector('i')?.setAttribute('class', `fa-solid ${enabled ? 'fa-toggle-on' : 'fa-toggle-off'}`);
+            const stateText = toggle.querySelector('[data-role="switch-text"]');
+            if (stateText) stateText.textContent = enabled ? GROUP_SWITCH_TEXT_ON : GROUP_SWITCH_TEXT_OFF;
         }
+        const lockButton = section.querySelector('.lwb-cl-group-lock');
+        if (lockButton) {
+            const locked = isGroupLocked({ characters: [], groups: state.groups }, groupId);
+            const title = locked ? GROUP_LOCK_TITLE_ON : GROUP_LOCK_TITLE_OFF;
+            const actionLabel = locked ? CARD_LOCK_ACTION_ON : CARD_LOCK_ACTION_OFF;
+            lockButton.setAttribute('title', title);
+            lockButton.setAttribute('aria-label', `${actionLabel}分组 ${name}`);
+            lockButton.setAttribute('aria-pressed', String(locked));
+            lockButton.classList.toggle('active', locked);
+            lockButton.querySelector('i')?.setAttribute('class', `fa-solid ${locked ? 'fa-lock' : 'fa-lock-open'}`);
+            const text = lockButton.querySelector('.lwb-cl-menu-label');
+            if (text) text.textContent = actionLabel;
+        }
+    }
+
+    /**
+     * 刷新卡片上的上锁显示：按钮（只反映角色自己的锁）与标题旁的小提示（自己上锁 → “已上锁”；
+     * 只有分组上锁 → “分组已上锁”）。groupId 缺省时按卡片当前所在位置判断（装饰时卡片尚未挂到页面上，由调用方传入）。
+     */
+    function syncCardLock(card, groupId = groupIdOfCard(card)) {
+        const own = card.dataset.characterLocked === 'true';
+        const inherited = isGroupLocked({ characters: [], groups: state.groups }, groupId);
+        const label = String(card.querySelector(nameFieldSelector)?.value || '').trim() || '新角色';
+        const button = card.querySelector('.lwb-cl-card-lock');
+        if (button) {
+            const title = own ? CARD_LOCK_TITLE_ON : (inherited ? CARD_LOCK_TITLE_INHERITED : CARD_LOCK_TITLE_OFF);
+            const actionLabel = own ? CARD_LOCK_ACTION_ON : CARD_LOCK_ACTION_OFF;
+            button.setAttribute('title', title);
+            button.setAttribute('aria-label', `${actionLabel} ${label}`);
+            button.setAttribute('aria-pressed', String(own));
+            button.classList.toggle('active', own);
+            button.querySelector('i')?.setAttribute('class', `fa-solid ${own ? 'fa-lock' : 'fa-lock-open'}`);
+            const text = button.querySelector('.lwb-cl-menu-label');
+            if (text) text.textContent = actionLabel;
+        }
+        const title = card.querySelector('.sd-char-card-title');
+        if (!title) return;
+        let note = title.querySelector('.lwb-cl-lock-note');
+        if (!own && !inherited) {
+            note?.remove();
+            return;
+        }
+        if (!note) {
+            note = create(document, 'span', { className: 'lwb-cl-lock-note', attrs: { 'data-role': 'lock-note' } });
+            title.appendChild(note);
+        }
+        note.textContent = own ? LOCK_NOTE_OWN : LOCK_NOTE_GROUP;
+        note.classList.toggle('lwb-cl-lock-note-own', own); // 自己上锁：主文字色加粗；仅分组上锁：保持灰色
+        if (own) note.removeAttribute('title');
+        else note.setAttribute('title', LOCK_NOTE_GROUP_TITLE);
     }
 
     function refreshGroupHeaders() {
         list.querySelectorAll('.lwb-cl-group').forEach(section => updateGroupHeader(section));
     }
 
-    /** 给卡片加上拖拽手柄、选择框、所属分组下拉与复制按钮。卡片本身的字段与既有事件不受影响。 */
+    /** 给卡片加上拖拽手柄、选择框与复制按钮（换分组走拖拽、批量“移到”或分组头的“在本组添加”，卡片上不再放分组下拉框）。卡片本身的字段与既有事件不受影响。 */
     function decorateCard(card, character) {
         const id = cardId(card);
         const label = String(character?.name || '').trim() || '新角色';
@@ -424,13 +575,43 @@ export function createCharacterLibraryUi(options = {}) {
         }
         const actions = card.querySelector('.sd-char-card-header .btn-group');
         if (actions) {
-            const duplicate = create(document, 'button', {
-                className: 'btn btn-sm',
-                attrs: { type: 'button', 'data-lwb-card-action': 'duplicate', 'data-id': id, title: '复制人设', 'aria-label': `复制 ${label}` },
-            }, [iconNode(document, 'fa-solid fa-clone'), create(document, 'span', { text: '复制' })]);
+            // 卡片头只留启用开关（和宿主自己的按钮，如 Danbooru）与“…”；上锁 / 复制人设 / 删除都收进“…”菜单。
+            // 删除按钮是宿主页面自己的节点（带 data-sd-char-delete，由宿主的点击委托处理），这里只是把它搬进菜单并换成菜单项样式。
+            const menuItem = (extraClass, attrs, iconClass, text) => create(document, 'button', {
+                className: `lwb-cl-menu-item${extraClass}`,
+                attrs: { type: 'button', role: 'menuitem', 'data-id': id, ...attrs },
+            }, [iconNode(document, iconClass), create(document, 'span', { className: 'lwb-cl-menu-label', text })]);
+            const lock = menuItem(' lwb-cl-card-lock', { 'data-lwb-card-action': 'toggle-lock' }, 'fa-solid fa-lock-open', CARD_LOCK_ACTION_OFF);
+            const duplicate = menuItem('', { 'data-lwb-card-action': 'duplicate', title: '复制人设', 'aria-label': `复制人设 ${label}` }, 'fa-solid fa-clone', '复制人设');
+            const items = [lock, duplicate];
             const remove = actions.querySelector('[data-sd-char-delete]');
-            actions.insertBefore(duplicate, remove || null);
+            if (remove) {
+                remove.className = 'lwb-cl-menu-item lwb-cl-menu-danger';
+                remove.setAttribute('role', 'menuitem');
+                remove.setAttribute('title', '删除');
+                remove.setAttribute('aria-label', `删除 ${label}`);
+                items.push(remove);
+            }
+            const moreButton = create(document, 'button', {
+                className: 'btn btn-sm lwb-cl-menu-button',
+                attrs: {
+                    type: 'button',
+                    'data-lwb-card-action': 'menu',
+                    'data-id': id,
+                    title: '更多操作',
+                    'aria-label': `更多操作 ${label}`,
+                    'aria-haspopup': 'menu',
+                    'aria-expanded': 'false',
+                },
+            }, [iconNode(document, 'fa-solid fa-ellipsis')]);
+            const menu = create(document, 'div', {
+                className: 'lwb-cl-menu',
+                attrs: { role: 'menu', 'aria-label': `更多操作 ${label}`, hidden: '' },
+            }, items);
+            actions.appendChild(create(document, 'span', { className: 'lwb-cl-menu-wrap', attrs: { 'data-card-menu': '' } }, [moreButton, menu]));
         }
+        card.dataset.characterLocked = String(character?.locked === true);
+        syncCardLock(card, String(character?.groupId || ''));
         // 所在分组已关闭：卡片上给一个“分组已关闭”提示（启用复选框仍可点，仅表示当前不参与出图）。
         const ownGroup = state.groups.find(group => group.id === String(character?.groupId || ''));
         if (title && ownGroup && ownGroup.enabled === false) {
@@ -439,25 +620,6 @@ export function createCharacterLibraryUi(options = {}) {
                 text: GROUP_OFF_NOTE,
                 attrs: { title: GROUP_OFF_NOTE_TITLE },
             }));
-        }
-        if (state.groups.length) {
-            const select = create(document, 'select', {
-                className: 'input lwb-cl-card-group',
-                attrs: { 'aria-label': `所属分组 ${label}`, 'data-card-group': id },
-            });
-            const options = [{ id: UNGROUPED_ID, name: UNGROUPED_NAME }, ...state.groups];
-            for (const group of options) {
-                const option = create(document, 'option', { text: group.name, attrs: { value: group.id } });
-                if (group.id === String(character?.groupId || '')) option.setAttribute('selected', '');
-                select.appendChild(option);
-            }
-            const row = create(document, 'div', { className: 'lwb-cl-card-group-row' }, [
-                create(document, 'span', { className: 'lwb-cl-card-group-label', text: '所属分组' }),
-                select,
-            ]);
-            const header = card.querySelector('.sd-char-card-header');
-            if (header?.parentNode === card) card.insertBefore(row, header.nextSibling);
-            else card.insertBefore(row, card.firstChild);
         }
     }
 
@@ -477,7 +639,7 @@ export function createCharacterLibraryUi(options = {}) {
         }, [iconNode(document, 'fa-regular fa-square-check'), create(document, 'span', { text: ' 多选' })]);
         const hint = create(document, 'span', {
             className: 'form-hint lwb-cl-toolbar-hint',
-            text: '拖动 ⋮⋮ 调整顺序或分组；分组与排序同样需要点击“保存角色”后生效',
+            text: '拖动手柄调整顺序；修改后保存角色。',
         });
         bar.append(addGroup, selectToggle, hint);
 
@@ -551,7 +713,7 @@ export function createCharacterLibraryUi(options = {}) {
         });
         list.querySelectorAll('.lwb-cl-group-select').forEach((box) => {
             const section = box.closest('.lwb-cl-group');
-            const ids = cardsIn(section).map(cardId);
+            const ids = visibleCardsIn(section).map(cardId);
             const picked = ids.filter(id => state.selected.has(id)).length;
             box.checked = ids.length > 0 && picked === ids.length;
             box.indeterminate = picked > 0 && picked < ids.length;
@@ -607,6 +769,7 @@ export function createCharacterLibraryUi(options = {}) {
 
     function addCharacter({ groupId = UNGROUPED_ID } = {}) {
         return run(() => {
+            if (searchInput) searchInput.value = '';
             const { library, id } = addLibraryCharacter(getLibrary(), { name: '' }, { groupId, makeId });
             if (groupId) {
                 state.collapsed[collapseKeyOf(groupId)] = false;
@@ -663,12 +826,11 @@ export function createCharacterLibraryUi(options = {}) {
             if (action === 'toggle-enabled') {
                 // 只切换分组自己的开关：不改任何角色的 enabled。
                 apply(setGroupEnabled(library, groupId, !isGroupEnabled(library, groupId)));
+            } else if (action === 'toggle-lock') {
+                // 只切换分组自己的锁：不改任何角色的锁。
+                apply(setGroupLocked(library, groupId, !isGroupLocked(library, groupId)));
             } else if (action === 'add') {
                 addCharacter({ groupId });
-            } else if (action === 'rename') {
-                const name = askPrompt('分组名称', group?.name || '');
-                if (name === null || name === undefined) return;
-                apply(renameGroup(library, groupId, name));
             } else if (action === 'delete') {
                 if (!askConfirm(`确定删除分组“${group?.name || ''}”？`)) return;
                 let removeMembers = false;
@@ -678,6 +840,18 @@ export function createCharacterLibraryUi(options = {}) {
                 if (removeMembers) members.forEach(character => state.selected.delete(character.id));
                 apply(deleteGroup(library, groupId, { deleteCharacters: removeMembers }));
             }
+        });
+    }
+
+    /** 切换角色自己的锁：只改这一张卡的状态，不重绘，其他卡片里尚未保存的编辑完全不受影响。 */
+    function toggleCardLock(id) {
+        run(() => {
+            const card = findCard(id);
+            if (!card) return;
+            const library = getLibrary();
+            const next = setCharactersLocked(library, [id], card.dataset.characterLocked !== 'true');
+            card.dataset.characterLocked = String(next.characters.find(character => character.id === id)?.locked === true);
+            syncCardLock(card);
         });
     }
 
@@ -698,7 +872,7 @@ export function createCharacterLibraryUi(options = {}) {
     function runBatchAction(action) {
         if (action === 'exit') { setSelectMode(false); return; }
         if (action === 'select-all') {
-            cardsIn().forEach(card => state.selected.add(cardId(card)));
+            visibleCardsIn().forEach(card => state.selected.add(cardId(card)));
             syncSelectionControls();
             return;
         }
@@ -819,8 +993,8 @@ export function createCharacterLibraryUi(options = {}) {
 
     // ── 拖拽排序（Pointer 事件：鼠标与触屏通用）──────────────
     function clearDropMarks() {
-        document.querySelectorAll('.lwb-cl-drop-before, .lwb-cl-drop-after, .lwb-cl-drop-into').forEach((node) => {
-            node.classList.remove('lwb-cl-drop-before', 'lwb-cl-drop-after', 'lwb-cl-drop-into');
+        document.querySelectorAll('.drop-before, .drop-after, .drop-into').forEach((node) => {
+            node.classList.remove('drop-before', 'drop-after', 'drop-into');
         });
     }
 
@@ -836,7 +1010,7 @@ export function createCharacterLibraryUi(options = {}) {
             startY: event.clientY,
         };
         event.preventDefault?.();
-        try { event.target.setPointerCapture?.(event.pointerId); } catch { /* 指针已失效时忽略，仍可用文档级监听完成拖拽 */ }
+        try { event.target.setPointerCapture?.(event.pointerId); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "startDrag" }, caughtError); }
         document.body.classList.add('lwb-cl-is-dragging');
         for (const dragId of ids) {
             const node = kind === 'char'
@@ -864,15 +1038,15 @@ export function createCharacterLibraryUi(options = {}) {
             if (result.position === 'into') return null;
             const node = sections.find(section => section.dataset.groupId === result.refId);
             return result.position === 'before'
-                ? { node, mark: 'lwb-cl-drop-before', beforeGroupId: result.refId }
-                : { node, mark: 'lwb-cl-drop-after', beforeGroupId: '' };
+                ? { node, mark: 'drop-before', beforeGroupId: result.refId }
+                : { node, mark: 'drop-after', beforeGroupId: '' };
         }
 
         const section = hit.closest('.lwb-cl-group');
         // 有分组时，命中列表本身（分组之间的缝隙）不属于任何分组：取消落点，而不是当成“未分组”。
         if (!section && state.groups.length) return null;
         if (section && hit.closest('.lwb-cl-group-header')) {
-            return { node: section.querySelector('.lwb-cl-group-header'), mark: 'lwb-cl-drop-into', groupId: section.dataset.groupId || '' };
+            return { node: section.querySelector('.lwb-cl-group-header'), mark: 'drop-into', groupId: section.dataset.groupId || '' };
         }
         const container = section ? section.querySelector('.lwb-cl-group-body') : list;
         const groupId = section ? (section.dataset.groupId || '') : '';
@@ -881,13 +1055,13 @@ export function createCharacterLibraryUi(options = {}) {
         const result = resolveInsertion(items, y, state.drag.ids);
         if (result.position === 'into') {
             return section
-                ? { node: section.querySelector('.lwb-cl-group-header'), mark: 'lwb-cl-drop-into', groupId }
+                ? { node: section.querySelector('.lwb-cl-group-header'), mark: 'drop-into', groupId }
                 : null;
         }
         const node = cards.find(card => cardId(card) === result.refId);
         return result.position === 'before'
-            ? { node, mark: 'lwb-cl-drop-before', groupId, beforeId: result.refId }
-            : { node, mark: 'lwb-cl-drop-after', groupId };
+            ? { node, mark: 'drop-before', groupId, beforeId: result.refId }
+            : { node, mark: 'drop-after', groupId };
     }
 
     function onDragMove(event) {
@@ -973,12 +1147,21 @@ export function createCharacterLibraryUi(options = {}) {
     listen(list, 'click', (event) => {
         const groupButton = event.target.closest?.('[data-lwb-group-action]');
         if (groupButton) {
+            if (groupButton.dataset.lwbGroupAction === 'menu') { cardMenu.toggle(groupButton); return; }
+            // 选中菜单项：先关菜单（焦点回到“…”按钮），再执行动作。
+            if (groupButton.closest('[role="menu"]')) cardMenu.close({ restoreFocus: true });
             const section = groupButton.closest('.lwb-cl-group');
             handleGroupAction(groupButton.dataset.lwbGroupAction, section?.dataset.groupId || '', groupButton);
             return;
         }
+        const menuButton = event.target.closest?.('[data-lwb-card-action="menu"]');
+        if (menuButton) { cardMenu.toggle(menuButton); return; }
+        // 选中菜单项：先关菜单（焦点回到“…”按钮），再执行动作（删除由宿主自己的点击委托处理）。
+        if (event.target.closest?.('[role="menu"]')) cardMenu.close({ restoreFocus: true });
         const duplicateButton = event.target.closest?.('[data-lwb-card-action="duplicate"]');
-        if (duplicateButton) duplicate([duplicateButton.dataset.id]);
+        if (duplicateButton) { duplicate([duplicateButton.dataset.id]); return; }
+        const lockButton = event.target.closest?.('[data-lwb-card-action="toggle-lock"]');
+        if (lockButton) toggleCardLock(lockButton.dataset.id);
     });
 
     listen(list, 'change', (event) => {
@@ -988,17 +1171,24 @@ export function createCharacterLibraryUi(options = {}) {
             syncSelectionControls();
         } else if (box.classList?.contains('lwb-cl-group-select')) {
             const section = box.closest('.lwb-cl-group');
-            cardsIn(section).forEach((card) => {
+            visibleCardsIn(section).forEach((card) => {
                 if (box.checked) state.selected.add(cardId(card)); else state.selected.delete(cardId(card));
             });
             syncSelectionControls();
-        } else if (box.classList?.contains('lwb-cl-card-group')) {
-            run(() => apply(moveCharacters(getLibrary(), [box.dataset.cardGroup], { groupId: readSelectValue(box) })));
         } else if (box.hasAttribute?.('data-character-enabled-control')) {
             // 卡片自己的启用开关变了：不重绘，只刷新分组头的计数（分组开关不受角色开关影响）
             refreshGroupHeaders();
         }
     });
+
+    // 分组名就地改名：校验沿用 renameGroup（空名 / 重名 / 过长由它拒绝），被拒绝时 run 已提示，返回 false 让输入框还原。
+    listeners.push(bindInlineRename(list, {
+        selector: '.lwb-cl-group-name.inline-name',
+        onCommit: (input, name) => run(() => {
+            apply(renameGroup(getLibrary(), input.closest('.lwb-cl-group')?.dataset.groupId || '', name));
+            return true;
+        }) ?? false,
+    }));
 
     listen(list, 'pointerdown', (event) => {
         const charHandle = event.target.closest?.('[data-drag-char]');
@@ -1012,6 +1202,7 @@ export function createCharacterLibraryUi(options = {}) {
     listen(document, 'pointercancel', event => endDrag(event, true));
 
     buildToolbar();
+    if (searchInput) listen(searchInput, 'input', () => { filterCards(); emitChange(); });
     listen(toolbar, 'click', (event) => {
         const button = event.target.closest?.('button');
         if (!button) return;
@@ -1051,6 +1242,7 @@ export function createCharacterLibraryUi(options = {}) {
         getCharacters: ({ keepEmpty = false } = {}) => getLibrary({ keepEmpty }).characters,
         getGroups: () => state.groups.map(group => ({ ...group })),
         getCardCount: () => cardsIn().length,
+        getVisibleCardCount: () => visibleCardsIn().length,
         isRendered: () => state.rendered,
         getSelectedIds: () => [...state.selected],
         isSelectMode: () => state.selectMode,
@@ -1065,6 +1257,8 @@ export function createCharacterLibraryUi(options = {}) {
             state.destroyed = true;
             importDialog?.close();
             exportDialog?.close();
+            cardMenu.destroy();
+            groupHeights.destroy();
             listeners.splice(0).forEach(off => off());
             document.body?.classList?.remove('lwb-cl-is-dragging');
         },

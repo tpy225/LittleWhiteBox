@@ -1,3 +1,6 @@
+
+import { observeBackgroundTask } from '../../../../../shared/common/async-errors.js';
+import { installTextareaAutofit } from '../../../../draw/shared/textarea-autofit.js';
 export interface TavernDrawMarkdownImageEnhancerOptions {
     alertDialog: (options: { title?: string; message?: string; confirmText?: string; tone?: 'default' | 'danger' | 'warning' } | string) => Promise<void>;
     confirmDialog: (options: { title?: string; message?: string; confirmText?: string; cancelText?: string; tone?: 'default' | 'danger' | 'warning' } | string) => Promise<boolean>;
@@ -43,6 +46,8 @@ export function createTavernDrawMarkdownImageEnhancer(options: TavernDrawMarkdow
 
         const textarea = document.createElement('textarea');
         textarea.className = 'xb-tavern-image-edit-input';
+        textarea.setAttribute('data-autofit', ''); // 随内容长高（共用 draw/shared/textarea-autofit.js），见 buildTavernImageEditPanel
+        textarea.rows = 1;
         textarea.dataset.type = options.type;
         if (typeof options.index === 'number') {
             textarea.dataset.index = String(options.index);
@@ -108,8 +113,11 @@ export function createTavernDrawMarkdownImageEnhancer(options: TavernDrawMarkdow
         });
         editPanel.append(editLabel, editScroll, editActions);
 
+        // 文本框一行内容只占一行、最多约 8 行再滚动；面板显示后才量得出高度，所以每次打开后补量。
+        const autofit = installTextareaAutofit(editPanel);
         const setOpen = (open: boolean) => {
             editPanel.style.display = open ? 'block' : 'none';
+            if (open) {autofit.refit();}
             panelOptions.onToggle?.(open);
         };
 
@@ -131,7 +139,7 @@ export function createTavernDrawMarkdownImageEnhancer(options: TavernDrawMarkdow
                 return;
             }
             if (action === 'save-tags') {
-                void (async () => {
+                observeBackgroundTask((async () => {
                     const sceneInput = editPanel.querySelector<HTMLTextAreaElement>('textarea[data-type="scene"]');
                     const tags = String(sceneInput?.value || '').trim();
                     if (!tags) {
@@ -165,7 +173,7 @@ export function createTavernDrawMarkdownImageEnhancer(options: TavernDrawMarkdow
                         await refreshTavernImageFigure(figure, slotId, editResponse);
                     };
                     void runSave().catch(() => setTavernImageBusy(figure, false));
-                })();
+                })(), { source: import.meta.url, operation: "callback" });
             }
         });
 
@@ -342,7 +350,7 @@ export function createTavernDrawMarkdownImageEnhancer(options: TavernDrawMarkdow
             render();
         });
         useButton.addEventListener('click', () => {
-            void selectTavernImageVersion(slotId, currentIndex, figure).then(closeTavernImageGallery);
+            observeBackgroundTask(selectTavernImageVersion(slotId, currentIndex, figure).then(closeTavernImageGallery), { source: import.meta.url, operation: "callback" });
         });
         saveButton.addEventListener('click', () => {
             const current = previews[currentIndex] || previews[0];
@@ -358,7 +366,7 @@ export function createTavernDrawMarkdownImageEnhancer(options: TavernDrawMarkdow
                 .catch(() => { saveButton.disabled = false; });
         });
         deleteButton.addEventListener('click', () => {
-            void (async () => {
+            observeBackgroundTask((async () => {
                 if (!await options.confirmDialog({
                     title: '删除图片',
                     message: '确定删除这张图片吗？',
@@ -368,7 +376,7 @@ export function createTavernDrawMarkdownImageEnhancer(options: TavernDrawMarkdow
                 const current = previews[currentIndex] || previews[0];
                 const imgId = String(current?.imgId || '').trim();
                 if (!imgId) {return;}
-                void options.requestHost('xb-tavern:draw-image-delete', { payload: { slotId, imgId } })
+                await options.requestHost('xb-tavern:draw-image-delete', { payload: { slotId, imgId } })
                     .then((deleteResponse) => refreshTavernImageFigure(figure as HTMLElement, slotId, deleteResponse))
                     .then(() => {
                         previews.splice(currentIndex, 1);
@@ -383,9 +391,9 @@ export function createTavernDrawMarkdownImageEnhancer(options: TavernDrawMarkdow
                             }
                         });
                         closeTavernImageGallery();
-                        void openTavernImageGallery(slotId, figure);
+                        return openTavernImageGallery(slotId, figure);
                     });
-            })();
+            })(), { source: import.meta.url, operation: 'deleteImage' });
         });
         render();
     }
@@ -501,7 +509,7 @@ export function createTavernDrawMarkdownImageEnhancer(options: TavernDrawMarkdow
         image.alt = result.tags ? `配图：${String(result.tags)}` : '配图';
         image.loading = 'lazy';
         image.addEventListener('click', () => {
-            void openTavernImageGallery(slotId, figure);
+            observeBackgroundTask(openTavernImageGallery(slotId, figure), { source: import.meta.url, operation: "callback" });
         });
         wrap.append(image);
 
@@ -591,17 +599,17 @@ export function createTavernDrawMarkdownImageEnhancer(options: TavernDrawMarkdow
             event.preventDefault();
             event.stopPropagation();
             if (currentIndex < historyCount - 1) {
-                void selectIndex(currentIndex + 1);
+                observeBackgroundTask(selectIndex(currentIndex + 1), { source: import.meta.url, operation: "callback" });
             }
         });
         newerButton.addEventListener('click', (event) => {
             event.preventDefault();
             event.stopPropagation();
             if (currentIndex > 0) {
-                void selectIndex(currentIndex - 1);
+                observeBackgroundTask(selectIndex(currentIndex - 1), { source: import.meta.url, operation: "callback" });
                 return;
             }
-            void refreshImage();
+            observeBackgroundTask(refreshImage(), { source: import.meta.url, operation: "callback" });
         });
         trigger.addEventListener('click', (event) => {
             event.preventDefault();
@@ -627,11 +635,11 @@ export function createTavernDrawMarkdownImageEnhancer(options: TavernDrawMarkdow
                     })
                     .catch(() => setTavernImageBusy(figure, false));
             } else if (action === 'refresh-image') {
-                void refreshImage();
+                observeBackgroundTask(refreshImage(), { source: import.meta.url, operation: "callback" });
             } else if (action === 'edit-tags') {
                 openEditor();
             } else if (action === 'delete-image') {
-                void (async () => {
+                observeBackgroundTask((async () => {
                     if (!await options.confirmDialog({
                         title: '删除图片',
                         message: '确定删除这张图片吗？',
@@ -642,7 +650,7 @@ export function createTavernDrawMarkdownImageEnhancer(options: TavernDrawMarkdow
                     void options.requestHost('xb-tavern:draw-image-delete', { payload: { slotId } })
                         .then((response) => refreshTavernImageFigure(figure, slotId, response))
                         .catch(() => setTavernImageBusy(figure, false));
-                })();
+                })(), { source: import.meta.url, operation: "callback" });
             }
         });
     }

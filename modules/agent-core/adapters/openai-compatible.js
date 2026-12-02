@@ -1,6 +1,9 @@
 import OpenAI from 'openai';
+import { GOOGLE_SYNTHETIC_HISTORY_SIGNATURE, googleSignatureFromToolId } from '../../../shared/host-llm/google-tool-history.js';
+import { buildSamplingParameters } from '../sampling.js';
 import { resolveAgentAuth } from '../provider-auth.js';
-import { requireResponseCompletion } from '../runtime/response-completion.js';
+import { attachRequestInspection, readResponseCompletion } from '../runtime/response-completion.js';
+import { getToolResultImageLabel } from '../runtime/tool-result-context.js';
 import {
     getLastUserMessageIndex,
     shouldPreserveHistoricalReasoning,
@@ -16,16 +19,18 @@ import {
     shouldOmitTemperatureForReasoning,
 } from '../reasoning-capabilities.js';
 import { isReasoningOutputVisible } from '../reasoning-config.js';
+import { prepareGeminiRelayRequest } from './gemini-relay.js';
 import {
-    extractLooseField,
-    findLooseKeyMatch,
-    repairLooseToolArguments,
-} from '../runtime/loose-tool-arguments.js';
-import {
-    findPartialTextToolStart,
-    findTextToolStart,
-    scanTextToolBlocks,
+    scanAssistantText,
+    decodeTextToolCalls,
 } from './text-tool-protocol.js';
+import {
+    resolveToolProtocolMarker,
+    stripToolProtocolMarker,
+} from './tool-protocol-marker.js';
+const ERROR_SOURCE = "modules/agent-core/adapters/openai-compatible.js";
+// Per-response wire indexes only; never serialized into tool history.
+const streamToolIndexes = new WeakMap();
 
 function parseArgumentsForTaggedReplay(text) {
     try {
@@ -66,10 +71,6 @@ function isPlainObject(value) {
     return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function hasTaggedToolCallStart(text = '') {
-    return !!findTextToolStart(String(text || ''));
-}
-
 function stringifyToolArguments(value) {
     if (typeof value === 'string') return value;
     if (value === undefined || value === null) return '{}';
@@ -78,48 +79,6 @@ function stringifyToolArguments(value) {
     } catch {
         return '{}';
     }
-}
-
-function normalizeTaggedToolArguments(argumentsValue, toolName = '') {
-    const text = stringifyToolArguments(argumentsValue);
-    try {
-        JSON.parse(text);
-        return text;
-    } catch {
-        // Keep unrecoverable text for tool-layer validation and corrective replay.
-        return repairLooseToolArguments(text, toolName) || text;
-    }
-}
-
-function extractLooseArgumentsTextFromToolPayload(payloadText = '') {
-    const source = String(payloadText || '');
-    const match = findLooseKeyMatch(source, 'arguments');
-    if (!match) return '';
-    let start = match.end;
-    while (/\s/.test(source[start] || '')) start += 1;
-    const first = source[start] || '';
-    if (first === '{') {
-        return source.slice(start).replace(/\}\s*$/, '').trimEnd();
-    }
-    if (first === '"') {
-        return source.slice(start + 1).replace(/"\s*\}\s*$/, '').trimEnd();
-    }
-    return source.slice(start).replace(/\}\s*$/, '').trimEnd();
-}
-
-function parseLooseTaggedToolPayload(payloadText = '') {
-    const source = String(payloadText || '').trim();
-    const name = extractLooseField(source, 'name', ['id', 'arguments'])
-        || extractLooseField(source, 'toolName', ['id', 'arguments'])
-        || '';
-    const id = extractLooseField(source, 'id', ['name', 'toolName', 'arguments']);
-    const argumentsText = extractLooseArgumentsTextFromToolPayload(source);
-    if (!name || !argumentsText) return null;
-    return {
-        id,
-        name,
-        arguments: normalizeTaggedToolArguments(argumentsText, name),
-    };
 }
 
 function normalizeToolCallForReplay(toolCall, index = 0, fallbackPrefix = 'openai-tool') {
@@ -135,7 +94,7 @@ function normalizeToolCallForReplay(toolCall, index = 0, fallbackPrefix = 'opena
     normalized.function = {
         ...(cloneJson(toolFunction) || {}),
         name,
-        arguments: stringifyToolArguments(toolFunction.arguments),
+        arguments: toolFunction.arguments === undefined ? '' : stringifyToolArguments(toolFunction.arguments),
     };
     return normalized;
 }
@@ -151,6 +110,10 @@ function hasThoughtSignatureMatching(value, predicate) {
         return value.some((item) => hasThoughtSignatureMatching(item, predicate));
     }
     if (!isPlainObject(value)) return false;
+    // Some relays carry the signature only in the ID; keep both its bytes and
+    // the complete parallel batch opaque, just like an explicit signature field.
+    const idSignature = googleSignatureFromToolId(value.id);
+    if (idSignature !== undefined && predicate(idSignature)) return true;
     return Object.entries(value).some(([key, nestedValue]) => {
         const normalizedKey = String(key || '').replace(/[_-]/g, '').toLowerCase();
         if (normalizedKey === 'thoughtsignature') return predicate(nestedValue);
@@ -185,8 +148,9 @@ const warnedCorruptedSignedHistoryMessages = new WeakSet();
 function sanitizeOpenAICompatibleMessage(message) {
     if (!isPlainObject(message)) return null;
     const cloned = cloneJson(message) || {};
-    if (typeof cloned.content === 'string' && hasTaggedToolCallStart(cloned.content)) {
-        cloned.content = stripTaggedToolCallsForDisplay(extractThinkTaggedContent(cloned.content).cleaned);
+    if (typeof cloned.content === 'string') {
+        const analysis = analyzeAssistantText(cloned.content);
+        if (analysis.scan.segments.some(segment => segment.kind === 'tool')) cloned.content = analysis.text;
     }
     if (Array.isArray(cloned.tool_calls)) {
         const normalizedToolCalls = normalizeToolCallsForReplay(cloned.tool_calls);
@@ -207,6 +171,14 @@ export function buildToolCallResultsFromOpenAI(toolCalls = [], fallbackPrefix = 
     }));
 }
 
+const THOUGHT_PART_LABELS = {
+    reasoning_text: '推理文本',
+    summary_text: '推理摘要',
+    thinking: '思考块',
+    reasoning: '思考块',
+    reasoning_content: '思考块',
+};
+
 export function flattenTextContent(content) {
     if (typeof content === 'string') return content;
     if (!Array.isArray(content)) return '';
@@ -214,52 +186,58 @@ export function flattenTextContent(content) {
         .map((part) => {
             if (!part) return '';
             if (typeof part === 'string') return part;
+            if (Object.hasOwn(THOUGHT_PART_LABELS, part.type)) return '';
             return part.text || part.content || '';
         })
         .filter(Boolean)
-        .join('\n');
+        .join('');
 }
 
-export function extractThinkTaggedContent(text = '') {
+export function analyzeAssistantText(text = '', options = {}) {
+    const scan = scanAssistantText(text, options);
     const thoughts = [];
-    const source = String(text || '');
-    let cursor = 0;
+    const { source, segments } = scan;
     let cleaned = '';
-    for (const match of source.matchAll(/<think>([\s\S]*?)<\/think>/gi)) {
-        const toolStart = findTextToolStart(source, cursor);
-        if (toolStart && toolStart.index < match.index) break;
-        cleaned += source.slice(cursor, match.index);
-        pushThought(thoughts, '思考块', match[1]);
-        cursor = match.index + match[0].length;
+    let visibleText = '';
+    let firstTool;
+    for (const segment of segments) {
+        if (segment.kind === 'thought') {
+            pushThought(thoughts, '思考块', source.slice(segment.contentStart, segment.contentEnd));
+            continue;
+        }
+        if (segment.kind === 'pending') continue;
+        cleaned += source.slice(segment.start, segment.end);
+        if (segment.kind === 'tool') firstTool ||= segment;
+        else if (!firstTool) visibleText += source.slice(segment.start, segment.end);
     }
-    cleaned = (cleaned + source.slice(cursor)).trim();
+    const draft = [];
+    if (firstTool && !firstTool.partial) {
+        const body = source.slice(firstTool.start, firstTool.end);
+        const name = firstTool.protocol === 'json'
+            ? body.match(/["']?name["']?\s*:\s*["']([^"']+)/i)?.[1]
+            : body.match(/<[｜|]+DSML[｜|]+\s*invoke\s+name="([^"]+)"/i)?.[1];
+        draft.push({ id: 'tagged-json-draft', name: name || '工具调用', arguments: '{}', draft: true });
+    }
     return {
-        cleaned,
+        scan,
+        cleaned: cleaned.trim(),
+        text: visibleText.trim(),
         thoughts,
+        draft,
     };
 }
 
-export function stripTaggedToolCallsForDisplay(text = '', { streaming = false } = {}) {
-    const source = String(text || '');
-    const firstToolTag = findTextToolStart(source)?.index ?? (streaming ? findPartialTextToolStart(source) : -1);
-    if (firstToolTag < 0) return source.trim();
-    return source.slice(0, firstToolTag).trim();
+export function extractThinkTaggedContent(text = '') {
+    const { cleaned, thoughts } = analyzeAssistantText(text);
+    return { cleaned, thoughts };
+}
+
+export function stripTaggedToolCallsForDisplay(text = '', options = {}) {
+    return analyzeAssistantText(text, options).text;
 }
 
 export function buildTaggedToolCallDraft(text = '') {
-    const source = String(text || '');
-    if (!hasTaggedToolCallStart(source)) return [];
-    const start = findTextToolStart(source);
-    const body = source.slice(start.index);
-    const nameMatch = /^<tool_call/i.test(start[0])
-        ? body.match(/["']?name["']?\s*:\s*["']([^"']+)/i)
-        : body.match(/<[｜|]+DSML[｜|]+\s*invoke\s+name="([^"]+)"/i);
-    return [{
-        id: 'tagged-json-draft',
-        name: nameMatch?.[1] || '工具调用',
-        arguments: '{}',
-        draft: true,
-    }];
+    return analyzeAssistantText(text).draft;
 }
 
 function collectThoughtsFromUnknown(thoughts, value, label) {
@@ -313,16 +291,9 @@ export function extractThoughtsFromMessage(message = {}, choice = {}) {
     if (Array.isArray(message.content)) {
         message.content.forEach((part) => {
             if (!part || typeof part !== 'object') return;
-            if (part.type === 'reasoning_text') {
-                pushThought(thoughts, '推理文本', part.text);
-                return;
-            }
-            if (part.type === 'summary_text') {
-                pushThought(thoughts, '推理摘要', part.text);
-                return;
-            }
-            if (part.type === 'thinking' || part.type === 'reasoning' || part.type === 'reasoning_content') {
-                pushThought(thoughts, '思考块', part.text || part.content || part.reasoning || '');
+            if (Object.hasOwn(THOUGHT_PART_LABELS, part.type)) {
+                pushThought(thoughts, THOUGHT_PART_LABELS[part.type],
+                    part.text || part.content || part.thinking || part.reasoning || part.reasoning_content || '');
             }
         });
     }
@@ -331,41 +302,12 @@ export function extractThoughtsFromMessage(message = {}, choice = {}) {
 }
 
 export function extractTaggedToolCalls(content = '') {
-    const source = String(content || '');
-    const results = [];
-
-    scanTextToolBlocks(source).forEach((block) => {
-        if (block.calls) {
-            results.push(...block.calls);
-            return;
-        }
-        try {
-            const parsed = JSON.parse(block.payload);
-            results.push({
-                id: parsed.id,
-                name: String(parsed.name || ''),
-                arguments: normalizeTaggedToolArguments(parsed.arguments, parsed.name),
-            });
-        } catch {
-            const repaired = parseLooseTaggedToolPayload(block.payload);
-            if (repaired) results.push(repaired);
-        }
-    });
-    const calls = results.filter((item) => item.name);
-    const usedIds = new Set(calls.filter(item => item.id).map(item => String(item.id)));
-    return calls.map((call, index) => {
-        if (call.id) return call;
-        let number = index + 1;
-        while (usedIds.has(`tool-call-${number}`)) number += 1;
-        const id = `tool-call-${number}`;
-        usedIds.add(id);
-        return { ...call, id };
-    });
+    return decodeTextToolCalls(scanAssistantText(content));
 }
 
-export function extractResponseTaggedToolCalls(task, content, message, requestInspection) {
+export function extractResponseTaggedToolCalls(task, analysis, message, requestInspection) {
     try {
-        return extractTaggedToolCalls(content);
+        return decodeTextToolCalls(analysis.scan);
     } catch (error) {
         Object.assign(error, captureRawAssistantMessage(task, message));
         if (requestInspection) error.requestInspection = requestInspection;
@@ -396,6 +338,53 @@ function shouldForceDeepSeekReasoningContent(model = '') {
 
 export function isClaudeLikeModel(model = '') {
     return /claude/i.test(String(model || ''));
+}
+
+const PROMPT_CACHE_CONTROL = Object.freeze({ type: 'ephemeral' });
+// Chat Completions streams report usage only when asked; the final chunk then carries it.
+const STREAM_USAGE_OPTIONS = Object.freeze({ include_usage: true });
+
+function markCacheBreakpoint(message) {
+    const index = Array.isArray(message.content)
+        ? message.content.findLastIndex(item => item?.type === 'text' && String(item.text || '').trim())
+        : -1;
+    if (index < 0) return false;
+    // Content arrays can be shared with the caller's history; mark a copy.
+    message.content = message.content.map((item, position) => (position === index
+        ? { ...item, cache_control: { ...PROMPT_CACHE_CONTROL } }
+        : item));
+    return true;
+}
+
+// Claude caches only at explicit cache_control breakpoints; relays forwarding to Anthropic
+// (OpenRouter's documented form) read them on text parts. Tools precede system in Claude's
+// prefix, so the system breakpoint also covers tool definitions. A trailing assistant
+// prefill changes every turn and is not a breakpoint.
+// Relays read the breakpoint on text parts only. Preserve a text anchor after
+// a trailing image on every replay, not just the request that marks it.
+function withTrailingImageLabel(message) {
+    const content = message.content;
+    // One shape whether or not the marker sits here, so the replay stays byte-identical.
+    if (message.role !== 'assistant' && typeof content === 'string') {
+        return content.trim() ? { ...message, content: [{ type: 'text', text: content }] } : message;
+    }
+    if (message.role === 'assistant' || message.role === 'system' || !Array.isArray(content)) return message;
+    const last = content.findLast(part => part?.type !== 'text' || String(part.text || '').trim());
+    if (last?.type !== 'image_url') return message;
+    const label = getToolResultImageLabel(last);
+    if (label && content.includes(label)) return { ...message, content: [...content.filter(part => part !== label), label] };
+    const images = content.some(part => part?.type === 'text' && String(part.text || '').trim())
+        ? [last] : content.filter(part => part?.type === 'image_url');
+    return { ...message, content: [...content, { type: 'text', text: images.map(part => part.name || 'image').join(', ') }] };
+}
+
+export function applyClaudePromptCaching(messages = []) {
+    const marked = messages.map(message => withTrailingImageLabel({ ...message }));
+    const system = marked.find(message => message.role === 'system');
+    if (system) markCacheBreakpoint(system);
+    const last = marked.findLast(message => message.role !== 'assistant' && message.role !== 'system');
+    if (last) markCacheBreakpoint(last);
+    return marked;
 }
 
 function usesMaxCompletionTokens(model = '') {
@@ -439,17 +428,55 @@ export function normalizeFinalClaudeLikeMessageRole(messages = [], model = '') {
     ));
 }
 
-function ensureReasoningContentForToolCalls(message, model = '') {
-    if (!isPlainObject(message)) return message;
-    if (!shouldForceDeepSeekReasoningContent(model)) return message;
-    if (!Array.isArray(message.tool_calls) || !message.tool_calls.length) return message;
-    if (Object.prototype.hasOwnProperty.call(message, 'reasoning_content')) {
-        return message;
-    }
+export const TOOL_HISTORY_REASONING_MISSING = Object.freeze({
+    code: 'AGENT_TOOL_HISTORY_REASONING_MISSING',
+    message: 'DeepSeek 思考模式下调用工具时，历史里每次工具调用都必须带非空思考内容；'
+        + '有一条工具调用既无思考也无说明文字。请为该条助手消息补上说明文字，或关闭思考。',
+});
+
+/**
+ * A Gemini batch is signed as a whole: real replies sign only the first parallel call.
+ * Only a batch without any signature (caller-built or another model's) gets the marker.
+ */
+function signUnsignedGeminiToolCalls(message, model = '') {
+    if (resolveModelFamily(model) !== 'gemini' || !message.tool_calls?.length
+        || message.tool_calls.some((toolCall) => hasThoughtSignatureField(toolCall))) return message;
     return {
         ...message,
-        reasoning_content: '',
+        tool_calls: message.tool_calls.map((toolCall) => ({
+            ...toolCall,
+            extra_content: {
+                ...toolCall.extra_content,
+                // Google OpenAI-compatible uses snake_case; Gemini relay conversions also use camelCase.
+                // Both carry the same marker. Real signed batches never pass through this projection.
+                google: { ...toolCall.extra_content?.google,
+                    thought_signature: GOOGLE_SYNTHETIC_HISTORY_SIGNATURE,
+                    thoughtSignature: GOOGLE_SYNTHETIC_HISTORY_SIGNATURE },
+            },
+        })),
     };
+}
+
+/**
+ * DeepSeek thinking with tools rejects replayed tool calls without non-empty reasoning.
+ * Reasoning a model returned is replayed verbatim. A call without any states its intent in
+ * the message text, its only truthful reasoning. A caller-built call without text cannot be
+ * sent under thinking; a reply this protocol returned (`nativeReply`) without reasoning or
+ * text came from a turn that did not think and is replayed as returned.
+ */
+function completeToolCallReasoning(message, model, { thinkingWithTools, nativeReply }) {
+    if (!message.tool_calls?.length || !shouldForceDeepSeekReasoningContent(model)) return message;
+    if (typeof message.reasoning_content === 'string' && message.reasoning_content) return message;
+    if (!thinkingWithTools) return { ...message, reasoning_content: '' };
+    const text = typeof message.content === 'string' ? message.content : '';
+    if (!text.trim() && !nativeReply) {
+        throw Object.assign(new Error(TOOL_HISTORY_REASONING_MISSING.message), { code: TOOL_HISTORY_REASONING_MISSING.code });
+    }
+    return { ...message, reasoning_content: text.trim() ? text : '' };
+}
+
+function projectToolCallReplay(message, model, options) {
+    return completeToolCallReasoning(signUnsignedGeminiToolCalls(message, model), model, options);
 }
 
 const APPENDABLE_STRING_FIELDS = new Set([
@@ -552,13 +579,18 @@ export function buildProviderPayload(message, choice = {}) {
 export function mergeReplayMessages(existing = {}, next = {}) {
     if (!isPlainObject(existing)) return cloneJson(next);
     if (!isPlainObject(next)) return cloneJson(existing);
-    return mergeReplayValue(cloneJson(existing) || {}, next, '');
+    const merged = mergeReplayValue(cloneJson(existing) || {}, next, '');
+    // A final content array is a complete snapshot, not another stream delta.
+    // Concatenating it with the accumulated array would execute text tools twice.
+    if (Array.isArray(next.content)) merged.content = cloneJson(next.content);
+    return merged;
 }
 
-export function buildNativeMessages(task, model = '', { preserveReasoningContent = false } = {}) {
-    const sourceMessages = Array.isArray(task.messages) ? task.messages : [];
-    const lastUserIndex = getLastUserMessageIndex(sourceMessages);
-    const normalizedMessages = [];
+export function buildNativeMessages(task, model = '', { preserveReasoningContent = false, replayAllNativeMessages = false } = {}) {
+    const sourceMessages = stripToolProtocolMarker(Array.isArray(task.messages) ? task.messages : []);
+    // A cached Claude prefix must keep each sent tool call whole after the next user turn.
+    const lastUserIndex = replayAllNativeMessages ? -1 : getLastUserMessageIndex(sourceMessages);
+    const collectedMessages = [];
     let skipCorruptedToolResults = false;
 
     sourceMessages.forEach((message, index) => {
@@ -608,12 +640,12 @@ export function buildNativeMessages(task, model = '', { preserveReasoningContent
         // normally keep only content/tool calls; the direct DeepSeek thinking adapter
         // separately retains reasoning_content below, including text-only replies.
         if (shouldReplayFullNativeMessage(preserved, index, lastUserIndex)) {
-            normalizedMessages.push(ensureReasoningContentForToolCalls({
+            collectedMessages.push(projectToolCallReplay({
                 ...preserved,
                 ...(topLevelToolCalls.length && !hasPreservedSignedToolCalls ? {
                     tool_calls: topLevelToolCalls,
                 } : {}),
-            }, model));
+            }, model, { thinkingWithTools: preserveReasoningContent, nativeReply: true }));
             return;
         }
 
@@ -636,8 +668,12 @@ export function buildNativeMessages(task, model = '', { preserveReasoningContent
             baseMessage.tool_calls = topLevelToolCalls;
         }
 
-        normalizedMessages.push(ensureReasoningContentForToolCalls(baseMessage, model));
+        collectedMessages.push(projectToolCallReplay(baseMessage, model,
+            { thinkingWithTools: preserveReasoningContent, nativeReply: !!preserved }));
     });
+
+    // 原生模式工具走独立 tools 字段，工具说明占位标记不能泄漏给服务端；先剔除再合并 system。
+    const normalizedMessages = collectedMessages;
 
     const systemPrompt = String(task.systemPrompt || '').trim();
     if (systemPrompt) {
@@ -679,9 +715,9 @@ function buildTaggedProtocolPrompt(task) {
         task.systemPrompt || '',
         '如果你需要调用工具，不要使用原生 tool calling 字段。',
         toolChoiceInstruction,
-        '用 <tool_call> 和 </tool_call> 明确 JSON 范围，请严格输出如下边界标记和包裹的 JSON，不要改写边界标记：',
-        '<tool_call>{"name":"工具名","arguments":{...}}</tool_call>',
-        '如果需要多个工具调用，可以连续输出多段 <tool_call> ... </tool_call>。',
+        'Each tool call is one complete JSON object enclosed by <tool_call> and </tool_call>.',
+        'The object contains name (a tool name from the list below) and arguments (a JSON object matching that tool\'s parameter schema).',
+        'For multiple calls in one reply, close the current </tool_call> before opening the next <tool_call>.',
         '在输出第一个 <tool_call> 之前，可根据任务复杂度决定是否需要先说明：简单查询可直接输出 <tool_call>；复杂任务可先简要说明你准备查什么或怎么查。',
         '一旦开始输出第一个 <tool_call>，就不要再继续输出面向用户的正文、解释、总结或补充；把本轮需要的 tool_call 连续输出完就结束。',
         toolDescriptions ? `可用工具:\n${toolDescriptions}` : '',
@@ -691,7 +727,11 @@ function buildTaggedProtocolPrompt(task) {
 export function buildTaggedMessages(task, model = '') {
     const toolNameById = new Map();
     const messages = [];
-    const sourceMessages = Array.isArray(task.messages) ? task.messages : [];
+    const markerResolved = resolveToolProtocolMarker(
+        Array.isArray(task.messages) ? task.messages : [],
+        () => buildTaggedProtocolPrompt({ ...task, systemPrompt: '' }),
+    );
+    const sourceMessages = markerResolved.messages;
 
     sourceMessages.forEach((message) => {
         if (message.role === 'assistant') {
@@ -747,6 +787,12 @@ export function buildTaggedMessages(task, model = '') {
             content: message.content,
         });
     });
+
+    // 显式标记仅决定工具说明的位置，不取代调用方的静态 systemPrompt。
+    if (markerResolved.found) {
+        if (task.systemPrompt) messages.unshift({ role: 'system', content: task.systemPrompt });
+        return normalizeFinalClaudeLikeMessageRole(messages, model);
+    }
 
     if (!messages.length || messages[0].role !== 'system') {
         messages.unshift({
@@ -825,13 +871,61 @@ function appendStreamDeltaField(target, key, value) {
     appendStreamField(target, key, value);
 }
 
+function resolveStreamToolCallIndex(calls, delta, batchSize, wireIndexes) {
+    const id = delta?.id;
+    const idIndex = id ? calls.findIndex(call => call?.id === id) : -1;
+    const wireIndex = delta?.index == null ? undefined : Number(delta.index);
+    const candidates = wireIndex === undefined
+        ? calls.flatMap((call, index) => call ? [index] : [])
+        : [...(wireIndexes.get(wireIndex) || (calls[wireIndex] ? [wireIndex] : []))];
+    let index;
+    if (id) {
+        // Distinct IDs identify distinct calls even when a relay reuses index 0.
+        // Keep ordinary indexed ordering and allow an ID to arrive after its slot.
+        if (idIndex >= 0) {
+            index = idIndex;
+        } else if (wireIndex !== undefined && candidates.length === 1 && !calls[candidates[0]]?.id) {
+            index = candidates[0];
+        } else {
+            index = wireIndex !== undefined && !calls[wireIndex] ? wireIndex : calls.length;
+        }
+    } else if (candidates.length === 1 && (wireIndex !== undefined || batchSize === 1)) {
+        index = candidates[0];
+    } else if (wireIndex !== undefined && !candidates.length) {
+        index = wireIndex;
+    } else if (batchSize === 1 && typeof delta?.function?.arguments === 'string' && delta.function.arguments.trim()
+        && !delta.function.name) {
+        // Sequential calls can omit identity on argument tails. A complete JSON
+        // object cannot accept another non-whitespace argument fragment.
+        const unfinished = candidates.filter(candidate => !isRestorableToolArguments(calls[candidate]?.function?.arguments));
+        if (unfinished.length === 1) {
+            index = unfinished[0];
+        }
+    }
+    if (index === undefined && batchSize === 1 && calls.filter(Boolean).length <= 1) {
+        index = Math.max(0, calls.findIndex(Boolean));
+    }
+    if (!Number.isSafeInteger(index) || index < 0
+        || (wireIndex !== undefined && (!Number.isSafeInteger(wireIndex) || wireIndex < 0))) {
+        const error = new Error('Cannot associate a streamed tool-call fragment with a unique call.');
+        error.code = 'OPENAI_COMPATIBLE_TOOL_CALL_IDENTITY_INVALID';
+        throw error;
+    }
+    return index;
+}
+
 function appendStreamToolCalls(target, toolCalls = []) {
     if (!Array.isArray(toolCalls) || !toolCalls.length) return;
     if (!Array.isArray(target.tool_calls)) {
         target.tool_calls = [];
     }
+    let wireIndexes = streamToolIndexes.get(target.tool_calls);
+    if (!wireIndexes) {
+        wireIndexes = new Map();
+        streamToolIndexes.set(target.tool_calls, wireIndexes);
+    }
     toolCalls.forEach((toolCallDelta) => {
-        const index = Number(toolCallDelta?.index ?? 0);
+        const index = resolveStreamToolCallIndex(target.tool_calls, toolCallDelta, toolCalls.length, wireIndexes);
         const current = target.tool_calls[index] || {};
         const nextToolCall = { ...current };
 
@@ -851,6 +945,12 @@ function appendStreamToolCalls(target, toolCalls = []) {
         });
 
         target.tool_calls[index] = nextToolCall;
+        if (toolCallDelta?.index != null) {
+            const wireIndex = Number(toolCallDelta.index);
+            const slots = wireIndexes.get(wireIndex) || new Set();
+            slots.add(index);
+            wireIndexes.set(wireIndex, slots);
+        }
     });
 }
 
@@ -978,8 +1078,8 @@ async function readSseEventsFromResponse(response, onEvent) {
     } catch (error) {
         try {
             await reader.cancel();
-        } catch {
-            // A failed stream can also reject cancellation; preserve the original failure.
+        } catch (caughtError) {
+            console.debug({ source: ERROR_SOURCE, operation: "readSseEventsFromResponse" }, caughtError);
         }
         throw error;
     } finally {
@@ -996,11 +1096,43 @@ function describeOpenAICompatibleHttpError(rawText, status) {
             if (typeof message === 'string' && message.trim()) {
                 return message.trim();
             }
-        } catch {
-            // Keep the provider response below when it is not valid JSON.
+        } catch (caughtError) {
+            if (!(caughtError instanceof SyntaxError)) {
+                console.warn({ source: ERROR_SOURCE, operation: "describeOpenAICompatibleHttpError" }, caughtError);
+            }
         }
     }
     return source || `OpenAI 兼容流式请求失败（HTTP ${status}）`;
+}
+
+// Response metadata lets a relay's HTTP 200 with empty choices be diagnosed.
+function describeCompletionResponse(response, choice, message) {
+    return {
+        transport: 'json',
+        id: response?.id ?? null,
+        model: response?.model ?? null,
+        topLevelKeys: Object.keys(response || {}),
+        choiceCount: Array.isArray(response?.choices) ? response.choices.length : 0,
+        choiceKeys: Object.keys(choice || {}),
+        finishReason: choice?.finish_reason ?? null,
+        contentLength: flattenTextContent(message?.content).length,
+        toolCallCount: Array.isArray(message?.tool_calls) ? message.tool_calls.length : 0,
+        refused: Boolean(message?.refusal),
+        usage: response?.usage ?? null,
+        // Provider error messages can echo API keys; retain presence, never the raw object.
+        hasError: response?.error != null,
+    };
+}
+
+function describeStreamedResponse(snapshot, finishReason, model) {
+    return {
+        transport: 'stream',
+        model: model ?? null,
+        finishReason: finishReason ?? null,
+        contentLength: getStreamedSnapshotText(snapshot).length,
+        toolCallCount: getStreamedSnapshotToolCalls(snapshot).length,
+        refused: Boolean(snapshot?.refusal),
+    };
 }
 
 export class OpenAICompatibleAdapter {
@@ -1023,23 +1155,29 @@ export class OpenAICompatibleAdapter {
         const reasoning = effectiveReasoning;
         const toolMode = this.config.toolMode || 'native';
         const isTaggedMode = toolMode === 'tagged-json' && Array.isArray(task.tools) && task.tools.length > 0;
+        const modelFamily = resolveModelFamily(this.config.model);
         const nativeTools = !isTaggedMode && Array.isArray(task.tools) && task.tools.length
             ? task.tools
             : null;
         const deepSeekThinkingWithTools = shouldPreserveHistoricalReasoning(
             { ...this.config, provider: 'openai-compatible' }, nativeTools, reasoning,
         );
+        const samplingParams = buildSamplingParameters('openai-compatible', this.config.sampling);
+        const messages = isTaggedMode ? buildTaggedMessages(task, this.config.model) : buildNativeMessages(task, this.config.model, {
+            preserveReasoningContent: deepSeekThinkingWithTools,
+            replayAllNativeMessages: modelFamily === 'claude',
+        });
+        const prepared = prepareGeminiRelayRequest(this.config.model, nativeTools, messages, isTaggedMode);
         const body = {
             model: this.config.model,
-            messages: isTaggedMode ? buildTaggedMessages(task, this.config.model) : buildNativeMessages(task, this.config.model, {
-                preserveReasoningContent: deepSeekThinkingWithTools,
-            }),
-            ...(nativeTools ? { tools: nativeTools, tool_choice: task.toolChoice || 'auto' } : {}),
+            messages: modelFamily === 'claude' ? applyClaudePromptCaching(prepared.messages) : prepared.messages,
+            ...(prepared.tools ? { tools: prepared.tools, tool_choice: task.toolChoice || 'auto' } : {}),
             ...(task.maxTokens
                 ? (usesMaxCompletionTokens(this.config.model)
                     ? { max_completion_tokens: task.maxTokens }
                     : { max_tokens: task.maxTokens })
                 : {}),
+            ...samplingParams,
         };
         // Inherit can enable thinking too. Only an explicit off permits forced tools;
         // the separate SillyTavern adapter cannot guarantee delivery of that control.
@@ -1061,7 +1199,7 @@ export class OpenAICompatibleAdapter {
             || resolveTaskReasoning('openai-compatible', this.config, task.reasoning);
         const body = {
             ...(options.body || this.buildRequestBody(task, effectiveReasoning)),
-            ...(stream ? { stream: true } : {}),
+            ...(stream ? { stream: true, stream_options: STREAM_USAGE_OPTIONS } : {}),
         };
         const baseUrl = String(this.config.baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '');
         const controlFields = {
@@ -1099,6 +1237,7 @@ export class OpenAICompatibleAdapter {
             body: JSON.stringify({
                 ...body,
                 stream: true,
+                stream_options: STREAM_USAGE_OPTIONS,
             }),
             signal: task.signal,
         });
@@ -1107,7 +1246,14 @@ export class OpenAICompatibleAdapter {
             const errorText = await response.text().catch(() => '');
             const error = new Error(describeOpenAICompatibleHttpError(errorText, response.status));
             error.status = response.status;
+            error.headers = response.headers;
             error.body = errorText;
+            try {
+                error.error = JSON.parse(errorText)?.error;
+            } catch (parseError) {
+                if (!(parseError instanceof SyntaxError)) throw parseError;
+                // Non-JSON failures retain their original body and HTTP metadata.
+            }
             throw error;
         }
         const assistantSnapshot = {
@@ -1115,6 +1261,7 @@ export class OpenAICompatibleAdapter {
         };
         let lastFinishReason;
         let lastModel = this.config.model;
+        let usage;
 
         await readSseEventsFromResponse(response, (payload) => {
             if (payload?.error) {
@@ -1122,20 +1269,21 @@ export class OpenAICompatibleAdapter {
                 throw new OpenAI.APIError(undefined, payload.error, undefined, response.headers);
             }
             lastModel = payload?.model || lastModel;
+            if (payload?.usage) usage = payload.usage;
             const choice = payload?.choices?.[0];
             accumulateStreamedAssistantSnapshot(assistantSnapshot, choice);
             if (choice?.finish_reason) {
                 lastFinishReason = choice.finish_reason;
             }
 
-            const thinkTagged = extractThinkTaggedContent(getStreamedSnapshotText(assistantSnapshot));
+            const thinkTagged = analyzeAssistantText(getStreamedSnapshotText(assistantSnapshot), { streaming: true });
             const standardToolCalls = getStreamedSnapshotToolCalls(assistantSnapshot);
             const progressToolCalls = standardToolCalls.length
                 ? standardToolCalls
-                : buildTaggedToolCallDraft(thinkTagged.cleaned);
+                : thinkTagged.draft;
             const cleanedText = standardToolCalls.length
                 ? thinkTagged.cleaned
-                : stripTaggedToolCallsForDisplay(thinkTagged.cleaned, { streaming: true });
+                : thinkTagged.text;
             emitStreamProgress(task, {
                 text: cleanedText,
                 thoughts: visibleThoughts(
@@ -1147,24 +1295,25 @@ export class OpenAICompatibleAdapter {
             }, effectiveReasoning);
         });
 
-        requireResponseCompletion('openai', lastFinishReason, !!assistantSnapshot.refusal, extractThinkTaggedContent(getStreamedSnapshotText(assistantSnapshot)).cleaned);
         assertSignedToolCallsIntact(assistantSnapshot);
         const providerPayload = buildProviderPayload(assistantSnapshot);
         const standardToolCalls = getStreamedSnapshotToolCalls(assistantSnapshot);
-        const thinkTagged = extractThinkTaggedContent(getStreamedSnapshotText(assistantSnapshot));
+        const thinkTagged = analyzeAssistantText(getStreamedSnapshotText(assistantSnapshot));
         const thoughts = extractThoughtsFromMessage(assistantSnapshot, {});
         thinkTagged.thoughts.forEach((item) => thoughts.push(item));
-        const taggedToolCalls = standardToolCalls.length ? [] : extractResponseTaggedToolCalls(task, thinkTagged.cleaned, assistantSnapshot);
+        const taggedToolCalls = standardToolCalls.length ? [] : extractResponseTaggedToolCalls(task, thinkTagged, assistantSnapshot);
         const toolCalls = [...standardToolCalls, ...taggedToolCalls];
         const cleanedText = standardToolCalls.length
             ? thinkTagged.cleaned
-            : stripTaggedToolCallsForDisplay(thinkTagged.cleaned);
+            : thinkTagged.text;
 
         return {
             text: cleanedText,
             toolCalls,
+            toolCallsAreNative: standardToolCalls.length > 0,
             thoughts: visibleThoughts(effectiveReasoning, thoughts),
-            finishReason: lastFinishReason,
+            ...readResponseCompletion('openai', lastFinishReason, !!assistantSnapshot.refusal, describeStreamedResponse(assistantSnapshot, lastFinishReason, lastModel), getStreamedSnapshotText(assistantSnapshot)),
+            ...(usage ? { usage } : {}),
             model: lastModel,
             provider: 'openai-compatible',
             providerPayload,
@@ -1173,22 +1322,23 @@ export class OpenAICompatibleAdapter {
     }
 
     async chat(task) {
+        const sent = {};
+        try {
+            return await this.runChat(task, sent);
+        } catch (error) {
+            throw attachRequestInspection(error, sent.requestInspection);
+        }
+    }
+
+    async runChat(task, sent) {
         const effectiveReasoning = resolveTaskReasoning('openai-compatible', this.config, task.reasoning);
         const toolMode = this.config.toolMode || 'native';
         const isTaggedMode = toolMode === 'tagged-json' && Array.isArray(task.tools) && task.tools.length > 0;
         const shouldUseStreaming = typeof task.onStreamProgress === 'function';
         const body = this.buildRequestBody(task, effectiveReasoning);
         const requestInspection = this.inspectRequest(task, { body, effectiveReasoning });
-        const createRequest = async (request) => {
-            try {
-                return await request(body);
-            } catch (error) {
-                if (error && typeof error === 'object') {
-                    error.requestInspection = requestInspection;
-                }
-                throw error;
-            }
-        };
+        sent.requestInspection = requestInspection;
+        const createRequest = request => request(body);
         if (shouldUseStreaming) {
             if (!isTaggedMode) {
                 const result = await createRequest((requestBody) => (
@@ -1202,6 +1352,7 @@ export class OpenAICompatibleAdapter {
             const stream = await createRequest((requestBody) => this.client.chat.completions.create({
                     ...requestBody,
                     stream: true,
+                    stream_options: STREAM_USAGE_OPTIONS,
                 }, {
                     signal: task.signal,
                 }));
@@ -1211,23 +1362,25 @@ export class OpenAICompatibleAdapter {
             let lastFinishReason;
             let lastModel = this.config.model;
             let providerPayload;
+            let usage;
 
             for await (const chunk of stream) {
                 lastModel = chunk.model || lastModel;
+                if (chunk.usage) usage = chunk.usage;
                 const choice = chunk.choices?.[0];
                 accumulateStreamedAssistantSnapshot(assistantSnapshot, choice);
                 if (choice?.finish_reason) {
                     lastFinishReason = choice.finish_reason;
                 }
 
-                const thinkTagged = extractThinkTaggedContent(getStreamedSnapshotText(assistantSnapshot));
+                const thinkTagged = analyzeAssistantText(getStreamedSnapshotText(assistantSnapshot), { streaming: true });
                 const standardToolCalls = getStreamedSnapshotToolCalls(assistantSnapshot);
                 const progressToolCalls = standardToolCalls.length
                     ? standardToolCalls
-                    : buildTaggedToolCallDraft(thinkTagged.cleaned);
+                    : thinkTagged.draft;
                 const cleanedText = standardToolCalls.length
                     ? thinkTagged.cleaned
-                    : stripTaggedToolCallsForDisplay(thinkTagged.cleaned, { streaming: true });
+                    : thinkTagged.text;
                 emitStreamProgress(task, {
                     text: cleanedText,
                     thoughts: visibleThoughts(
@@ -1238,7 +1391,6 @@ export class OpenAICompatibleAdapter {
                     ...(!standardToolCalls.length && progressToolCalls.length ? { toolCallDraft: true } : {}),
                 }, effectiveReasoning);
             }
-            requireResponseCompletion('openai', lastFinishReason, !!assistantSnapshot.refusal, extractThinkTaggedContent(getStreamedSnapshotText(assistantSnapshot)).cleaned);
             const finalCompletion = typeof stream.finalChatCompletion === 'function'
                 ? await stream.finalChatCompletion()
                 : null;
@@ -1252,20 +1404,24 @@ export class OpenAICompatibleAdapter {
             assertSignedToolCallsIntact(replayableFinalMessage);
             providerPayload = buildProviderPayload(replayableFinalMessage);
             const standardToolCalls = getStreamedSnapshotToolCalls(replayableFinalMessage);
-            const thinkTagged = extractThinkTaggedContent(getStreamedSnapshotText(replayableFinalMessage));
+            const thinkTagged = analyzeAssistantText(getStreamedSnapshotText(replayableFinalMessage));
             const thoughts = extractThoughtsFromMessage(replayableFinalMessage, finalChoice || {});
             thinkTagged.thoughts.forEach((item) => thoughts.push(item));
-            const taggedToolCalls = standardToolCalls.length ? [] : extractResponseTaggedToolCalls(task, thinkTagged.cleaned, finalMessage, requestInspection);
+            const taggedToolCalls = standardToolCalls.length ? [] : extractResponseTaggedToolCalls(task, thinkTagged, finalMessage, requestInspection);
             const toolCalls = [...standardToolCalls, ...taggedToolCalls];
             const cleanedText = standardToolCalls.length
                 ? thinkTagged.cleaned
-                : stripTaggedToolCallsForDisplay(thinkTagged.cleaned);
+                : thinkTagged.text;
 
             return {
                 text: cleanedText,
                 toolCalls,
+                toolCallsAreNative: false,
                 thoughts: visibleThoughts(effectiveReasoning, thoughts),
-                finishReason: lastFinishReason,
+                ...readResponseCompletion('openai', lastFinishReason, !!finalMessage.refusal, finalCompletion
+                    ? describeCompletionResponse(finalCompletion, finalChoice || {}, finalMessage)
+                    : describeStreamedResponse(finalMessage, lastFinishReason, lastModel), getStreamedSnapshotText(finalMessage)),
+                ...((finalCompletion?.usage ?? usage) ? { usage: finalCompletion?.usage ?? usage } : {}),
                 model: lastModel,
                 provider: 'openai-compatible',
                 providerPayload,
@@ -1280,25 +1436,26 @@ export class OpenAICompatibleAdapter {
 
         const choice = response.choices?.[0] || {};
         const message = choice.message || {};
-        requireResponseCompletion('openai', choice.finish_reason, !!message.refusal, extractThinkTaggedContent(flattenTextContent(message.content)).cleaned);
         assertSignedToolCallsIntact(message);
         const thoughts = extractThoughtsFromMessage(message, choice);
         const standardToolCalls = buildToolCallResultsFromOpenAI(message.tool_calls || []);
         const contentText = flattenTextContent(message.content);
-        const thinkTagged = extractThinkTaggedContent(contentText);
+        const thinkTagged = analyzeAssistantText(contentText);
         thinkTagged.thoughts.forEach((item) => thoughts.push(item));
-        const taggedToolCalls = standardToolCalls.length ? [] : extractResponseTaggedToolCalls(task, thinkTagged.cleaned, message, requestInspection);
+        const taggedToolCalls = standardToolCalls.length ? [] : extractResponseTaggedToolCalls(task, thinkTagged, message, requestInspection);
         const toolCalls = [...standardToolCalls, ...taggedToolCalls];
         const cleanedText = standardToolCalls.length
             ? thinkTagged.cleaned
-            : stripTaggedToolCallsForDisplay(thinkTagged.cleaned);
+            : thinkTagged.text;
         const replayableMessage = buildReplayableAssistantMessage(message, choice);
 
         return {
             text: cleanedText,
             toolCalls,
+            toolCallsAreNative: !isTaggedMode && standardToolCalls.length > 0,
             thoughts: visibleThoughts(effectiveReasoning, thoughts),
-            finishReason: choice.finish_reason,
+            ...readResponseCompletion('openai', choice.finish_reason, !!message.refusal, describeCompletionResponse(response, choice, message), contentText),
+            ...(response.usage ? { usage: response.usage } : {}),
             model: response.model || this.config.model,
             provider: 'openai-compatible',
             providerPayload: buildProviderPayload(replayableMessage),

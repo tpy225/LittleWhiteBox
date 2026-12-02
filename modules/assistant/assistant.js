@@ -1,4 +1,5 @@
 import { normalizeWebSettings } from '../agent-core/web/settings.js';
+import { tryParseJson } from '../../shared/common/json-candidate.js';
 import { getRequestHeaders } from "../../../../../../script.js";
 import * as scriptModule from "../../../../../../script.js";
 import { getContext } from "../../../../../extensions.js";
@@ -9,13 +10,30 @@ import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from "
 import { SlashCommandParser } from "../../../../../slash-commands/SlashCommandParser.js";
 import { extensionFolderPath } from "../../core/constants.js";
 import { isTrustedIframeEvent, postToIframe } from "../../core/iframe-messaging.js";
-import { AssistantStorage } from "../../core/server-storage.js";
+import { AssistantPermissionStorage, AssistantStorage } from "../../core/server-storage.js";
+import { createAssistantPermissionPreference } from './shared/permission-settings.js';
 import { createAssistantHostWindow } from "./assistant-host-window.js";
+import { shouldAutoRevealWorkspace } from './shared/window-layout.js';
 import { TOOL_NAMES } from "./app-src/tooling.js";
+import { BUILTIN_SKILLS, skillCatalogLine } from './shared/skill-tools.js';
+import { CARD_SKILL, FRONTEND_SKILL, cardSkillContent, frontendSkillContent } from '../card-workspace/assistant-contract.js';
+import { readableCardWorkspacePath, readableCardWorkspaceRelativePath } from '../card-workspace/paths.js';
+import { STATE3_SKILL, state3SkillContent, cardWorkspaceRequest } from '../variables/state3/skill/contract.js';
+import { STATE2_SKILL, state2SkillContent } from '../variables/state2/skill/contract.js';
+import { LIVE_PAGE_SKILL, livePageSkillContent } from '../live-page-inspection/tool-contract.ts';
+import { state3JsApiNamespace } from '../variables/state3/skill/public-api.js';
+import { withAssistantJsApiManifest } from './shared/extension-jsapi-manifest.ts';
+import { iframeRendererJsApiNamespace } from '../iframe-renderer/assistant-api.ts';
+import { processMessageById } from '../iframe-renderer.js';
+import { isTauriTavernChatSurfaceManaged } from '../../integrations/tauritavern/environment.js';
 import { normalizeSlashSkillTrigger } from "./app-src/slash-command-policy.js";
-import { applyPatchUpdateToText, parseApplyPatch } from "../agent-core/tools/apply-patch.js";
+import { parseApplyPatch } from "../agent-core/tools/apply-patch.js";
 import { buildPatchFailureResult, runPatchValidationAndApply } from "../agent-core/tools/apply-patch-execution.js";
 import { createLocalSourcesToolRuntime } from "./shared/local-sources-tool-runtime.js";
+import { workspaceRepository } from './shared/workspace-repository.js';
+import { MAX_READ_RETURN_CHARS, MAX_READ_LINE_CHARS, headPreviewLines, sliceLinesWithBudget, truncateReadLine } from './shared/read-window.js';
+import { readTextPreview } from '../agent-core/runtime/text-preview.js';
+import { orderedConcurrentRead } from '../agent-core/runtime/ordered-concurrent-read.js';
 import {
     LOOKUP_SCOPE_PROJECT,
     LOOKUP_SCOPE_LOCAL,
@@ -29,16 +47,13 @@ import {
     AGENT_SETTINGS_CONFIG_VERSION,
     DEFAULT_PRESET_NAME,
     buildDefaultPreset,
-    cloneDefaultModelConfigs,
-    normalizeJsApiPermission,
-    normalizePermissionMode,
     normalizeAssistantSettings,
-    normalizePresetName,
 } from "../agent-core/config.js";
 import { createPlanLedger, isPlanToolName } from "../agent-core/plan-ledger.js";
 import {
     loadSharedAgentSettings,
     saveSharedAgentSettings,
+    SHARED_AGENT_SETTINGS_KEY,
 } from "../agent-core/settings-repository.js";
 import { plansTable as assistantPlansTable } from "./shared/session-db.js";
 import {
@@ -55,7 +70,6 @@ import {
     removeLocalSourcePath as kernelRemoveLocalSourcePath,
     upsertLocalSourceDirectory as kernelUpsertLocalSourceDirectory,
     upsertLocalSourceFile as kernelUpsertLocalSourceFile,
-    validateLocalSourcesSnapshot as kernelValidateLocalSourcesSnapshot,
 } from "./shared/local-workspace-kernel.js";
 import {
     INTERNAL_WORKSPACE_TOOL_NAMES,
@@ -65,6 +79,10 @@ import {
     buildWorkspaceOpMeta,
     isWorkspaceMutationTool,
 } from "./shared/workspace-protocol.js";
+import { observeAsyncCallback, observeBackgroundTask } from '../../shared/common/async-errors.js';
+
+const handleIframeMessageEvent = observeAsyncCallback(handleIframeMessage, { source: import.meta.url, operation: "handleIframeMessage" });
+
 
 const MODULE_ID = 'assistant';
 const OVERLAY_ID = 'xiaobaix-assistant-overlay';
@@ -79,6 +97,7 @@ const CONFIG_SAVE_ERROR = 'xb-assistant:config-save-error';
 const SKILLS_UPDATED = 'xb-assistant:skills-updated';
 const LOCAL_SOURCES_UPDATED = WORKSPACE_MESSAGE_TYPES.UPDATED;
 const EDITOR_CONTEXT_UPDATED = 'xb-assistant:editor-context';
+const HANDOFF_STORED = 'xb-assistant:handoff-stored';
 const WORKSPACE_PREFIX = 'LittleWhiteBox_Assistant_';
 const DEFAULT_WORKSPACE_FILE = `${WORKSPACE_PREFIX}Worklog.md`;
 const DEFAULT_IDENTITY_FILE = `${WORKSPACE_PREFIX}Identity.md`;
@@ -95,12 +114,9 @@ const EMPTY_SKILLS_CATALOG = Object.freeze({
 });
 const MAX_SKILL_PROMPT_ITEMS = 20;
 const MAX_READ_FILE_BYTES = 100 * 1024;
-const MAX_READ_RETURN_CHARS = 50 * 1024;
 const MAX_JSAPI_RETURN_CHARS = 50 * 1024;
 const DEFAULT_AUTO_READ_LINES = 2000;
 const MAX_READ_RANGE_LINES = 2000;
-const MAX_READ_LINE_CHARS = 2000;
-const READ_LINE_TRUNCATION_SUFFIX = `... (line truncated to ${MAX_READ_LINE_CHARS} chars)`;
 const READ_STREAM_HEAD_EXTRA_LINES = 8;
 const READ_STREAM_HEAD_EXTRA_CHARS = MAX_READ_LINE_CHARS * 2;
 const MAX_PATH_SUGGESTIONS = 3;
@@ -116,9 +132,14 @@ let settingsCache = null;
 let settingsLoaded = false;
 let localSourcesCache = [];
 let editorContextCache = null;
+let editorContextSequence = 0;
+let pendingCardReload = null;
+const assistantPermission = createAssistantPermissionPreference(AssistantPermissionStorage, () => AssistantStorage.getStrict(SHARED_AGENT_SETTINGS_KEY));
 let localSourcesToolRuntime = null;
 let assistantFrameReady = false;
 let pendingOpenSettingsReveal = false;
+let pendingCardWorkspace = null;
+let pendingDraftMessage = '';
 const planLedger = createPlanLedger({ plansTable: assistantPlansTable });
 
 function summarizeLocalSourcesForDebug(localSources) {
@@ -131,15 +152,12 @@ function summarizeLocalSourcesForDebug(localSources) {
     };
 }
 
-function uniqueSorted(items) {
-    return Array.from(new Set(Array.from(items || []).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'en'));
-}
-
+// Selected code is whitespace-sensitive: blank input is dropped, other text stays verbatim.
 function trimEditorContextText(text = '', limit = 1200) {
-    const normalized = String(text || '').trim();
-    if (!normalized) return '';
-    if (normalized.length <= limit) return normalized;
-    return `${normalized.slice(0, limit)}...`;
+    const value = String(text || '');
+    if (!value.trim()) return '';
+    if (value.length <= limit) return value;
+    return `${value.slice(0, limit)}...`;
 }
 
 function normalizeEditorContextPayload(payload = null) {
@@ -165,9 +183,11 @@ function normalizeEditorContextPayload(payload = null) {
     };
 }
 
+// The handoff stays here until the assistant reports it stored in a sent user message,
+// so closing the window before sending keeps it, and a stored one is never sent again.
 function postEditorContextToIframe() {
     const iframe = getAssistantHostWindow().getIframe();
-    if (!iframe) return false;
+    if (!assistantFrameReady || !iframe) return false;
     postToIframe(iframe, {
         type: EDITOR_CONTEXT_UPDATED,
         payload: editorContextCache,
@@ -176,7 +196,8 @@ function postEditorContextToIframe() {
 }
 
 function setAssistantEditorContext(payload = null) {
-    editorContextCache = normalizeEditorContextPayload(payload);
+    const context = normalizeEditorContextPayload(payload);
+    editorContextCache = context && { ...context, id: ++editorContextSequence };
     postEditorContextToIframe();
     return editorContextCache;
 }
@@ -195,16 +216,8 @@ function handleAssistantEditorContextEvent(event) {
     setAssistantEditorContext(detail);
 }
 
-async function persistAssistantSettings(settings, { silent = true } = {}) {
-    const next = normalizeAssistantSettings({
-        ...settings,
-        updatedAt: Date.now(),
-        configVersion: CONFIG_VERSION,
-    }, {
-        defaultWorkspaceFileName: DEFAULT_WORKSPACE_FILE,
-        normalizeWorkspaceName,
-    });
-    const result = await saveSharedAgentSettings(next, {
+async function persistAssistantSettings(patch, { silent = true } = {}) {
+    const result = await saveSharedAgentSettings(patch, {
         storage: AssistantStorage,
         silent,
         normalizeOptions: {
@@ -252,13 +265,14 @@ function buildRuntimeConfig() {
     const settings = getAssistantSettings();
     const currentPreset = settings.presets?.[settings.currentPresetName] || buildDefaultPreset();
     return {
+        ...currentPreset,
+        configVersion: CONFIG_VERSION,
         updatedAt: Number(settings.updatedAt) || 0,
         provider: currentPreset.provider || 'openai-compatible',
         workspaceFileName: settings.workspaceFileName || DEFAULT_WORKSPACE_FILE,
-        jsApiPermission: normalizeJsApiPermission(settings.jsApiPermission),
-        modelConfigs: currentPreset.modelConfigs || cloneDefaultModelConfigs(),
-        permissionMode: normalizePermissionMode(currentPreset.permissionMode),
         currentPresetName: settings.currentPresetName || DEFAULT_PRESET_NAME,
+        compactionApi: settings.compactionApi,
+        logisticsConfig: settings.logisticsConfig,
         delegatePresetName: settings.delegatePresetName || settings.currentPresetName || DEFAULT_PRESET_NAME,
         delegateConfig: settings.delegateConfig || {},
         delegateConfigured: settings.delegateConfigured === true,
@@ -296,8 +310,8 @@ async function buildAssistantRuntimePayload(signal) {
 
     try {
         await ensureUserFile(getAssistantSettings().workspaceFileName || DEFAULT_WORKSPACE_FILE, DEFAULT_WORKLOG_CONTENT, { signal });
-    } catch {
-        // Ignore auto-create failures so the assistant can still start.
+    } catch (caughtError) {
+        console.warn({ source: import.meta.url, operation: "buildAssistantRuntimePayload" }, caughtError);
     }
 
     const skillsRuntime = await readSkillsRuntimeData({ signal });
@@ -355,10 +369,6 @@ function findLocalDirectoryByPath(publicPath, localSources = localSourcesCache) 
         directories: match.directories,
         source: match.source,
     };
-}
-
-function validateLocalSourcesSnapshot(localSources = []) {
-    return kernelValidateLocalSourcesSnapshot(localSources);
 }
 
 function getWritableLocalPathError(rawPath) {
@@ -429,13 +439,13 @@ async function loadJsApiManifest(signal) {
     if (!response.ok) {
         throw new Error(`jsapi_manifest_load_failed:${response.status}`);
     }
-    jsApiManifestCache = await response.json();
+    jsApiManifestCache = withAssistantJsApiManifest(await response.json());
     return jsApiManifestCache;
 }
 
 async function loadJsApiRuntimeModule() {
     if (!jsApiRuntimeModulePromise) {
-        jsApiRuntimeModulePromise = import('./dist/jsapi-runtime.js');
+        jsApiRuntimeModulePromise = import('./runtime-src/jsapi-runtime.js');
     }
     return jsApiRuntimeModulePromise;
 }
@@ -511,6 +521,8 @@ function buildDocumentedJsApiNamespace(manifest = {}, documentedContext) {
     };
 
     return Object.freeze({
+        state3: state3JsApiNamespace(globalThis.LWB_StateV3),
+        iframeRenderer: iframeRendererJsApiNamespace(processMessageById, isTauriTavernChatSurfaceManaged()),
         script: cloneDocumentedNamespace(
             scriptModule,
             createAllowedPathTree(Array.isArray(manifest.allowedPaths) ? manifest.allowedPaths : [], 'st.script.'),
@@ -527,102 +539,6 @@ function buildDocumentedJsApiNamespace(manifest = {}, documentedContext) {
             createAllowedPathTree(Array.isArray(manifest.allowedPaths) ? manifest.allowedPaths : [], 'st.slash.'),
         ),
     });
-}
-
-function collectAvailableJsApiPaths(value, prefix, target, seen = new WeakSet()) {
-    if (!prefix || !target) return;
-    target.add(prefix);
-
-    if (!value || (typeof value !== 'object' && typeof value !== 'function')) {
-        return;
-    }
-    if (typeof value === 'object' || typeof value === 'function') {
-        if (seen.has(value)) return;
-        seen.add(value);
-    }
-
-    Object.keys(value).forEach((key) => {
-        if (!key) return;
-        collectAvailableJsApiPaths(value[key], `${prefix}.${key}`, target, seen);
-    });
-}
-
-function doesJsApiPathExist(pathText, ctx, st) {
-    const segments = String(pathText || '').split('.').filter(Boolean);
-    if (!segments.length) return false;
-
-    let current = null;
-    if (segments[0] === 'ctx') {
-        current = ctx;
-    } else if (segments[0] === 'st') {
-        current = st;
-    } else {
-        return false;
-    }
-
-    for (let index = 1; index < segments.length; index += 1) {
-        const segment = segments[index];
-        if (current == null || !(segment in current)) {
-            return false;
-        }
-        current = current[segment];
-    }
-
-    return true;
-}
-
-function buildRuntimeJsApiManifest(manifest = {}, documentedContext, st) {
-    const availablePaths = new Set();
-    collectAvailableJsApiPaths(documentedContext, 'ctx', availablePaths);
-    collectAvailableJsApiPaths(st, 'st', availablePaths);
-
-    const staticAllowedPaths = Array.isArray(manifest.allowedPaths) ? manifest.allowedPaths : [];
-    const runtimeAllowedPaths = uniqueSorted(staticAllowedPaths.filter((item) => availablePaths.has(item)));
-    const runtimeAllowedSet = new Set(runtimeAllowedPaths);
-    const runtimeCallablePaths = uniqueSorted(
-        (Array.isArray(manifest.callablePaths) ? manifest.callablePaths : [])
-            .filter((item) => runtimeAllowedSet.has(item) && doesJsApiPathExist(item, documentedContext, st)),
-    );
-    const runtimeCallableSet = new Set(runtimeCallablePaths);
-    const sourceSemantics = manifest && typeof manifest.apiSemantics === 'object' && manifest.apiSemantics
-        ? manifest.apiSemantics
-        : {};
-
-    return {
-        ...manifest,
-        allowedPaths: runtimeAllowedPaths,
-        callablePaths: runtimeCallablePaths,
-        apiSemantics: Object.fromEntries(
-            Object.entries(sourceSemantics)
-                .filter(([key, value]) => runtimeCallableSet.has(key) && value),
-        ),
-        namespaces: {
-            ctx: uniqueSorted(
-                ((manifest.namespaces && Array.isArray(manifest.namespaces.ctx)) ? manifest.namespaces.ctx : [])
-                    .filter((item) => runtimeAllowedSet.has(item)),
-            ),
-            st: {
-                script: uniqueSorted(
-                    (((manifest.namespaces || {}).st && Array.isArray(manifest.namespaces.st.script))
-                        ? manifest.namespaces.st.script
-                        : [])
-                        .filter((item) => runtimeAllowedSet.has(item)),
-                ),
-                extensions: uniqueSorted(
-                    (((manifest.namespaces || {}).st && Array.isArray(manifest.namespaces.st.extensions))
-                        ? manifest.namespaces.st.extensions
-                        : [])
-                        .filter((item) => runtimeAllowedSet.has(item)),
-                ),
-                slash: uniqueSorted(
-                    (((manifest.namespaces || {}).st && Array.isArray(manifest.namespaces.st.slash))
-                        ? manifest.namespaces.st.slash
-                        : [])
-                        .filter((item) => runtimeAllowedSet.has(item)),
-                ),
-            },
-        },
-    };
 }
 
 function normalizeWorkspaceName(input) {
@@ -720,8 +636,30 @@ function serializeSkillsCatalog(catalog = EMPTY_SKILLS_CATALOG) {
 }
 
 function parseSkillsCatalog(text = '') {
-    const parsed = JSON.parse(String(text || '{}'));
-    return normalizeSkillsCatalog(parsed);
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
+        || parsed.version !== 1 || !Array.isArray(parsed.skills)) {
+        throw new Error('技能目录需要 version: 1 和 skills 数组；原文件未修改。');
+    }
+    const ids = new Set();
+    const filenames = new Set();
+    const skills = [];
+    for (const [index, entry] of parsed.skills.entries()) {
+        const valid = entry && typeof entry === 'object' && !Array.isArray(entry)
+            && ['id', 'title', 'filename'].every(key => typeof entry[key] === 'string' && entry[key].trim())
+            && ['summary', 'updatedAt'].every(key => entry[key] === undefined || typeof entry[key] === 'string')
+            && ['triggers', 'slashTriggers'].every(key => entry[key] === undefined
+                || (Array.isArray(entry[key]) && entry[key].every(value => typeof value === 'string')))
+            && (entry.enabled === undefined || typeof entry.enabled === 'boolean');
+        const normalized = valid ? normalizeSkillCatalogEntry(entry) : null;
+        if (!normalized || ids.has(normalized.id) || filenames.has(normalized.filename)) {
+            throw new Error(`技能目录第 ${index + 1} 项格式错误，或 id、filename 重复；原文件未修改。`);
+        }
+        ids.add(normalized.id);
+        filenames.add(normalized.filename);
+        skills.push(normalized);
+    }
+    return { version: 1, skills };
 }
 
 function buildSkillsPromptSummary(catalog = EMPTY_SKILLS_CATALOG) {
@@ -729,10 +667,10 @@ function buildSkillsPromptSummary(catalog = EMPTY_SKILLS_CATALOG) {
     if (!enabledSkills.length) return '';
     const visibleSkills = enabledSkills.slice(0, MAX_SKILL_PROMPT_ITEMS);
     const lines = [
-        '技能目录摘要：只注入目录，不注入正文；命中某项后先读目录，再按需读取对应 skill。',
+        '技能目录摘要：这里只列出技能简介，正文由 ReadSkill 返回。用条目中的 id 直接读取所需技能；查找未列出的技能或完整条目信息时使用 ReadSkillsCatalog。',
     ];
     visibleSkills.forEach((skill) => {
-        lines.push(`- ${skill.title}｜${skill.summary || '无摘要'}｜触发词: ${(skill.triggers || []).join(', ') || '无'}｜文件: ${skill.filename}`);
+        lines.push(`- ${skill.title}｜${skill.summary || '无摘要'}｜id: ${skill.id}｜触发词: ${(skill.triggers || []).join(', ') || '无'}｜文件: ${skill.filename}`);
     });
     if (enabledSkills.length > visibleSkills.length) {
         lines.push(`- 其余 ${enabledSkills.length - visibleSkills.length} 条技能未注入；如需查看，请调用 ReadSkillsCatalog。`);
@@ -821,10 +759,8 @@ function buildSkillFileContent({
 function parseSkillFrontmatterListValue(rawValue = '') {
     const value = String(rawValue ?? '').trim();
     if (!value) return '';
-    try {
-        const parsed = JSON.parse(value);
-        if (typeof parsed === 'string') return parsed;
-    } catch {}
+    const candidate = tryParseJson(value);
+    if (candidate.ok && typeof candidate.value === 'string') return candidate.value;
     return value.replace(/^"([\s\S]*)"$/, '$1').replace(/^'([\s\S]*)'$/, '$1');
 }
 
@@ -936,21 +872,6 @@ function ensureNotAborted(signal) {
     }
 }
 
-function countNewlines(text = '') {
-    let count = 0;
-    for (let index = 0; index < text.length; index += 1) {
-        if (text.charCodeAt(index) === 10) count += 1;
-    }
-    return count;
-}
-
-function getResponseSizeBytes(response) {
-    const headerSize = Number.parseInt(response.headers.get('content-length') || '', 10);
-    return Number.isFinite(headerSize) && headerSize >= 0
-        ? headerSize
-        : null;
-}
-
 async function fetchTextResponse(publicPath, options = {}) {
     const cacheKey = String(publicPath || '').trim();
     if (!cacheKey) throw new Error('empty_path');
@@ -965,125 +886,16 @@ async function fetchTextResponse(publicPath, options = {}) {
     return response;
 }
 
-async function readRemoteTextHead(publicPath, options = {}, lineLimit = DEFAULT_AUTO_READ_LINES) {
+async function readRemoteTextPreview(publicPath, options, lineLimit, tail) {
     const response = await fetchTextResponse(publicPath, options);
-    const reportedSizeBytes = getResponseSizeBytes(response);
-    const reader = response.body?.getReader?.();
-    if (!reader || typeof TextDecoder !== 'function') {
-        const text = await response.text();
-        return {
-            text,
-            truncated: false,
-            sizeBytes: reportedSizeBytes ?? new TextEncoder().encode(text).length,
-        };
-    }
-
-    const decoder = new TextDecoder();
-    const chunks = [];
-    let truncated = false;
-    let decodedChars = 0;
-    let decodedLines = 0;
-    let streamedBytes = 0;
-    const safeLineLimit = Math.max(1, Math.min(Math.trunc(Number(lineLimit) || DEFAULT_AUTO_READ_LINES), DEFAULT_AUTO_READ_LINES));
-    const previewLineBudget = safeLineLimit + READ_STREAM_HEAD_EXTRA_LINES;
-    const previewCharBudget = MAX_READ_RETURN_CHARS + READ_STREAM_HEAD_EXTRA_CHARS;
-
-    while (true) {
-        ensureNotAborted(options.signal);
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-
-        streamedBytes += value.byteLength || 0;
-        const chunkText = decoder.decode(value, { stream: true });
-        if (!chunkText) continue;
-
-        chunks.push(chunkText);
-        decodedChars += chunkText.length;
-        decodedLines += countNewlines(chunkText);
-
-        if (decodedLines >= previewLineBudget || decodedChars >= previewCharBudget) {
-            truncated = true;
-            try {
-                await reader.cancel('preview_complete');
-            } catch {}
-            break;
-        }
-    }
-
-    if (!truncated) {
-        const tail = decoder.decode();
-        if (tail) {
-            chunks.push(tail);
-        }
-    }
-
-    return {
-        text: chunks.join(''),
-        truncated,
-        sizeBytes: reportedSizeBytes ?? (truncated ? null : streamedBytes),
-    };
-}
-
-async function readRemoteTextTail(publicPath, options = {}, lineLimit = DEFAULT_AUTO_READ_LINES) {
-    const response = await fetchTextResponse(publicPath, options);
-    const reportedSizeBytes = getResponseSizeBytes(response);
-    const reader = response.body?.getReader?.();
-    if (!reader || typeof TextDecoder !== 'function') {
-        const text = await response.text();
-        return {
-            text,
-            truncated: false,
-            sizeBytes: reportedSizeBytes ?? new TextEncoder().encode(text).length,
-        };
-    }
-
-    const decoder = new TextDecoder();
-    const safeLineLimit = Math.max(1, Math.min(Math.trunc(Number(lineLimit) || DEFAULT_AUTO_READ_LINES), DEFAULT_AUTO_READ_LINES));
-    const tailBudget = safeLineLimit + READ_STREAM_HEAD_EXTRA_LINES;
-    let tailText = '';
-    let streamedBytes = 0;
-    let truncated = false;
-    let totalNewlinesSeen = 0;
-
-    while (true) {
-        ensureNotAborted(options.signal);
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-
-        streamedBytes += value.byteLength || 0;
-        const chunkText = decoder.decode(value, { stream: true });
-        if (!chunkText) continue;
-
-        tailText += chunkText;
-        totalNewlinesSeen += countNewlines(chunkText);
-        if (countNewlines(tailText) > tailBudget || tailText.length > MAX_READ_RETURN_CHARS + READ_STREAM_HEAD_EXTRA_CHARS) {
-            const lines = tailText.split('\n');
-            tailText = lines.slice(-tailBudget).join('\n');
-            if (tailText.length > MAX_READ_RETURN_CHARS + READ_STREAM_HEAD_EXTRA_CHARS) {
-                tailText = tailText.slice(-(MAX_READ_RETURN_CHARS + READ_STREAM_HEAD_EXTRA_CHARS));
-            }
-            truncated = true;
-        }
-    }
-
-    const tail = decoder.decode();
-    if (tail) {
-        tailText += tail;
-        totalNewlinesSeen += countNewlines(tail);
-    }
-    if (countNewlines(tailText) > tailBudget) {
-        tailText = tailText.split('\n').slice(-tailBudget).join('\n');
-        truncated = true;
-    }
-
-    return {
-        text: tailText,
-        truncated,
-        hasMoreBefore: totalNewlinesSeen >= safeLineLimit,
-        sizeBytes: reportedSizeBytes ?? streamedBytes,
-    };
+    return readTextPreview(response, {
+        lineLimit,
+        extraLines: READ_STREAM_HEAD_EXTRA_LINES,
+        charLimit: MAX_READ_RETURN_CHARS + READ_STREAM_HEAD_EXTRA_CHARS,
+        lineChars: MAX_READ_LINE_CHARS,
+        tail,
+        assertCurrent: () => ensureNotAborted(options.signal),
+    });
 }
 
 async function readTextFile(publicPath, options = {}) {
@@ -1264,9 +1076,10 @@ function compileGlobPattern(pattern) {
 }
 
 function matchesGlob(publicPath, relativePath, matcher) {
-    const fullPath = normalizePathForMatch(publicPath);
-    const shortPath = normalizePathForMatch(relativePath);
-    if (matcher.regex.test(fullPath) || matcher.regex.test(shortPath)) {
+    const fullPath = normalizePathForMatch(readableCardWorkspacePath(publicPath));
+    const shortPath = normalizePathForMatch(readableCardWorkspaceRelativePath(publicPath, relativePath));
+    if (matcher.regex.test(fullPath) || matcher.regex.test(shortPath)
+        || matcher.regex.test(normalizePathForMatch(publicPath)) || matcher.regex.test(normalizePathForMatch(relativePath))) {
         return true;
     }
     if (matcher.basenameRegex) {
@@ -1338,12 +1151,6 @@ function directoryExistsAtPath(directoryPath, files, localSources = localSources
         return !!findLocalDirectoryByPath(normalizedDirectoryPath, localSources);
     }
     return false;
-}
-
-function truncateReadLine(line = '') {
-    const text = String(line ?? '');
-    if (text.length <= MAX_READ_LINE_CHARS) return text;
-    return `${text.slice(0, MAX_READ_LINE_CHARS)}${READ_LINE_TRUNCATION_SUFFIX}`;
 }
 
 function truncateSearchLine(line = '') {
@@ -1505,87 +1312,6 @@ function clampLineNumber(value, fallback, totalLines) {
     return Math.min(Math.max(1, Math.trunc(numeric)), Math.max(totalLines, 1));
 }
 
-function formatLineNumberedContent(lines, startLine, totalLines) {
-    if (!Number.isFinite(Number(startLine))) {
-        return lines.map((line) => truncateReadLine(line));
-    }
-    const width = String(Math.max(totalLines, startLine)).length;
-    return lines.map((line, index) => `${String(startLine + index).padStart(width, ' ')}\t${truncateReadLine(line)}`);
-}
-
-function sliceLinesWithBudget(lines, startLine, requestedEndLine, maxChars) {
-    const totalLines = lines.length;
-    const safeStartLine = Math.max(1, Math.trunc(Number(startLine) || 1));
-    const safeEndLine = Math.min(Math.max(safeStartLine, requestedEndLine), Math.max(totalLines, 1));
-    const selected = [];
-    let totalChars = 0;
-    let endLine = safeStartLine - 1;
-    let charLimited = false;
-
-    for (let lineNumber = safeStartLine; lineNumber <= safeEndLine; lineNumber += 1) {
-        const line = lines[lineNumber - 1] ?? '';
-        const numberedLine = formatLineNumberedContent([line], lineNumber, totalLines)[0];
-        const addition = selected.length ? numberedLine.length + 1 : numberedLine.length;
-        if (selected.length && totalChars + addition > maxChars) {
-            charLimited = true;
-            break;
-        }
-        if (!selected.length && addition > maxChars) {
-            selected.push(numberedLine.slice(0, maxChars));
-            totalChars = maxChars;
-            endLine = lineNumber;
-            charLimited = true;
-            break;
-        }
-        selected.push(numberedLine);
-        totalChars += addition;
-        endLine = lineNumber;
-    }
-
-    if (!selected.length && totalLines === 0) {
-        return {
-            content: '',
-            endLine: 0,
-            charLimited: false,
-        };
-    }
-
-    return {
-        content: selected.join('\n'),
-        endLine,
-        charLimited,
-    };
-}
-
-function sliceTailLinesWithBudget(lines, maxChars) {
-    const selected = [];
-    let totalChars = 0;
-    let charLimited = false;
-
-    for (const line of lines) {
-        const formattedLine = truncateReadLine(line);
-        const addition = selected.length ? formattedLine.length + 1 : formattedLine.length;
-        if (selected.length && totalChars + addition > maxChars) {
-            charLimited = true;
-            break;
-        }
-        if (!selected.length && addition > maxChars) {
-            selected.push(formattedLine.slice(0, maxChars));
-            totalChars = maxChars;
-            charLimited = true;
-            break;
-        }
-        selected.push(formattedLine);
-        totalChars += addition;
-    }
-
-    return {
-        content: selected.join('\n'),
-        returnedLines: selected.length,
-        charLimited,
-    };
-}
-
 async function readFile(args = {}, options = {}) {
     const manifest = await loadManifest(options.signal);
     const scope = normalizeLookupScope(args.scope);
@@ -1663,6 +1389,7 @@ async function readFile(args = {}, options = {}) {
             suggestions,
         });
     }
+    if (entry.kind === 'image') return { ok: true, path: targetPath, name: entry.name, kind: 'image', mimeType: entry.mimeType, sizeBytes: entry.sizeBytes };
     const hasExplicitOffsetRange = Number.isFinite(Number(args.offset))
         || Number.isFinite(Number(args.startLine))
         || Number.isFinite(requestedEndAlias);
@@ -1680,8 +1407,8 @@ async function readFile(args = {}, options = {}) {
         && requestedTail !== null;
 
     if (shouldStreamHeadPreview) {
-        const preview = await readRemoteTextHead(entry.publicPath, options, requestedLimit);
-        const previewLines = preview.text === '' ? [] : preview.text.split('\n');
+        const preview = await readRemoteTextPreview(entry.publicPath, options, requestedLimit, false);
+        const previewLines = headPreviewLines(preview);
         const previewSizeBytes = indexedSizeBytes ?? preview.sizeBytes;
 
         if (previewLines.length === 0) {
@@ -1708,7 +1435,7 @@ async function readFile(args = {}, options = {}) {
         }
 
         const previewRequestedEndLine = Math.min(previewLines.length, requestedLimit);
-        const slice = sliceLinesWithBudget(previewLines, 1, previewRequestedEndLine, MAX_READ_RETURN_CHARS);
+        const slice = sliceLinesWithBudget(previewLines, 1, previewRequestedEndLine);
         const endLine = slice.endLine || previewRequestedEndLine;
         const totalLines = preview.truncated ? null : previewLines.length;
         const hasMoreAfter = preview.truncated || endLine < previewLines.length;
@@ -1741,12 +1468,10 @@ async function readFile(args = {}, options = {}) {
     }
 
     if (shouldStreamTailPreview) {
-        const preview = await readRemoteTextTail(entry.publicPath, options, requestedTail);
+        const preview = await readRemoteTextPreview(entry.publicPath, options, requestedTail, true);
         const tailLines = preview.text === '' ? [] : preview.text.split('\n').slice(-requestedTail);
         const previewSizeBytes = indexedSizeBytes ?? preview.sizeBytes;
-        const slice = tailLines.length
-            ? sliceTailLinesWithBudget(tailLines, MAX_READ_RETURN_CHARS)
-            : { content: '', returnedLines: 0, charLimited: false };
+        const slice = sliceLinesWithBudget(tailLines, 1, tailLines.length, { numbered: false, fromEnd: true });
 
         return {
             path: entry.publicPath,
@@ -1758,7 +1483,7 @@ async function readFile(args = {}, options = {}) {
             startLine: null,
             endLine: null,
             returnedLines: slice.returnedLines,
-            hasMoreBefore: preview.hasMoreBefore === true,
+            hasMoreBefore: preview.hasMoreBefore === true || preview.truncated || slice.charLimited,
             hasMoreAfter: false,
             nextOffset: null,
             truncated: preview.truncated || slice.charLimited,
@@ -1815,16 +1540,17 @@ async function readFile(args = {}, options = {}) {
         });
     }
 
-    const startLine = requestedTail !== null
+    const requestedStartLine = requestedTail !== null
         ? Math.max(1, totalLines - requestedTail + 1)
         : clampLineNumber(args.offset ?? args.startLine, 1, totalLines);
     const explicitLimit = resolveReadLimit(args.limit);
     const requestedEndLine = requestedTail !== null
         ? totalLines
         : Number.isFinite(requestedEndAlias)
-            ? clampLineNumber(requestedEndAlias, Math.min(totalLines, startLine + explicitLimit - 1), totalLines)
-            : Math.min(totalLines, startLine + explicitLimit - 1, startLine + MAX_READ_RANGE_LINES - 1);
-    const slice = sliceLinesWithBudget(lines, startLine, requestedEndLine, MAX_READ_RETURN_CHARS);
+            ? clampLineNumber(requestedEndAlias, Math.min(totalLines, requestedStartLine + explicitLimit - 1), totalLines)
+            : Math.min(totalLines, requestedStartLine + explicitLimit - 1, requestedStartLine + MAX_READ_RANGE_LINES - 1);
+    const slice = sliceLinesWithBudget(lines, requestedStartLine, requestedEndLine, { fromEnd: requestedTail !== null });
+    const startLine = slice.startLine;
     const endLine = slice.endLine || requestedEndLine;
     const hasMoreBefore = startLine > 1;
     const hasMoreAfter = endLine < totalLines;
@@ -1932,61 +1658,26 @@ async function batchWriteLocalFiles(args = {}, options = {}) {
 
 async function applyLocalPatch(args = {}, options = {}) {
     ensureNotAborted(options.signal);
-    const patchText = typeof args.patchText === 'string'
-        ? args.patchText
-        : String(args.patchText ?? args.input ?? '');
-    let parsed = null;
     try {
-        parsed = parseApplyPatch(patchText);
-    } catch (error) {
-        return buildPatchFailureResult(error);
-    }
-
-    try {
-        const targetPaths = Array.isArray(parsed?.operations)
-            ? parsed.operations
-                .map((operation) => String(operation?.moveTo || operation?.path || '').trim())
-                .filter(Boolean)
-            : [];
-        console.info('[Assistant][apply_patch] applyLocalPatch:start', {
-            targetPaths,
-            snapshot: summarizeLocalSourcesForDebug(options.localSources),
-        });
-        const result = runPatchValidationAndApply(
+        const parsed = parseApplyPatch(args);
+        const { nextState, ...result } = runPatchValidationAndApply(
             parsed,
             normalizeLocalSourcesSnapshot(options.localSources),
             {
-                cloneState: normalizeLocalSourcesSnapshot,
                 normalizePath: normalizeWritableLocalPath,
                 getPathError: getWritableLocalPathError,
                 findFile: (localSources, publicPath) => findLocalSourceFileByPath(publicPath, localSources),
-                addFile: (localSources, publicPath, content) => upsertLocalSourceFile(localSources, publicPath, content),
+                addFile: upsertLocalSourceFile,
                 removeFile: removeLocalSourceFile,
                 moveFile: moveLocalSourceFile,
-                writeFile: (localSources, publicPath, content) => upsertLocalSourceFile(localSources, publicPath, content),
-                applyUpdate: applyPatchUpdateToText,
+                writeFile: upsertLocalSourceFile,
             },
         );
         ensureNotAborted(options.signal);
-        options.onLocalSourcesUpdated?.(result.nextState);
-        return {
-            ok: result.ok,
-            phase: result.phase,
-            summary: result.summary,
-            filesChanged: result.filesChanged,
-            addedCount: result.addedCount,
-            updatedCount: result.updatedCount,
-            deletedCount: result.deletedCount,
-            movedCount: result.movedCount,
-            hunksApplied: result.hunksApplied,
-            changes: result.changes,
-            validation: result.validation,
-        };
+        if (result.filesChanged) options.onLocalSourcesUpdated?.(nextState);
+        return result;
     } catch (error) {
-        console.info('[Assistant][apply_patch] applyLocalPatch:failed', {
-            error: error instanceof Error ? error.message : String(error || 'unknown_error'),
-            snapshot: summarizeLocalSourcesForDebug(options.localSources),
-        });
+        ensureNotAborted(options.signal);
         return buildPatchFailureResult(error);
     }
 }
@@ -2121,89 +1812,91 @@ async function grepFiles(args = {}, options = {}) {
     let totalMatches = 0;
     let seenContentMatches = 0;
     let skippedFiles = 0;
-    const skippedPaths = [];
-    for (const entry of candidateFiles) {
+    const readErrors = [];
+    const reads = orderedConcurrentRead(candidateFiles,
+        (entry, signal) => readTextFile(entry.publicPath, { ...options, signal }), options.signal);
+    for await (const read of reads) {
         ensureNotAborted(options.signal);
+        const entry = read.item;
         scannedFiles += 1;
-
-        try {
-            const text = await readTextFile(entry.publicPath, options);
-            const lines = text.split('\n');
-            const matches = [];
-
-            lines.forEach((line, lineIndex) => {
-                const isMatch = useRegex
-                    ? regex.test(line)
-                    : line.toLowerCase().includes(loweredPattern);
-
-                if (!isMatch) return;
-
-                const lineNumber = lineIndex + 1;
-                const contextStart = Math.max(0, lineIndex - contextLines);
-                const contextEnd = Math.min(lines.length, lineIndex + contextLines + 1);
-                const contextText = lines.slice(contextStart, contextEnd)
-                    .map((contextLine, contextIndex) => {
-                        const num = contextStart + contextIndex + 1;
-                        const prefix = num === lineNumber ? '>' : ' ';
-                        return `${prefix} ${num}: ${truncateSearchLine(contextLine)}`;
-                    })
-                    .join('\n');
-
-                matches.push({
-                    line: lineNumber,
-                    text: truncateSearchLine(line),
-                    context: contextLines > 0 ? contextText : null,
-                });
-            });
-
-            if (!matches.length) continue;
-            matchedFiles += 1;
-            totalMatches += matches.length;
-
-            if (outputMode === 'count') {
-                if (matchedFiles <= offset) continue;
-                results.push({
-                    path: entry.publicPath,
-                    source: entry.source,
-                    matchCount: matches.length,
-                });
-            } else if (outputMode === 'files_with_matches') {
-                if (matchedFiles <= offset) continue;
-                results.push({
-                    path: entry.publicPath,
-                    source: entry.source,
-                    matchCount: matches.length,
-                });
-            } else {
-                matches.forEach((match) => {
-                    seenContentMatches += 1;
-                    if (seenContentMatches <= offset) return;
-                    if (results.length >= limit) return;
-                    results.push({
-                        path: entry.publicPath,
-                        source: entry.source,
-                        line: match.line,
-                        text: match.text,
-                        context: match.context,
-                    });
-                });
-            }
-            if (results.length >= limit) {
-                truncated = outputMode === 'content'
-                    ? totalMatches > offset + results.length || scannedFiles < candidateFiles.length
-                    : matchedFiles < candidateFiles.length || scannedFiles < candidateFiles.length;
-                break;
-            }
-        } catch {
+        if (!read.ok) {
+            if (read.error?.name === 'AbortError') throw read.error;
             skippedFiles += 1;
-            if (skippedPaths.length < MAX_PATH_SUGGESTIONS) {
-                skippedPaths.push(entry.publicPath);
+            if (readErrors.length < MAX_PATH_SUGGESTIONS) {
+                readErrors.push({ path: entry.publicPath, cause: String(read.error?.message || read.error) });
             }
             continue;
         }
+        const lines = read.value.split('\n');
+        const matches = [];
+
+        lines.forEach((line, lineIndex) => {
+            const isMatch = useRegex
+                ? regex.test(line)
+                : line.toLowerCase().includes(loweredPattern);
+
+            if (!isMatch) return;
+
+            const lineNumber = lineIndex + 1;
+            const contextStart = Math.max(0, lineIndex - contextLines);
+            const contextEnd = Math.min(lines.length, lineIndex + contextLines + 1);
+            const contextText = lines.slice(contextStart, contextEnd)
+                .map((contextLine, contextIndex) => {
+                    const num = contextStart + contextIndex + 1;
+                    const prefix = num === lineNumber ? '>' : ' ';
+                    return `${prefix} ${num}: ${truncateSearchLine(contextLine)}`;
+                })
+                .join('\n');
+
+            matches.push({
+                line: lineNumber,
+                text: truncateSearchLine(line),
+                context: contextLines > 0 ? contextText : null,
+            });
+        });
+
+        if (!matches.length) continue;
+        matchedFiles += 1;
+        totalMatches += matches.length;
+
+        if (outputMode === 'count') {
+            if (matchedFiles <= offset) continue;
+            results.push({
+                path: entry.publicPath,
+                source: entry.source,
+                matchCount: matches.length,
+            });
+        } else if (outputMode === 'files_with_matches') {
+            if (matchedFiles <= offset) continue;
+            results.push({
+                path: entry.publicPath,
+                source: entry.source,
+                matchCount: matches.length,
+            });
+        } else {
+            matches.forEach((match) => {
+                seenContentMatches += 1;
+                if (seenContentMatches <= offset) return;
+                if (results.length >= limit) return;
+                results.push({
+                    path: entry.publicPath,
+                    source: entry.source,
+                    line: match.line,
+                    text: match.text,
+                    context: match.context,
+                });
+            });
+        }
+        if (results.length >= limit) {
+            truncated = outputMode === 'content'
+                ? totalMatches > offset + results.length || scannedFiles < candidateFiles.length
+                : matchedFiles < candidateFiles.length || scannedFiles < candidateFiles.length;
+            break;
+        }
     }
 
-    const searchComplete = !truncated && scannedFiles >= candidateFiles.length;
+    ensureNotAborted(options.signal);
+    const searchComplete = !truncated && scannedFiles >= candidateFiles.length && skippedFiles === 0;
     const matchesFound = totalMatches;
 
     return {
@@ -2224,7 +1917,8 @@ async function grepFiles(args = {}, options = {}) {
         truncated,
         scannedFiles,
         skippedFiles,
-        skippedPaths,
+        skippedPaths: readErrors.map(error => error.path),
+        readErrors,
         candidateFiles: candidateFiles.length,
         indexedFiles: files.length,
         searchComplete,
@@ -2416,20 +2110,29 @@ async function readSkillsCatalogTool(_args = {}, options = {}) {
             details: String(result.content || ''),
         };
     }
+    const builtins = BUILTIN_SKILLS.map(skill => ({ ...skill, content: undefined, builtin: true }));
+    const skills = [...result.catalog.skills, ...builtins];
     return {
         ok: true,
         name: result.name,
         version: result.catalog.version,
-        total: result.catalog.skills.length,
-        enabledCount: result.catalog.skills.filter((item) => item.enabled !== false).length,
-        skills: result.catalog.skills,
-        summaryText: result.summaryText,
-        content: result.content,
+        total: result.catalog.skills.length + builtins.length,
+        enabledCount: result.catalog.skills.filter((item) => item.enabled !== false).length + builtins.length,
+        skills,
+        summaryText: [result.summaryText, ...builtins.map(skillCatalogLine)].filter(Boolean).join('\n'),
+        content: JSON.stringify({ ...result.catalog, skills }, null, 2),
     };
 }
 
 async function readSkillTool(args = {}, options = {}) {
     const byId = String(args.id || '').trim();
+    const builtin = BUILTIN_SKILLS.find(skill => byId === skill.id || (!byId && args.filename === `${extensionFolderPath}/${skill.path}`));
+    if (builtin) {
+        const filename = `${extensionFolderPath}/${builtin.path}`;
+        const body = await readTextFile(filename, options);
+        const render = { [CARD_SKILL.id]: cardSkillContent, [FRONTEND_SKILL.id]: frontendSkillContent, [STATE3_SKILL.id]: state3SkillContent, [STATE2_SKILL.id]: state2SkillContent, [LIVE_PAGE_SKILL.id]: livePageSkillContent }[builtin.id];
+        return { ok: true, ...builtin, filename, content: render ? render(body, extensionFolderPath) : body.trim(), builtin: true };
+    }
     const byFilename = normalizeSkillFileName(args.filename || '');
     if (!byId && !byFilename) {
         return {
@@ -3026,7 +2729,7 @@ async function readSkillsRuntimeData(options = {}) {
     if (!catalogResult.ok) {
         return {
             skillsCatalog: normalizeSkillsCatalog(EMPTY_SKILLS_CATALOG),
-            skillsPromptSummary: '',
+            skillsPromptSummary: BUILTIN_SKILLS.map(skillCatalogLine).join('\n'),
             skillsCatalogError: catalogResult.message,
             skillFiles: [],
         };
@@ -3058,8 +2761,8 @@ async function readSkillsRuntimeData(options = {}) {
                 memorySection: 'skills',
                 noteKind: '',
             });
-        } catch {
-            // Ignore individual skill file failures so the rest of the panel can still load.
+        } catch (caughtError) {
+            console.warn({ source: import.meta.url, operation: "readSkillsRuntimeData" }, caughtError);
         }
     }
 
@@ -3086,8 +2789,8 @@ async function readSkillsRuntimeData(options = {}) {
                 memorySection: 'notes',
                 noteKind: 'identity',
             });
-        } catch {
-            // Ignore note loading failures so the rest of the panel can still load.
+        } catch (caughtError) {
+            console.warn({ source: import.meta.url, operation: "readSkillsRuntimeData" }, caughtError);
         }
     }
 
@@ -3114,14 +2817,14 @@ async function readSkillsRuntimeData(options = {}) {
                 memorySection: 'notes',
                 noteKind: 'worklog',
             });
-        } catch {
-            // Ignore note loading failures so the rest of the panel can still load.
+        } catch (caughtError) {
+            console.warn({ source: import.meta.url, operation: "readSkillsRuntimeData" }, caughtError);
         }
     }
 
     return {
         skillsCatalog: catalogResult.catalog,
-        skillsPromptSummary: catalogResult.summaryText,
+        skillsPromptSummary: [catalogResult.summaryText, ...BUILTIN_SKILLS.map(skillCatalogLine)].filter(Boolean).join('\n'),
         skillsCatalogError: '',
         skillFiles,
     };
@@ -3347,18 +3050,17 @@ async function runJavaScriptApi(args = {}, options = {}) {
         const rawContext = getContext();
         const documentedContext = buildDocumentedJsApiContext(rawContext, manifest);
         const st = buildDocumentedJsApiNamespace(manifest, documentedContext);
-        const runtimeManifest = buildRuntimeJsApiManifest(manifest, documentedContext, st);
         const result = await runtimeModule.runJavaScriptApi({
             code,
             purpose,
             apiPaths,
             safety,
             expectedOutput,
-            manifest: runtimeManifest,
+            manifest,
             ctx: documentedContext,
             st,
+            signal: options.signal,
         });
-        ensureNotAborted(options.signal);
         const shapedOutput = shapeJavaScriptApiOutputForTransport(result?.output);
         const shapedNote = shapedOutput.charLimited
             ? [
@@ -3369,6 +3071,7 @@ async function runJavaScriptApi(args = {}, options = {}) {
         return buildJavaScriptApiToolResult({
             ...result,
             ...shapedOutput,
+            truncated: result?.truncated === true || shapedOutput.truncated,
             note: shapedNote,
         });
     } catch (error) {
@@ -3391,13 +3094,62 @@ async function runJavaScriptApi(args = {}, options = {}) {
             calledApis: [],
             note: [code, purpose, expectedOutput].every(Boolean)
                 ? ''
-                : '必须至少提供 code、purpose、expectedOutput；effect 请求还需要精确 apiPaths。',
+                : '必须提供 code、purpose、expectedOutput。',
         });
     }
 }
 
 async function executeToolCall(name, args, options = {}) {
     switch (name) {
+        case TOOL_NAMES.READ_LOGS: {
+            const { readLogs } = await import('../debug-panel/log-tool.js');
+            return readLogs();
+        }
+        case TOOL_NAMES.INSPECT_PAGE: {
+            const { runLivePageInspection } = await import('../live-page-inspection/service.ts');
+            return runLivePageInspection(args);
+        }
+        case TOOL_NAMES.CARD_FILES:
+        case TOOL_NAMES.CARD_ASSETS: {
+            const { runCardFiles, handleAssistantCardAssets } = await import('../card-workspace/service.js');
+            const result = await (name === TOOL_NAMES.CARD_FILES ? runCardFiles : handleAssistantCardAssets)(args, options);
+            const { localSources } = await workspaceRepository.readWorkspace();
+            await getLocalSourcesToolRuntime().hydrateLocalSources(localSources);
+            options.onLocalSourcesUpdated?.(localSources, getLocalSourcesToolRuntime().getWorkspaceState());
+            return result;
+        }
+        case TOOL_NAMES.DRAW_IMAGE:
+        case TOOL_NAMES.DRAW_PRESETS:
+        case TOOL_NAMES.SAVE_DRAW_IMAGES: {
+            const { runAssistantDrawing, workspaceImageObservations } = await import('../draw/assistant/host.js');
+            const result = await runAssistantDrawing(name, args, options);
+            const { finishDrawingResult, showLateDrawingResult } = await import('../draw/assistant/recovery.js');
+            const { DRAW_COPY } = await import('../draw/assistant/contract.js');
+            return finishDrawingResult(result, {
+                refresh: async () => {
+                    if (result.images?.length) options.onWorkspaceObserved?.(workspaceImageObservations(result.images));
+                    const { localSources } = await workspaceRepository.readWorkspace();
+                    await getLocalSourcesToolRuntime().hydrateLocalSources(localSources);
+                    options.onLocalSourcesUpdated?.(localSources, getLocalSourcesToolRuntime().getWorkspaceState());
+                },
+                isDetached: () => options.signal?.aborted || options.isRecipientActive?.() === false,
+                onRefreshError: error => {
+                    console.warn('[Assistant] Drawing workspace refresh failed', error);
+                    toastr.warning(DRAW_COPY.refreshFailed, '', { escapeHtml: true });
+                },
+                notifyLate: value => showLateDrawingResult(value, {
+                    toast: toastr,
+                    save: args => executeToolCall(TOOL_NAMES.SAVE_DRAW_IMAGES, args, { onLocalSourcesUpdated: options.onLocalSourcesUpdated }),
+                    describeError: error => { console.warn('[Assistant] Image recovery failed', error); return DRAW_COPY.saveFailed; },
+                }),
+            });
+        }
+        case TOOL_NAMES.READ_IMAGE: {
+            const { readWorkspaceImage, workspaceImageObservations } = await import('./shared/workspace-images.js');
+            const { file } = await readWorkspaceImage(args.path);
+            options.onWorkspaceObserved?.(workspaceImageObservations([file]));
+            return { ok: true, images: [file] };
+        }
         case TOOL_NAMES.LS:
             return await listDirectory(args, options);
         case TOOL_NAMES.GLOB:
@@ -3461,7 +3213,7 @@ function getLocalSourcesToolRuntime() {
             },
             normalizeLocalSourcesSnapshot,
             executeToolCall,
-            validateLocalSources: validateLocalSourcesSnapshot,
+            repository: workspaceRepository,
         });
     }
     return localSourcesToolRuntime;
@@ -3473,19 +3225,61 @@ function getAssistantHostWindow() {
             overlayId: OVERLAY_ID,
             minimizedStyleId: MINIMIZED_STYLE_ID,
             htmlPath: HTML_PATH,
-            onCloseRequest: () => closeAssistant(),
+            onCloseRequest: requestAssistantClose,
         });
     }
     return hostWindow;
 }
 
-function openAssistant() {
-    if (!getAssistantHostWindow().open()) return;
+// The draft stays here until a window reports taking it; a closing window defers it,
+// so the draft reaches the next window instead of being discarded with the old one.
+function revealDraftMessage() {
+    if (!pendingDraftMessage || !assistantFrameReady) return;
+    postToIframe(getAssistantHostWindow().getIframe(), { type: 'xb-assistant:compose', payload: { text: pendingDraftMessage } });
+}
+
+export async function syncAssistantWorkspaceDirectory(fromPath, toPath) {
+    const { localSources } = await workspaceRepository.readWorkspace();
+    await getLocalSourcesToolRuntime().hydrateLocalSources(localSources);
+    if (assistantFrameReady) postToIframe(getAssistantHostWindow().getIframe(), {
+        type: WORKSPACE_MESSAGE_TYPES.DIRECTORY_CHANGED,
+        payload: { fromPath, toPath, localSources },
+    });
+}
+
+/** @param {{ variables?: boolean, version?: string, path?: string, message?: string, context?: string, reveal?: boolean }} [options] */
+export async function openCardWorkspace({ variables = false, version, path, message, context, reveal = false } = {}) {
+    if (!window.xiaobaixAssistant) await initAssistant();
+    const card = await executeToolCall(TOOL_NAMES.CARD_FILES, { action: 'open' });
+    if (card.warnings?.length) toastr.warning(card.warnings.map(item => item.message).join('\n'), '', { escapeHtml: true });
+    const request = cardWorkspaceRequest(card, { variables, version, variablesMode: extensionsModule.extension_settings?.LittleWhiteBox?.variablesMode });
+    if (path?.startsWith(card.root)) request.selectedFilePath = path;
+    if (message) request.draftMessage = message;
+    setAssistantEditorContext({ source: 'card-files', note: `角色卡：${card.name}。工作区：${readableCardWorkspacePath(card.root)}。ReadSkill id: ${request.skillId}\nSelected file: ${readableCardWorkspacePath(request.selectedFilePath)}${context ? `\n${context}` : ''}` });
+    const workspace = await workspaceRepository.readWorkspace();
+    await workspaceRepository.saveWorkspaceUiState({ ...workspace, isWorkspaceOpen: reveal || shouldAutoRevealWorkspace(), workspacePanelMode: 'workspace',
+        selectedFilePath: request.selectedFilePath,
+        fileSearchQuery: '', showModifiedOnly: false });
+    pendingCardWorkspace = { path: request.selectedFilePath, reveal, localSources: workspace.localSources };
+    openAssistant({ draftMessage: request.draftMessage });
+    revealCardWorkspace();
+    return card;
+}
+
+function revealCardWorkspace() {
+    if (!pendingCardWorkspace || !assistantFrameReady) return;
+    postToIframe(getAssistantHostWindow().getIframe(), { type: 'xb-assistant:card-workspace', payload: pendingCardWorkspace });
+    pendingCardWorkspace = null;
+}
+
+function openAssistant(options = {}) {
+    if (typeof options.draftMessage === 'string') pendingDraftMessage = options.draftMessage;
+    if (!getAssistantHostWindow().open()) { revealDraftMessage(); return; }
     settingsLoaded = false;
 
-    // Guarded inside handleIframeMessage via isTrustedIframeEvent.
-    // eslint-disable-next-line no-restricted-syntax
-    window.addEventListener('message', handleIframeMessage);
+    // eslint-disable-next-line no-restricted-syntax -- Guarded inside handleIframeMessage via isTrustedIframeEvent.
+    window.addEventListener('message', handleIframeMessageEvent);
+    revealDraftMessage();
 }
 
 async function pushAssistantConfigToIframe(options = {}) {
@@ -3554,12 +3348,44 @@ function openAssistantSettings() {
     }
 }
 
+function requestAssistantClose() {
+    const iframe = getAssistantHostWindow().getIframe();
+    if (assistantFrameReady && postToIframe(iframe, { type: 'xb-assistant:prepare-close' })) return;
+    closeAssistant();
+}
+
 function closeAssistant() {
-    window.removeEventListener('message', handleIframeMessage);
+    window.removeEventListener('message', handleIframeMessageEvent);
     getAssistantHostWindow().close();
     getLocalSourcesToolRuntime().clearLocalSources();
     assistantFrameReady = false;
     pendingOpenSettingsReveal = false;
+    pendingCardReload = null;
+    pendingCardWorkspace = null;
+}
+
+async function reloadCardFromComposer(iframe, args, requestId, options) {
+    const { prepareCardReload, applyCardReload } = await import('../card-workspace/service.js');
+    const { signal, onLocalSourcesUpdated } = options;
+    if (args.action === 'prepare') {
+        pendingCardReload = null;
+        const plan = await prepareCardReload(signal);
+        signal.throwIfAborted();
+        if (!iframe.isConnected) throw new Error('tool_aborted');
+        pendingCardReload = { iframe, id: requestId, plan };
+        return { id: requestId, name: plan.selected.name, loaded: plan.loaded, drafts: plan.drafts };
+    }
+    const pending = pendingCardReload;
+    if (args.action !== 'apply' || pending?.iframe !== iframe || pending.id !== args.id) throw new Error('tool_aborted');
+    pendingCardReload = null;
+    const card = await applyCardReload(pending.plan, signal);
+    const { localSources } = await workspaceRepository.readWorkspace();
+    const workspace = getLocalSourcesToolRuntime();
+    await workspace.hydrateLocalSources(localSources);
+    onLocalSourcesUpdated(localSources, workspace.getWorkspaceState());
+    // A handoff about the previous card no longer describes this workspace.
+    if (editorContextCache?.source === 'card-files') clearAssistantEditorContext();
+    return card;
 }
 
 async function handleIframeMessage(event) {
@@ -3572,8 +3398,13 @@ async function handleIframeMessage(event) {
     switch (type) {
         case 'xb-assistant:ready': {
             assistantFrameReady = true;
+            observeBackgroundTask(assistantPermission.read().then(permissionMode => {
+                if (iframe.isConnected) postToIframe(iframe, { type: 'xb-assistant:permission', payload: { permissionMode } });
+            }), { source: import.meta.url, operation: 'loadAssistantPermission' });
             await pushAssistantConfigToIframe();
+            revealCardWorkspace();
             postEditorContextToIframe();
+            revealDraftMessage();
             if (pendingOpenSettingsReveal) {
                 revealAssistantSettings();
             }
@@ -3582,32 +3413,34 @@ async function handleIframeMessage(event) {
         case 'xb-assistant:close':
             closeAssistant();
             break;
+        case HANDOFF_STORED:
+            if (editorContextCache && editorContextCache.id === payload?.id) editorContextCache = null;
+            break;
+        case 'xb-assistant:compose-taken':
+            if (pendingDraftMessage === payload?.text) pendingDraftMessage = '';
+            break;
+        case 'xb-assistant:minimize':
+            getAssistantHostWindow().minimize();
+            break;
+        case 'xb-assistant:state3-workbench': {
+            const { currentCard } = await import('../card-workspace/host.js');
+            const { rootFor } = await import('../card-workspace/paths.js');
+            const root = rootFor(currentCard().avatar);
+            if (typeof payload?.path !== 'string' || !payload.path.startsWith(root + 'variables/')) break;
+            if (payload.tab === 'test') {
+                const { COPY } = await import('../card-workspace/copy.js');
+                await openCardWorkspace({ variables: true, version: '3.0', path: payload.path, message: COPY.testRequest });
+                break;
+            }
+            const { openState3 } = await import('../variables/state3/index.ts');
+            await openState3('author', payload.tab === 'extensions' ? 'extensions' : 'rules', payload.path);
+            getAssistantHostWindow().minimize();
+            break;
+        }
         case 'xb-assistant:save-config': {
             const patch = payload && typeof payload === 'object' ? payload : {};
             const requestId = String(patch.requestId || '');
-            const current = getAssistantSettings();
-            const next = normalizeAssistantSettings({
-                ...current,
-                workspaceFileName: normalizeWorkspaceName(patch.workspaceFileName || current.workspaceFileName),
-                jsApiPermission: normalizeJsApiPermission(patch.jsApiPermission ?? current.jsApiPermission),
-                ...normalizeWebSettings(patch, current),
-                currentPresetName: normalizePresetName(patch.currentPresetName || current.currentPresetName),
-                delegatePresetName: normalizePresetName(patch.delegatePresetName || current.delegatePresetName || patch.currentPresetName || current.currentPresetName),
-                delegateConfig: patch.delegateConfig && typeof patch.delegateConfig === 'object'
-                    ? patch.delegateConfig
-                    : current.delegateConfig,
-                delegateConfigured: typeof patch.delegateConfigured === 'boolean'
-                    ? patch.delegateConfigured
-                    : current.delegateConfigured,
-                presets: patch.presets && typeof patch.presets === 'object'
-                    ? patch.presets
-                    : current.presets,
-            }, {
-                defaultWorkspaceFileName: DEFAULT_WORKSPACE_FILE,
-                normalizeWorkspaceName,
-            });
-
-            const result = await persistAssistantSettings(next, { silent: false });
+            const result = await persistAssistantSettings(patch, { silent: false });
             if (result.ok) {
                 postToIframe(iframe, {
                     type: CONFIG_SAVED,
@@ -3627,6 +3460,19 @@ async function handleIframeMessage(event) {
             }
             break;
         }
+        case 'xb-assistant:save-compaction-api': {
+            const result = await persistAssistantSettings({ compactionApi: payload.role });
+            postToIframe(iframe, { type: 'xb-assistant:compaction-api-saved',
+                payload: { requestId: payload.requestId, ok: result.ok } });
+            break;
+        }
+        case 'xb-assistant:set-permission': {
+            await assistantPermission.select(payload?.permissionMode);
+            break;
+        }
+        case 'xb-assistant:discard-card-reload':
+            if (pendingCardReload?.iframe === iframe && pendingCardReload.id === payload?.id) pendingCardReload = null;
+            break;
         case 'xb-assistant:get-host-request-headers':
             replyAssistantHostResult(String(payload?.requestId || ''), {
                 ok: true,
@@ -3637,6 +3483,11 @@ async function handleIframeMessage(event) {
             console.info('[Assistant][HostBridge] workspace-hydrate:received', summarizeLocalSourcesForDebug(payload?.localSources));
             await getLocalSourcesToolRuntime().hydrateLocalSources(payload?.localSources);
             break;
+        case WORKSPACE_MESSAGE_TYPES.FLUSH:
+            await getLocalSourcesToolRuntime().flush();
+            replyAssistantHostResult(String(payload?.requestId || ''), { ok: true });
+            break;
+        case WORKSPACE_MESSAGE_TYPES.CARD_RELOAD:
         case 'xb-assistant:tool-call': {
             const requestId = payload?.requestId || '';
             const toolName = payload?.name || '';
@@ -3650,12 +3501,26 @@ async function handleIframeMessage(event) {
                 requestId,
                 toolName,
                 cache: summarizeLocalSourcesForDebug(localSourcesCache),
-                workspaceMeta,
+                workspaceMeta: { source: workspaceMeta.source, opId: workspaceMeta.opId, path: workspaceMeta.path },
             });
             const controller = new AbortController();
             activeToolControllers.set(requestId, controller);
             try {
-                let result = isPlanToolName(toolName)
+                let workspaceObservations = [];
+                let workspaceConflictSnapshot;
+                const onLocalSourcesUpdated = (nextSources, workspaceState) => {
+                    postToIframe(iframe, {
+                        type: LOCAL_SOURCES_UPDATED,
+                        payload: {
+                            localSources: nextSources,
+                            workspaceVersion: workspaceState?.version,
+                            kernelVersion: workspaceState?.kernelVersion || WORKSPACE_KERNEL_VERSION,
+                        },
+                    });
+                };
+                let result = type === WORKSPACE_MESSAGE_TYPES.CARD_RELOAD
+                    ? await reloadCardFromComposer(iframe, args, requestId, { signal: controller.signal, onLocalSourcesUpdated })
+                    : isPlanToolName(toolName)
                     ? await executeToolCall(toolName, args, {
                         signal: controller.signal,
                         assistantSessionId,
@@ -3663,16 +3528,10 @@ async function handleIframeMessage(event) {
                     : await getLocalSourcesToolRuntime().execute(toolName, args, {
                         signal: controller.signal,
                         workspaceMeta,
-                        onLocalSourcesUpdated: (nextSources, workspaceState) => {
-                            postToIframe(iframe, {
-                                type: LOCAL_SOURCES_UPDATED,
-                                payload: {
-                                    localSources: nextSources,
-                                    workspaceVersion: workspaceState?.version,
-                                    kernelVersion: workspaceState?.kernelVersion || WORKSPACE_KERNEL_VERSION,
-                                },
-                            });
-                        },
+                        isRecipientActive: () => iframe.isConnected,
+                        onWorkspaceObserved: observations => { workspaceObservations = observations; },
+                        onWorkspaceConflict: snapshot => { workspaceConflictSnapshot = snapshot; },
+                        onLocalSourcesUpdated,
                     });
                 if (toolName === TOOL_NAMES.WRITE_IDENTITY) {
                     const identityFile = await readIdentityNote({}, {
@@ -3724,7 +3583,7 @@ async function handleIframeMessage(event) {
                 }
                 postToIframe(iframe, {
                     type: TOOL_RESULT,
-                    payload: { requestId, name: toolName, result },
+                    payload: { requestId, name: toolName, result, workspaceObservations, workspaceConflictSnapshot },
                 });
             } catch (error) {
                 postToIframe(iframe, {
@@ -3753,18 +3612,18 @@ async function handleIframeMessage(event) {
 export async function initAssistant() {
     try {
         await loadAssistantSettings();
-    } catch {
-        // Opening the settings surface will retry the shared read.
+    } catch (caughtError) {
+        console.warn({ source: import.meta.url, operation: "initAssistant" }, caughtError);
     }
     document.addEventListener('xb-assistant:editor-context', handleAssistantEditorContextEvent);
     window.xiaobaixAssistant = {
         open: openAssistant,
         openSettings: openAssistantSettings,
-        closeSettings: closeAssistant,
+        closeSettings: requestAssistantClose,
         getSettings: () => ({ ...getAssistantSettings() }),
         refreshConfig: () => {
             settingsLoaded = false;
-            void pushAssistantConfigToIframe({ force: true });
+            observeBackgroundTask(pushAssistantConfigToIframe({ force: true }), { source: import.meta.url, operation: "refreshConfig" });
         },
         setEditorContext: (payload) => setAssistantEditorContext(payload),
         clearEditorContext: () => clearAssistantEditorContext(),

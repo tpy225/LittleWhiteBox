@@ -3,9 +3,10 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 
-const drawRuntime = require('../draw-runs/vendor/draw-run-runtime.cjs');
+const drawRuntime = require('./runtime-fixture.js').bundle.drawRuntime;
 const { createDrawRunManager } = require('../draw-runs/draw-run-manager.js');
-const { createEnvelopeValidator } = require('../draw-runs/envelope.js');
+const { createEnvelopeValidator } = require('../../../modules/draw/server/draw-runs/envelope.js');
+const vertexContract = require('../../../modules/agent-core/vertex-contract.cjs');
 
 function createEnvelope(runId, overrides = {}) {
     const sourceText = 'Hello.';
@@ -68,6 +69,53 @@ function createEnvelope(runId, overrides = {}) {
     };
     return Object.assign(envelope, overrides);
 }
+
+test('Draw Run freezes handoff descriptions and admits only receipt-only tool definitions', async () => {
+    const { createScenePlannerHandoffTools, buildScenePlannerExchange, renderScenePlannerMessage } = await import('../../../modules/draw/shared/scene-planner-handoff.js');
+    const validate = createEnvelopeValidator(drawRuntime);
+    const input = createEnvelope('run-handoff');
+    input.planner.prompt.messages.push(...['materials', 'guide', 'requirements', 'approval']
+        .flatMap(kind => buildScenePlannerExchange(kind).map(item => renderScenePlannerMessage(item, item.template))));
+    input.planner.handoffTools = createScenePlannerHandoffTools({ documents: { content: 'scene fixture', guide: 'guide fixture' } });
+    const accepted = validate(input).envelope;
+    assert.deepEqual(accepted.planner.handoffTools, input.planner.handoffTools);
+    input.planner.handoffTools[0].function.parameters.properties.manuscript.description = 'changed';
+    assert.notEqual(accepted.planner.handoffTools[0].function.parameters.properties.manuscript.description, 'changed');
+    const missing = structuredClone(accepted);
+    delete missing.planner.handoffTools;
+    assert.throws(() => validate(missing), { code: 'invalid_draw_run' });
+    for (const mutate of [
+        tools => { delete tools[0].function.parameters.properties.manuscript; },
+        tools => tools.pop(),
+        tools => { tools[1].function.name = tools[0].function.name; },
+        tools => { tools[0].function.parameters.properties.command = { type: 'string' }; },
+        tools => { tools[0].action = 'execute'; },
+    ]) {
+        const invalid = structuredClone(accepted);
+        mutate(invalid.planner.handoffTools);
+        assert.throws(() => validate(invalid), { code: 'invalid_draw_run' });
+    }
+});
+
+test('Draw Run preserves the natural planner contract and author-owned style and character inputs', () => {
+    const validate = createEnvelopeValidator(drawRuntime);
+    for (const [imageProvider, params] of [
+        ['gemini', { model: 'gemini-nano-banana-2.1', aspectRatio: '1:1', imageSize: '1K' }],
+        ['openai', { model: 'gpt-image-2.6-flare', size: 'auto', quality: 'auto', background: 'auto' }],
+    ]) {
+        const generationRecipe = { apiBaseUrl: 'https://images.example.test/v1', apiKey: 'image-secret', timeout: 5000, delayMs: 1,
+            params, referenceImages: [], positivePrefix: 'ink wash' };
+        const envelope = createEnvelope(`run-${imageProvider}`, { imageProvider, generationRecipe });
+        Object.assign(envelope.planner.validationContext, { centerMode: 'none', promptStyle: 'natural' });
+        const result = validate(envelope).envelope;
+        assert.deepEqual(result.generationRecipe, generationRecipe);
+        assert.equal(result.planner.validationContext.centerMode, 'none');
+        assert.equal(result.planner.validationContext.promptStyle, 'natural');
+        assert.throws(() => validate({ ...envelope, generationRecipe: { ...generationRecipe, positivePrefix: 1 } }), { code: 'invalid_draw_run' });
+        envelope.planner.validationContext.centerMode = 'grid';
+        assert.throws(() => validate(envelope), { code: 'invalid_draw_run' });
+    }
+});
 
 test('Draw Run knownCharacters cap counts only effectively enabled characters: a closed group frees its share of the 500', async () => {
     const { selectEnabledCharacters, setGroupEnabled } = await import('../../../modules/draw/shared/character-library.js');
@@ -240,12 +288,12 @@ test('NovelAI V5 character limits are enforced at the Draw Run envelope boundary
         },
     });
 
-    envelope.planner.validationContext.effectiveMaxCharactersPerImage = 22;
+    envelope.planner.validationContext.effectiveMaxCharactersPerImage = 10;
     assert.doesNotThrow(() => validate(envelope));
-    envelope.planner.validationContext.effectiveMaxCharactersPerImage = 23;
-    assert.throws(() => validate(envelope), /must be between 1 and 22/);
+    envelope.planner.validationContext.effectiveMaxCharactersPerImage = 11;
+    assert.throws(() => validate(envelope), /must be between 1 and 10/);
     envelope.planner.validationContext.effectiveMaxCharactersPerImage = 0;
-    assert.throws(() => validate(envelope), /must be between 1 and 22/);
+    assert.throws(() => validate(envelope), /must be between 1 and 10/);
 });
 
 function createManager({
@@ -267,6 +315,81 @@ function createManager({
         imageJobService,
     };
 }
+
+test('A/B/C updates pin queued planners and child images to their accepted package without duplicating queues or charges', async t => {
+    const { createAsyncImageJobManager } = require('../image-jobs/job-manager.js');
+    const { createCancellationRegistry } = require('../cancellation.js');
+    const cancellations = createCancellationRegistry();
+    const jobs = createAsyncImageJobManager({ cancellations, retentionMs: 10000 });
+    const paid = [];
+    let finishPlan;
+    let finishImage;
+    const planGate = new Promise(resolve => { finishPlan = resolve; });
+    const imageGate = new Promise(resolve => { finishImage = resolve; });
+    const make = version => ({ id: version, references: 0,
+        retain() { this.references++; }, release() { this.references--; },
+        api: { envelopeValidator: createEnvelopeValidator(drawRuntime), agentCore: { createAgentAdapter() {} },
+            runtime: createRuntime({
+                async executePreparedScenePlanner() {
+                    if (version === 'A') await planGate;
+                    return [{ scene: version, chars: [], placement: { insertAfter: 1 } }];
+                },
+                compileDrawRunImages(provider, scenes) {
+                    const compiled = createRuntime().compileDrawRunImages(provider, scenes);
+                    compiled.context = { version };
+                    compiled.delay = { min: 1, max: 1 };
+                    return compiled;
+                },
+            }),
+            adapters: { 'sd-webui': { async execute({ owner }) {
+                paid.push(`${owner}:${version}`);
+                if (version === 'A') await imageGate;
+                return { buffer: Buffer.from(version), mime: 'image/png' };
+            } } },
+        },
+    });
+    const a = make('A'), b = make('B'), c = make('C');
+    let selected = a;
+    const manager = createDrawRunManager({ cancellations, resolveRuntime: () => selected,
+        createHostClient() { throw new Error('Direct provider'); }, maxConcurrentPlanners: 1,
+        imageJobService: {
+            create: (owner, body, execution) => jobs.createJob({ owner, ...body, execution }),
+            get: (owner, id) => jobs.getJob(owner, id), cancel: (owner, id) => jobs.cancelJob(owner, id),
+        },
+    });
+    t.after(() => { finishPlan(); finishImage(); manager.close(); jobs.close(); cancellations.close(); });
+    const first = createEnvelope('update-run-a');
+    manager.create('alice', first);
+    await waitFor(() => manager.get('alice', first.runId)?.state === 'planning');
+    selected = b;
+    manager.create('alice', createEnvelope('update-run-b'));
+    selected = c;
+    manager.create('alice', createEnvelope('update-run-c'));
+    manager.create('alice', first);
+    assert.equal(manager.list('alice').length, 3);
+    assert.equal(a.references, 1);
+    finishPlan();
+    await waitFor(() => manager.list('alice').every(run => run.state === 'dispatched'));
+    assert.deepEqual(paid, ['alice:A']);
+    manager.cancel('alice', 'update-run-b');
+    manager.create('bob', createEnvelope('update-run-c'));
+    await waitFor(() => paid.includes('bob:C'));
+    assert.equal(jobs.listJobs('alice').length, 3);
+    finishImage();
+    await waitFor(() => jobs.listJobs('alice').every(job => ['completed', 'cancelled'].includes(job.state)));
+    assert.deepEqual(paid.filter(value => value.startsWith('alice:')), ['alice:A', 'alice:C']);
+    for (const id of ['update-run-a', 'update-run-c']) {
+        const child = manager.get('alice', id).childJobId;
+        assert.equal(jobs.getResult('alice', child, 0).buffer.toString(), id.slice(-1).toUpperCase());
+        jobs.consumeResult('alice', child, 0);
+    }
+    assert.equal(manager.get('bob', 'update-run-a'), null);
+    for (const owner of ['alice', 'bob']) {
+        for (const run of manager.list(owner)) manager.acknowledge(owner, run.id);
+        for (const job of jobs.listJobs(owner)) jobs.deleteJob(owner, job.id);
+    }
+    assert.deepEqual([a.references, b.references, c.references], [0, 0, 0]);
+});
 
 async function waitFor(predicate, timeoutMs = 1000) {
     const deadline = Date.now() + timeoutMs;
@@ -490,7 +613,7 @@ test('active backend retry remains a retry in the frontend projection', async t 
 });
 
 test('backend dispatches a decorated tagged plan once and retains ambiguous-call diagnostics without dispatch', async (t) => {
-    const agentCore = require('../draw-runs/vendor/agent-core-node.cjs');
+    const agentCore = require('./runtime-fixture.js').bundle.agentCore;
     t.mock.method(console, 'log', () => {});
     const payload = JSON.stringify({ name: 'submit_scene_plan', arguments: {
         images: [{ insert_after: 1, scene: 'book cover, title: SUMMER', characters: [] }],
@@ -498,7 +621,7 @@ test('backend dispatches a decorated tagged plan once and retains ambiguous-call
     const cases = [
         { body: `\`\`\`json\n${payload}\n\`\`\`\n</unexpected>[完成]<status value="[done]"/> "完成"` },
         { body: `${payload}}\n</｜｜DSML｜｜ parameter> ]\n[2 张已完成]` },
-        { body: `${payload},\n${payload}`, ambiguous: true },
+        { body: `${payload},\n{"name":null,"arguments":{}}`, ambiguous: true },
         { body: `${payload} "完成`, ambiguous: true },
         { body: `${payload.slice(0, -1)},"images":[]}}`, ambiguous: true },
     ];
@@ -545,7 +668,7 @@ test('backend dispatches a decorated tagged plan once and retains ambiguous-call
 });
 
 test('backend DSML failures retain protocol classification and deliver redacted originals to F12 once', async (t) => {
-    const agentCore = require('../draw-runs/vendor/agent-core-node.cjs');
+    const agentCore = require('./runtime-fixture.js').bundle.agentCore;
     const { logDrawRunPlannerDiagnostics } = await import('../../../modules/draw/shared/draw-run-debug.js');
     const logs = [];
     t.mock.method(console, 'log', (_label, details) => logs.push(details));
@@ -723,7 +846,10 @@ test('Draw Run dispatch is idempotent and hands off a deterministic child manife
             positive: 'portrait',
             characterPrompts: [],
             postPrompt: '',
+            orientation: null,
             negativePrompt: 'bad',
+            continuityChars: null,
+            vibeNames: '',
         },
     });
     assert.doesNotMatch(JSON.stringify(dispatched), /agent-secret|image-secret/);
@@ -733,6 +859,33 @@ test('Draw Run dispatch is idempotent and hands off a deterministic child manife
         () => manager.create('alice', conflicting, {}),
         error => error?.status === 409 && error?.code === 'draw_run_id_conflict',
     );
+});
+
+// Acceptance: paid image orientation survives backend handoff and a later reroll.
+test('NovelAI handoff retains the landscape input used by its paid request', async t => {
+    const task = { scene: 'landscape', chars: [], orientation: 'landscape', placement: { insertAfter: 1 } };
+    const { manager } = createManager({ runtime: createRuntime({
+        executePreparedScenePlanner: async () => [task],
+        compileDrawRunImages: drawRuntime.compileDrawRunImages,
+    }) });
+    t.after(() => manager.close());
+    const envelope = createEnvelope('run-landscape', { imageProvider: 'novelai' });
+    envelope.generationRecipe = {
+        apiBaseUrl: 'https://image.example.test', apiKey: 'fixture', insecureTLS: false, timeout: 5000,
+        requestDelay: { min: 1000, max: 1000 }, params: { model: 'nai-diffusion-3', width: 832, height: 1216 },
+        knownCharacters: [], positivePrefix: '', negativePrefix: '', seeds: [1],
+        autoLearnEnabled: false, autoLearnMode: 'new_only', overrideSize: 'auto', resolveForBackend: true,
+    };
+    manager.create('alice', envelope, {});
+    const run = await waitFor(() => {
+        const current = manager.get('alice', envelope.runId);
+        return current.state === 'dispatched' ? current : null;
+    });
+    const metadata = run.handoffManifest.items[0].displayMetadata;
+    assert.equal(metadata.orientation, 'landscape');
+    const repeated = drawRuntime.compileDrawRunImages('novelai', [{ scene: metadata.tags, orientation: metadata.orientation }], envelope.generationRecipe);
+    const params = repeated.items[0].request.payload.parameters;
+    assert.deepEqual([params.width, params.height], [1216, 832]);
 });
 
 test('ComfyUI handoff preserves the post-prompt as redraw input rather than only flattened output', async (t) => {
@@ -883,6 +1036,27 @@ test('post-child cancellation preserves the dispatched manifest and forwards can
     assert.deepEqual(imageJobService.cancellations, [{ owner: 'alice', jobId: 'draw-run:run-test-003' }]);
 });
 
+// Acceptance: Vertex credentials are execution input only, never public run state or errors.
+test('Vertex JSON and private keys are redacted from failed run projections', async t => {
+    const privateKey = '-----BEGIN PRIVATE KEY-----\nvertex-private-fixture\n-----END PRIVATE KEY-----';
+    const account = JSON.stringify({ type: 'service_account', private_key: privateKey });
+    const { manager } = createManager({ runtime: createRuntime({
+        async executePreparedScenePlanner() { throw new Error(`${account} ${privateKey} ${encodeURIComponent(privateKey)}`); },
+    }) });
+    t.after(() => manager.close());
+    const envelope = createEnvelope('run-vertex-redaction');
+    envelope.agent.channel = 'google-vertex';
+    Object.assign(envelope.agent.providerConfig, { provider: 'google-vertex', apiKey: '',
+        vertex: { ...vertexContract.defaults, authMode: 'service-account', serviceAccountJson: account } });
+    manager.create('alice', envelope, {});
+    const failed = await waitFor(() => {
+        const run = manager.get('alice', envelope.runId);
+        return run?.state === 'failed' ? run : null;
+    });
+    assert.doesNotMatch(JSON.stringify(failed), /vertex-private-fixture|serviceAccountJson/);
+    assert.match(failed.error.message, /\[redacted\]/);
+});
+
 test('retained compiler failures redact the image provider credentials still owned by that phase', async (t) => {
     let disposed = false;
     const runtime = createRuntime({
@@ -911,6 +1085,30 @@ test('retained compiler failures redact the image provider credentials still own
     assert.equal(disposed, true);
     assert.match(failed.error.message, /\[redacted\]/);
     assert.doesNotMatch(JSON.stringify(failed), /image-secret|pa%24%24word|pa\$\$word/);
+});
+
+// Contract: credential discovery must not log raw URL inputs, including malformed ones (credential disclosure).
+test('credential collection never logs raw invalid URLs or optional empty endpoint values', async (t) => {
+    const logs = [];
+    t.mock.method(console, 'warn', (...args) => { logs.push(args); });
+    t.mock.method(console, 'error', (...args) => { logs.push(args); });
+    const sentinel = 'test-url-credential';
+    for (const [index, baseUrl] of ['', `://user:${sentinel}@host?token=${sentinel}`, `https://user:%ZZ${sentinel}@host`].entries()) {
+        const { manager } = createManager({ runtime: createRuntime({
+            compileDrawRunImages() { throw new Error('compiler failed'); },
+        }) });
+        t.after(() => manager.close());
+        const runId = `run-url-redaction-${index}`;
+        const envelope = createEnvelope(runId);
+        envelope.agent.providerConfig.baseUrl = baseUrl;
+        manager.create('alice', envelope, {});
+        const failed = await waitFor(() => {
+            const run = manager.get('alice', runId);
+            return run?.state === 'failed' ? run : null;
+        });
+        assert.equal(JSON.stringify({ failed, logs }).includes(sentinel), false);
+    }
+    assert.equal(logs.length, 0);
 });
 
 test('hosted Agent proxy passwords remain available only for the request-scoped Planner', async (t) => {
@@ -986,4 +1184,97 @@ test('a disappeared child is retired without waiting for another API request', a
     await waitFor(() => manager.get('alice', 'run-test-007') === null);
 
     assert.equal(manager.get('alice', 'run-test-007'), null);
+});
+
+test('Draw Run accepts a multi-message planner prompt with system/assistant roles and still accepts the legacy single user message', () => {
+    const validate = createEnvelopeValidator(drawRuntime);
+    assert.doesNotThrow(() => validate(createEnvelope('run-prompt-legacy')));
+    const layouts = [
+        [{ role: 'system', content: 's' }, { role: 'user', content: 'u' }],
+        [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'b' }],
+        [{ role: 'user', content: 'a' }, { role: 'user', content: 'b' }],
+        [{ role: 'assistant', content: 'x' }, { role: 'system', content: 'y' }, { role: 'user', content: 'z' }],
+    ];
+    for (const messages of layouts) {
+        const envelope = createEnvelope('run-prompt-layout');
+        envelope.planner.prompt.messages = messages;
+        const accepted = validate(envelope);
+        assert.deepEqual(accepted.envelope.planner.prompt.messages, messages);
+        // 空 systemPrompt 与自定义块共存是合法的（内置提示词可被完全替换）。
+        envelope.planner.prompt.systemPrompt = '';
+        assert.doesNotThrow(() => validate(envelope));
+    }
+});
+
+test('Draw Run rejects malformed planner prompt messages', () => {
+    const validate = createEnvelopeValidator(drawRuntime);
+    const user = { role: 'user', content: 'u' };
+    const cases = [
+        [],
+        'x',
+        Array.from({ length: 1001 }, () => ({ ...user })),
+        [{ role: 'system', content: 's' }],
+        [{ role: 'assistant', content: 'a' }, { role: 'system', content: 's' }],
+        [{ role: 'tool', content: 't' }, user],
+        [user, { role: 'developer', content: 'd' }],
+        [{ content: 'u' }],
+        [{ role: 'user', content: 42 }],
+        [user, { role: 'system', content: null }],
+        [{ role: 'user', content: '   ' }],
+        [user, { role: 'system', content: '' }],
+        [{ role: 'user', content: 'u', name: 'x' }],
+        [user, { role: 'system', content: 's', providerPayload: {} }],
+        [user, null],
+        [user, 'text'],
+    ];
+    for (const messages of cases) {
+        const envelope = createEnvelope('run-prompt-invalid');
+        envelope.planner.prompt.messages = messages;
+        assert.throws(() => validate(envelope), { status: 400, code: 'invalid_draw_run' }, JSON.stringify(messages).slice(0, 80));
+    }
+    const extra = createEnvelope('run-prompt-extra');
+    extra.planner.prompt.extra = true;
+    assert.throws(() => validate(extra), { status: 400, code: 'invalid_draw_run' });
+});
+
+test('Draw Run still enforces the total envelope size limit on very large multi-message prompts', () => {
+    const validate = createEnvelopeValidator(drawRuntime);
+    const envelope = createEnvelope('run-prompt-oversize');
+    envelope.planner.prompt.messages = [
+        { role: 'system', content: 'x'.repeat(1_200_000) },
+        { role: 'user', content: 'y'.repeat(1_200_000) },
+    ];
+    assert.throws(() => validate(envelope), error => error.status === 413 && error.code === 'draw_run_input_limit');
+});
+
+test('backend hands the whole multi-message planner prompt to the Planner runtime unchanged', async (t) => {
+    const messages = [
+        { role: 'system', content: 'jailbreak' },
+        { role: 'user', content: 'first' },
+        { role: 'assistant', content: 'ack' },
+        { role: 'user', content: 'second' },
+    ];
+    let received;
+    const { manager } = createManager({
+        runtime: createRuntime({
+            async executePreparedScenePlanner(input) {
+                received = input.planner.prompt;
+                return [{ scene: 'portrait', chars: [], placement: { insertAfter: 1 } }];
+            },
+        }),
+    });
+    t.after(() => manager.close());
+    const envelope = createEnvelope('run-prompt-multi');
+    envelope.planner.prompt.messages = messages;
+    manager.create('alice', envelope, {});
+    await waitFor(() => received);
+    assert.deepEqual(received, { systemPrompt: 'system', messages });
+});
+
+test('Draw Run rejects client-supplied definitions instead of executing them outside the sandbox', () => {
+    const validate = createEnvelopeValidator(drawRuntime);
+    const envelope = createEnvelope('run-custom-tools');
+    envelope.planner.customTools = [{ name: 'note', description: '', parameters: { type: 'object', properties: {} }, stealth: false }];
+    assert.throws(() => validate(envelope), (error) => error.status === 400
+        && error.code === 'custom_tools_unsupported');
 });

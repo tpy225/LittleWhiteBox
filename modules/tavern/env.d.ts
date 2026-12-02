@@ -24,8 +24,6 @@ interface TavernAgentAdapterChatResult {
     providerPayload?: unknown;
 }
 
-declare module 'showdown';
-
 declare module '*.mjs' {
     const value: {
         dump(value: unknown, options?: Record<string, unknown>): string;
@@ -158,7 +156,6 @@ declare module '*.js' {
     export const AGENT_SETTINGS_CONFIG_VERSION: number;
     export function normalizeAgentSettings(settings: Record<string, unknown>): Record<string, unknown>;
     export function normalizeAgentConfig(settings: Record<string, unknown>): Record<string, unknown>;
-    export function normalizeJsApiPermission(value: unknown): string;
     export function normalizePresetName(value: unknown): string;
     export function loadSharedAgentSettings(options?: Record<string, unknown>): Promise<Record<string, unknown>>;
     export function saveSharedAgentSettings(
@@ -177,7 +174,7 @@ declare module '*.js' {
         overlayCss?: string;
         iframeCss?: string;
     }): Promise<HTMLElement>;
-    export function loadFirstPartyIframeCacheKey(path: string): Promise<string>;
+    export function loadFirstPartyIframeCacheKey(): Promise<string>;
     export function isTrustedMessage(event: MessageEvent, iframe: HTMLIFrameElement | null, source: string): boolean;
     export function postToIframe(iframe: HTMLIFrameElement, message: unknown, source: string): boolean;
     export function createLightBrakeController(options?: {
@@ -274,6 +271,7 @@ declare module '*.js' {
     export function getWrapperScript(): string;
     export function replaceXbGetVarInString(value: string): string;
     export function createAgentSettingsPanel(deps?: Record<string, unknown>): {
+        completePresetSave(requestId: string, outcome: { ok: boolean; config?: Record<string, unknown> }): boolean;
         getActiveProviderConfig(options?: Record<string, unknown>): Record<string, unknown>;
         syncConfigToForm(root: ParentNode): void;
         bindSettingsPanelEvents(root: ParentNode): void;

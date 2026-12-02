@@ -1,3 +1,5 @@
+@import url('./save-feedback.css');
+
 .xb-agent-settings-surface .xb-assistant-config,
 .xb-agent-settings-surface .xb-assistant-config-fields,
 .xb-agent-settings-surface .xb-assistant-config-page {
@@ -88,25 +90,6 @@
     transform: none;
 }
 
-.xb-agent-settings-surface .xb-assistant-save-button.is-success {
-    color: var(--success);
-    border-color: color-mix(in srgb, var(--success) 55%, var(--border));
-}
-
-.xb-agent-settings-surface .xb-assistant-save-button.is-error {
-    color: var(--danger);
-    border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
-}
-
-.xb-agent-settings-surface .xb-assistant-save-spinner {
-    transform-origin: 12px 12px;
-    animation: xb-agent-spin .8s linear infinite;
-}
-
-@keyframes xb-agent-spin {
-    to { transform: rotate(360deg); }
-}
-
 .xb-agent-settings-surface .xb-assistant-config label {
     min-width: 0;
     display: grid;
@@ -129,8 +112,10 @@
     font-weight: 500;
 }
 
-.xb-agent-settings-surface .xb-assistant-config input:not([type="checkbox"]):not([type="radio"]),
-.xb-agent-settings-surface .xb-assistant-config select {
+/* 预设行里的就地改名输入框（.inline-name）保持“文字”外观，不套这一层输入框样式 */
+.xb-agent-settings-surface .xb-assistant-config input:not([type="checkbox"]):not([type="radio"]):not(.inline-name),
+.xb-agent-settings-surface .xb-assistant-config select,
+.xb-agent-settings-surface .xb-assistant-config textarea {
     width: 100%;
     min-height: 42px;
     padding: 9px 11px;
@@ -144,8 +129,17 @@
     transition: border-color .16s ease, box-shadow .16s ease, background .16s ease;
 }
 
-.xb-agent-settings-surface .xb-assistant-config input:focus,
-.xb-agent-settings-surface .xb-assistant-config select:focus {
+.xb-agent-settings-surface .xb-assistant-config textarea {
+    min-height: 72px;
+    resize: vertical;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.4;
+}
+
+.xb-agent-settings-surface .xb-assistant-config input:not(.inline-name):focus,
+.xb-agent-settings-surface .xb-assistant-config select:focus,
+.xb-agent-settings-surface .xb-assistant-config textarea:focus {
     border-color: var(--border-focus);
     background: var(--bg-secondary);
     box-shadow: 0 0 0 3px var(--accent-soft);
@@ -251,6 +245,59 @@
     display: none;
 }
 
+/* ── 预设列表布局（presetLayout: 'list'，opt-in）：标题行 + 共享预设列表 ── */
+.xb-agent-settings-surface .xb-assistant-preset-row.is-list {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+    gap: 10px;
+    min-width: 0;
+}
+
+.xb-agent-settings-surface .xb-assistant-preset-title {
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.xb-agent-settings-surface .xb-assistant-text-button {
+    min-height: 36px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 12px;
+    color: var(--text-secondary);
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 650;
+    cursor: pointer;
+    transition: color .16s ease, border-color .16s ease, background .16s ease;
+}
+
+.xb-agent-settings-surface .xb-assistant-text-button svg,
+.xb-agent-settings-surface .xb-assistant-preset-menu-item svg {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.xb-agent-settings-surface .xb-assistant-text-button:hover:not(:disabled),
+.xb-agent-settings-surface .xb-assistant-text-button:focus-visible {
+    color: var(--accent);
+    border-color: var(--border-focus);
+    background: var(--accent-soft);
+    outline: none;
+}
+
+/* 预设行、折叠按钮、“…”菜单的样式在 draw/shared/preset-list-view.css（绘图设置页共用同一份）。 */
+
 @media (max-width: 560px) {
     .xb-agent-settings-surface .xb-assistant-preset-row {
         grid-template-columns: minmax(0, 1fr);
@@ -280,3 +327,5 @@
         animation-iteration-count: 1 !important;
     }
 }
+
+

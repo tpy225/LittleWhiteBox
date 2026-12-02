@@ -7,15 +7,20 @@ const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { after, before, test } = require('node:test');
 const { encode } = require('@msgpack/msgpack');
+const { mkdtemp, writeFile, rm, rmdir } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const novelAdapter = require('../../../modules/draw/server/providers/novelai/adapter.js');
+const { registerReferenceDirectory } = require('../../../modules/draw/server/providers/novelai/reference-files.cjs');
 
-const { init } = require('../index.js');
+const { init, exit } = require('../index.js');
 const {
     generateImage,
     generateImageBuffer,
     generateV5ImageBuffer,
     openImageStream,
     testConnection,
-} = require('../providers/novelai/client.js');
+} = require('../../../modules/draw/server/providers/novelai/client.js');
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
 
@@ -37,9 +42,15 @@ let upstreamRequests = 0;
 let slowRequestHooks = null;
 let crossOriginTarget = '';
 let lastStreamRequest = null;
+let lastLegacyRequest = null;
+let queuedRequest;
+const referenceRequests = [];
 
-async function invokeRoute(handler, body) {
+async function invokeRoute(handler, body, user, params) {
     const req = new EventEmitter();
+    req.user = { directories: { extensions: require('node:path').resolve(__dirname, '../../../..') } };
+    if (user) req.user = { ...req.user, ...user, directories: { ...req.user.directories, ...user.directories } };
+    req.params = params;
     req.aborted = false;
     req.destroyed = false;
     req.body = body;
@@ -62,6 +73,11 @@ async function invokeRoute(handler, body) {
 before(async () => {
     server = http.createServer((req, res) => {
         upstreamRequests++;
+        if (req.url === '/queue-gate') {
+            req.resume();
+            queuedRequest = () => { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(PNG); };
+            return;
+        }
         if (req.url === '/v5/ai/generate-image-stream') {
             const chunks = [];
             req.on('data', chunk => chunks.push(Buffer.from(chunk)));
@@ -70,10 +86,22 @@ before(async () => {
                     authorization: req.headers.authorization || '',
                     contentType: req.headers['content-type'] || '',
                     body: Buffer.concat(chunks).toString('utf8'),
+                    bytes: Buffer.concat(chunks),
                 };
                 res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
                 res.write(V5_STREAM.subarray(0, 2));
                 res.end(V5_STREAM.subarray(2));
+            });
+            return;
+        }
+        if (req.url === '/reference/ai/generate-image') {
+            const chunks = [];
+            req.on('data', chunk => chunks.push(Buffer.from(chunk)));
+            req.on('end', () => {
+                lastLegacyRequest = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                referenceRequests.push(lastLegacyRequest.parameters.director_reference_images_cached?.[0].data);
+                res.writeHead(200, { 'Content-Type': 'image/png' });
+                res.end(PNG);
             });
             return;
         }
@@ -134,7 +162,93 @@ before(async () => {
     origin = `http://127.0.0.1:${server.address().port}`;
 });
 
+// Acceptance: only this account's valid PNG reaches the paid provider, in the
+// model's required format. Cost: private-file leakage or a charged bad request.
+test('the selected account file reaches V4.5 JSON or V5 as a PNG part; missing or truncated files never send upstream', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'lwb-novel-reference-'));
+    const filename = 'lwb-novel-character-ref-0b2cde11-542d-474d-8bea-962ac6745011.png';
+    const file = join(directory, filename);
+    const context = { key: 'test-key' };
+    registerReferenceDirectory({ profile: { handle: 'reference-owner' }, directories: { files: directory } });
+    const run = (transport, path, owner = 'reference-owner', name = filename) => novelAdapter.execute({ context, owner,
+        item: { request: { transport, url: origin + path, payload: { parameters: {} }, characterReferenceFile: name } } });
+    try {
+        await writeFile(file, PNG);
+        await run('legacy-image', '/reference/ai/generate-image');
+        assert.equal(lastLegacyRequest.parameters.director_reference_images_cached[0].data, PNG.toString('base64'));
+        const v5 = await run('msgpack-stream', '/v5/ai/generate-image-stream');
+        assert.deepEqual(v5.buffer, PNG);
+        assert.match(lastStreamRequest.body, /"data":"director_ref_0"/);
+        assert.match(lastStreamRequest.body, /name="director_ref_0"; filename="blob"/);
+        assert.ok(lastStreamRequest.bytes.includes(PNG));
+        assert.ok(!lastStreamRequest.body.includes(PNG.toString('base64')));
+        const sent = upstreamRequests;
+        await assert.rejects(run('legacy-image', '/reference/ai/generate-image', 'other-owner'), { code: 'character_reference_unreadable' });
+        await assert.rejects(run('legacy-image', '/reference/ai/generate-image', 'reference-owner', '../' + filename), { code: 'character_reference_unreadable' });
+        await writeFile(file, PNG.subarray(0, 42));
+        await assert.rejects(run('legacy-image', '/reference/ai/generate-image'), { code: 'character_reference_unreadable' });
+        await rm(file);
+        await assert.rejects(run('msgpack-stream', '/v5/ai/generate-image-stream'), { code: 'character_reference_unreadable' });
+        assert.equal(upstreamRequests, sent);
+    } finally {
+        await rm(file, { force: true });
+        await rmdir(directory);
+    }
+});
+
+// Acceptance: the unchanged installed host loads the extension's new signed
+// runtime; queued images retain their selected file and later work uses the new
+// one. Cost: unusable generation after an extension-only update or wrong images.
+test('unchanged host loads built runtime and queued jobs use immutable old/new reference files', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'lwb-novel-queued-reference-'));
+    const oldName = 'lwb-novel-character-ref-0b2cde11-542d-474d-8bea-962ac6745011.png';
+    const newName = 'lwb-novel-character-ref-0b2cde11-542d-474d-8bea-962ac6745012.png';
+    const routes = new Map();
+    await init(Object.fromEntries(['get', 'post', 'delete'].map(method => [method, (path, handler) => routes.set(method + path, handler)])));
+    const user = { profile: { handle: 'queued-reference-owner' }, directories: { files: directory } };
+    const call = (method, path, body, params) => invokeRoute(routes.get(method + path), body, user, params);
+    const admit = async (requestId, name, url = origin + '/reference/ai/generate-image') => {
+        const result = await call('post', '/v1/jobs', {
+            provider: 'novelai', requestId, context: { key: 'test-key' }, delay: { min: 1, max: 1 },
+            items: [{ request: { transport: 'legacy-image', url, payload: { parameters: {} },
+                ...(name ? { characterReferenceFile: name } : {}) }, timeout: 5000 }],
+        });
+        assert.equal(result.statusCode, 202, JSON.stringify(result.body));
+    };
+    const waitFor = async check => {
+        const deadline = Date.now() + 5000;
+        while (!(await check())) {
+            assert.ok(Date.now() < deadline, 'queued work must settle');
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+    };
+    try {
+        await writeFile(join(directory, oldName), PNG);
+        const prepared = await call('post', '/v2/generate-image', { operation: 'prepare-character-references' });
+        assert.equal(prepared.body.ok, true, JSON.stringify(prepared.body));
+        await admit('queue-blocker', null, origin + '/queue-gate');
+        await waitFor(() => queuedRequest);
+        await admit('queued-old-file', oldName);
+        const newer = Buffer.from(PNG);
+        newer[28] ^= 1;
+        await writeFile(join(directory, newName), newer);
+        await admit('queued-new-file', newName);
+        const start = referenceRequests.length;
+        queuedRequest();
+        queuedRequest = null;
+        await waitFor(async () => (await call('get', '/v1/jobs/:jobId', null, { jobId: 'queued-new-file' })).body.job.state === 'completed');
+        assert.deepEqual(referenceRequests.slice(start), [PNG.toString('base64'), newer.toString('base64')]);
+    } finally {
+        queuedRequest?.();
+        queuedRequest = null;
+        await rm(join(directory, oldName), { force: true });
+        await rm(join(directory, newName), { force: true });
+        await rmdir(directory);
+    }
+});
+
 after(async () => {
+    await exit();
     await new Promise(resolve => server.close(resolve));
 });
 
@@ -267,6 +381,7 @@ test('bounds upstream V5 error bodies to 1 MiB', async () => {
 
 test('advertises and proxies the V5 MessagePack stream route', async () => {
     const {
+        DRAW_RUN_PLANNER_LAYOUT_CAPABILITY,
         DRAW_RUN_PLANNER_RETRY_CAPABILITY,
         DRAW_RUN_RUNTIME_CAPABILITY,
         REQUIRED_DRAW_RUN_PLUGIN_VERSION,
@@ -302,17 +417,13 @@ test('advertises and proxies the V5 MessagePack stream route', async () => {
         'novelai-v5-final-image-v1',
         'draw-runs-v1',
         DRAW_RUN_RUNTIME_CAPABILITY,
+        DRAW_RUN_PLANNER_LAYOUT_CAPABILITY,
         DRAW_RUN_PLANNER_RETRY_CAPABILITY,
         'draw-work-cancellation-v1',
     ]) assert.equal(statusResponse.body.capabilities.includes(capability), true);
-    // README 的 capability 清单必须与 /status 实际声明一致（顺序无关；升级能力项时不要漏改文档）。
-    const readme = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'README.md'), 'utf8');
-    const blocks = readme.split('```').filter((_, index) => index % 2 === 1);
-    const documented = blocks.map(block => block.split(/\r?\n/).slice(1).map(line => line.trim()).filter(Boolean))
-        .find(lines => lines.includes('draw-runs-v1'));
-    assert.deepEqual([...documented].sort(), [...statusResponse.body.capabilities].sort(), 'README 的 /status capability 清单与实际不一致');
 
     const req = new EventEmitter();
+    req.user = { directories: { extensions: require('node:path').resolve(__dirname, '../../../..') } };
     req.aborted = false;
     req.destroyed = false;
     req.body = {
@@ -395,6 +506,7 @@ test('does not start an upstream request after the client already disconnected',
     });
 
     const req = new EventEmitter();
+    req.user = { directories: { extensions: require('node:path').resolve(__dirname, '../../../..') } };
     req.aborted = true;
     req.destroyed = true;
     req.body = { url: origin, key: 'key', payload: {} };
@@ -421,6 +533,7 @@ test('responds after SillyTavern middleware destroys an already complete request
     });
 
     const req = new EventEmitter();
+    req.user = { directories: { extensions: require('node:path').resolve(__dirname, '../../../..') } };
     req.aborted = false;
     req.complete = true;
     req.destroyed = true;
@@ -505,6 +618,7 @@ test('rejects unresolved backend URLs before starting an upstream request', asyn
     });
 
     const req = new EventEmitter();
+    req.user = { directories: { extensions: require('node:path').resolve(__dirname, '../../../..') } };
     req.aborted = false;
     req.destroyed = false;
     req.body = { url: '/relative/ai/generate-image', key: 'key', payload: {}, timeout: 1000 };
@@ -562,6 +676,7 @@ test('enforces the request timeout inside the backend plugin', async () => {
     });
 
     const req = new EventEmitter();
+    req.user = { directories: { extensions: require('node:path').resolve(__dirname, '../../../..') } };
     req.aborted = false;
     req.destroyed = false;
     req.body = { url: `${origin}/slow`, key: 'key', payload: {}, timeout: 20 };

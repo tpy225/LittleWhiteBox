@@ -1,0 +1,1 @@
+The opening morning of 解铃会's first season. Three rooms are ready, 沈知微 and 唐圆 are at work, and the first prospective members have appointments. Registration begins with these interviews. The selected opening supplies the center's financial position and how much attention its recruitment has attracted from the neighbourhood.

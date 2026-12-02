@@ -1,15 +1,36 @@
 // 角色标签库：分组、排序、批量操作与导入导出的纯函数。
-// 不得 import 任何模块：NovelAI 面板在 iframe 里用动态 import 引入本文件，依赖酒馆内部模块会把整个酒馆脚本拖进来。
+// 只依赖同目录纯模块；NovelAI iframe 会动态 import 本文件，不能依赖酒馆宿主模块。
 // 库对象为 { characters: [], groups: [] }；所有函数返回新对象，不修改入参。
 // 启用采用嵌套模型：分组有自己的开关（groups[].enabled，缺省=开，只在关闭时才写 enabled:false），角色有自己的 enabled；
 // 角色实际是否参与出图（“有效启用”）= 所在分组是开的 且 角色自己 enabled !== false。未分组没有开关，始终视为开。
 // 分组开关与角色自己的状态互不改写：关掉分组再打开，组内每个角色保持关闭前的样子。
+// 上锁（locked）是本机状态：角色与分组都可以上锁，导入按 id 或名字命中替换时默认保护上锁角色；
+// 键只在为 true 时才写，不进入导出文件，也不读取导入文件。角色“有效上锁”= 自己上锁 或 所在分组上锁。
+// 服装 / 动态标签（dynamicStates）条目同理有自己的开关（enabled，缺省=开，只在关闭时才写 enabled:false，见 named-tag-items.js），停用的条目不会发给规划器。
+// 角色 / 条目 / 分组的启用状态都只属于本机：导出文件不带任何 enabled，导入时文件里的 enabled 一律不认——
+// 新的默认启用（“导入为停用”是导入时的本机选择，不是文件字段），与本机已有项对上的保留本机状态。
+// 形态（forms，见 character-forms.js）：角色顶层字段就是第一形态，forms 只存额外的形态，没有额外形态的角色不带 formName / forms 键。
+// 形态的内容会导出 / 导入（它是内容），条目启用状态同样不进文件；导入的重名检查仍以角色为单位。
+// 形态自己的启用状态也只属于本机：额外形态的 enabled:false、第一形态的顶层 formDisabled:true 都不导出，导入时不认，替换同一角色时保留本机的值。
 // 排序的唯一事实来源是 characters 数组顺序；groupId 缺省（空）表示“未分组”。
+
+import { CHARACTER_LOCK_COPY as LOCK_COPY } from './character-lock-copy.js';
+import { applyLocalNamedTagEnabled, normalizeNamedTagList, stripNamedTagEnabled } from './named-tag-items.js';
+import novelCharacterReference from '../providers/novelai/character-reference-contract.cjs';
+import {
+    applyLocalFormsEnabled,
+    normalizeForms,
+    stripFormsEnabled,
+    withFreshFormIds,
+} from './character-forms.js';
 
 export const UNGROUPED_ID = '';
 export const UNGROUPED_NAME = '未分组';
 export const CHARACTER_EXPORT_TYPE = 'novel-draw-characters';
 export const CHARACTER_EXPORT_VERSION = 4;
+// 文件里含有形态（formName / forms）时导出的版本号：旧版本读到会提示“来自更新的版本，无法识别的字段会被忽略”，只会用到第一形态。
+// 不含形态的文件仍是 CHARACTER_EXPORT_VERSION，与以前字节一致。
+export const CHARACTER_EXPORT_VERSION_WITH_FORMS = 5;
 export const MAX_GROUPS = 50;
 export const MAX_GROUP_NAME_LENGTH = 32;
 export const MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024;
@@ -32,6 +53,8 @@ const IMPORT_FIELD_MAP = Object.freeze({
     costumes: 'outfits',
     clothes: 'outfits',
     dynamicStates: 'dynamicStates',
+    formName: 'formName',
+    forms: 'forms',
 });
 
 function cloneJson(value) {
@@ -65,15 +88,6 @@ function takeUniqueId(prefix, used, makeId = defaultMakeId) {
     return id;
 }
 
-function normalizeNamedTagList(list = []) {
-    return (Array.isArray(list) ? list : [])
-        .map(item => ({
-            name: String(item?.name || '').trim(),
-            tags: String(item?.tags || '').trim(),
-        }))
-        .filter(item => item.name || item.tags);
-}
-
 function truncateName(name) {
     return Array.from(name).slice(0, MAX_GROUP_NAME_LENGTH).join('');
 }
@@ -88,10 +102,32 @@ function withGroupId(character, groupId) {
     return groupId ? { ...stripGroupId(character), groupId } : stripGroupId(character);
 }
 
-/** 白名单规范化单个角色；groupId 为空时省略该键，保证没用分组的旧数据字节级不变。 */
+function stripLocked(item) {
+    const rest = { ...item };
+    delete rest.locked;
+    return rest;
+}
+
+// 导出 / 导入共用：角色自己与服装、动态标签条目的启用状态都是本机状态，文件里不带。
+function stripLocalEnabled(character) {
+    const rest = { ...character };
+    delete rest.enabled;
+    delete rest.formDisabled;
+    delete rest.novelReferenceFile;
+    return {
+        ...rest,
+        ...(Array.isArray(rest.outfits) ? { outfits: stripNamedTagEnabled(rest.outfits) } : {}),
+        ...(Array.isArray(rest.dynamicStates) ? { dynamicStates: stripNamedTagEnabled(rest.dynamicStates) } : {}),
+        ...(Array.isArray(rest.forms) ? { forms: stripFormsEnabled(rest.forms) } : {}),
+    };
+}
+
+/** 白名单规范化单个角色；groupId、locked 缺省时不保存该键。 */
 export function normalizeCharacter(raw, { id } = {}) {
     const char = isPlainObject(raw) ? raw : {};
     const groupId = String(char.groupId || '').trim();
+    const formName = String(char.formName || '').trim();
+    const forms = normalizeForms(char.forms);
     return {
         id: String(id ?? char.id ?? ''),
         enabled: char.enabled !== false,
@@ -105,7 +141,13 @@ export function normalizeCharacter(raw, { id } = {}) {
         danbooruTag: String(char.danbooruTag || ''),
         outfits: normalizeNamedTagList(char.outfits || char.costumes || char.clothes || []),
         dynamicStates: normalizeNamedTagList(char.dynamicStates || []),
+        ...(formName ? { formName } : {}),
+        ...(forms.length ? { forms } : {}),
+        // 第一形态的停用标记：只在角色确实有额外形态时才有意义（本机状态，导出 / 导入时由 stripLocalEnabled 去掉）。
+        ...(char.formDisabled === true && forms.length ? { formDisabled: true } : {}),
         ...(groupId ? { groupId } : {}),
+        ...(char.locked === true ? { locked: true } : {}),
+        ...(novelCharacterReference.isCharacterReferenceFile(char.novelReferenceFile) ? { novelReferenceFile: char.novelReferenceFile } : {}),
     };
 }
 
@@ -124,7 +166,13 @@ export function normalizeCharacterGroups(raw, { makeId } = {}) {
             ? (usedIds.add(givenId), givenId)
             : takeUniqueId('grp', usedIds, makeId);
         // enabled 只接受布尔值且只在为 false 时保留该键：没用到分组开关的旧数据保持字节级不变。
-        groups.push(item.enabled === false ? { id, name, enabled: false } : { id, name });
+        // locked 同理：只接受布尔 true 并只在为 true 时保留该键。
+        groups.push({
+            id,
+            name,
+            ...(item.enabled === false ? { enabled: false } : {}),
+            ...(item.locked === true ? { locked: true } : {}),
+        });
     }
     return groups;
 }
@@ -185,6 +233,18 @@ export function isGroupEnabled(library, groupId = UNGROUPED_ID) {
     return !(library?.groups || []).some(group => group.id === id && group.enabled === false);
 }
 
+/** 分组是否上锁；未分组（空 id）和不存在的分组一律视为未上锁。 */
+export function isGroupLocked(library, groupId = UNGROUPED_ID) {
+    const id = String(groupId || '');
+    if (!id) return false;
+    return (library?.groups || []).some(group => group.id === id && group.locked === true);
+}
+
+/** 角色是否受保护 = 自己上锁 或 所在分组上锁。 */
+export function isCharacterLocked(library, character) {
+    return Boolean(character) && (character.locked === true || isGroupLocked(library, ownGroupId(character)));
+}
+
 /** 有效启用 = 所在分组是开的 且 角色自己 enabled !== false。 */
 export function isCharacterEffectivelyEnabled(library, character) {
     return Boolean(character) && character.enabled !== false && isGroupEnabled(library, ownGroupId(character));
@@ -216,33 +276,34 @@ export function getGroupedView(library, { visibleIds } = {}) {
         const key = buckets.has(ownGroupId(character)) ? ownGroupId(character) : UNGROUPED_ID;
         buckets.get(key).push(character);
     }
-    // own：组内自己开着的角色数（不看分组开关）；enabled：分组开关（未分组恒为 true）。
-    const describe = (id, name, virtual, enabled) => {
+    // own：组内自己开着的角色数（不看分组开关）；enabled：分组开关（未分组恒为 true）；locked：分组是否上锁（未分组恒为 false）。
+    const describe = (id, name, virtual, enabled, locked) => {
         const members = buckets.get(id);
         return {
             id,
             name,
             virtual,
             enabled,
+            locked,
             total: members.length,
             own: members.filter(character => character.enabled !== false).length,
             characters: visible ? members.filter(character => visible.has(character.id)) : members,
         };
     };
     return [
-        describe(UNGROUPED_ID, UNGROUPED_NAME, true, true),
-        ...library.groups.map(group => describe(group.id, group.name, false, group.enabled !== false)),
+        describe(UNGROUPED_ID, UNGROUPED_NAME, true, true, false),
+        ...library.groups.map(group => describe(group.id, group.name, false, group.enabled !== false, group.locked === true)),
     ];
 }
 
 /**
- * 分组头信息 { own, total, enabled }：own=组内自己开着的角色数，total=成员总数，enabled=分组开关。
+ * 分组头信息 { own, total, enabled, locked }：own=组内自己开着的角色数，total=成员总数，enabled=分组开关，locked=分组是否上锁。
  * 未分组（空 id）恒为开；groupId 指向不存在的分组时按未分组处理，与 getGroupedView 一致。
  */
 export function getGroupSummary(library, groupId = UNGROUPED_ID) {
     const view = getGroupedView(library);
     const group = view.find(item => item.id === groupId) ?? view[0];
-    return { own: group.own, total: group.total, enabled: group.enabled };
+    return { own: group.own, total: group.total, enabled: group.enabled, locked: group.locked };
 }
 
 function validateGroupName(groups, name, exceptId = '') {
@@ -298,6 +359,25 @@ export function setGroupEnabled(library, groupId, enabled) {
             const rest = { ...group };
             delete rest.enabled;
             return enabled ? rest : { ...rest, enabled: false };
+        }),
+    };
+}
+
+/**
+ * 设置分组上锁。只改 groups[].locked，不碰任何角色；上锁时写 locked:true，解锁时删除该键。
+ * 未分组（空 id）没有锁、分组不存在、取值不是布尔都抛 TypeError；已是目标值时返回原库。
+ */
+export function setGroupLocked(library, groupId, locked) {
+    if (!groupId) throw new TypeError(LOCK_COPY.ungroupedHasNoLock);
+    requireGroup(library, groupId);
+    if (typeof locked !== 'boolean') throw new TypeError(LOCK_COPY.groupLockMustBeBoolean);
+    if (isGroupLocked(library, groupId) === locked) return library;
+    return {
+        characters: library.characters,
+        groups: library.groups.map((group) => {
+            if (group.id !== groupId) return group;
+            const rest = stripLocked(group);
+            return locked ? { ...rest, locked: true } : rest;
         }),
     };
 }
@@ -360,6 +440,20 @@ export function setCharactersEnabled(library, ids, enabled) {
         characters: library.characters.map(character => (
             idSet.has(character.id) && (character.enabled !== false) !== Boolean(enabled)
                 ? { ...character, enabled: Boolean(enabled) }
+                : character
+        )),
+    };
+}
+
+/** 批量设置角色自己的锁（不看分组锁）；上锁写 locked:true，解锁删除该键；已是目标值的角色保持原对象。 */
+export function setCharactersLocked(library, ids, locked) {
+    const idSet = new Set(ids);
+    const target = Boolean(locked);
+    return {
+        groups: library.groups,
+        characters: library.characters.map(character => (
+            idSet.has(character.id) && (character.locked === true) !== target
+                ? (target ? { ...character, locked: true } : stripLocked(character))
                 : character
         )),
     };
@@ -432,7 +526,7 @@ function makeCopyName(name, takenKeys) {
 }
 
 /**
- * 复制人设：深拷贝、新 id、名字加“副本”、别名清空（避免与原角色重名或别名冲突）、一律默认启用（enabled: true，即使原件是停用的）。
+ * 复制人设：深拷贝、新 id、名字加“副本”、别名清空（避免与原角色重名或别名冲突）、一律默认启用（enabled: true，即使原件是停用的）、不继承上锁。
  * 默认放在原件之后同组；给出 toGroupId（含空串=未分组）时放到该组末尾。
  */
 export function duplicateCharacters(library, ids, { toGroupId, makeId } = {}) {
@@ -455,6 +549,11 @@ export function duplicateCharacters(library, ids, { toGroupId, makeId } = {}) {
             aliases: [],
             enabled: true,
         };
+        // 副本不继承上锁：用户复制出来通常就是要改。
+        delete copy.locked;
+        delete copy.novelReferenceFile;
+        // 形态各自换新 id（没有额外形态的角色不带该键，副本也不带）。
+        if (Array.isArray(copy.forms)) copy.forms = withFreshFormIds(copy.forms, makeId || defaultMakeId);
         newIds.push(id);
         if (hasTarget) copies.push(withGroupId(copy, String(toGroupId || '')));
         else characters.push(copy);
@@ -491,12 +590,15 @@ export function exportCharacters(library, { scope = 'all', groupId, ids } = {}, 
         : library.groups.filter(group => referenced.has(group.id));
     return {
         type: CHARACTER_EXPORT_TYPE,
-        version: CHARACTER_EXPORT_VERSION,
+        version: characters.some(character => character.formName || character.forms?.length)
+            ? CHARACTER_EXPORT_VERSION_WITH_FORMS
+            : CHARACTER_EXPORT_VERSION,
         exportedAt: new Date(now).toISOString(),
         scope,
         // 分组开关属于本机的使用状态，不进入导出文件：只带 id 与名称。
         groups: groups.map(group => ({ id: group.id, name: group.name })),
-        characters: cloneJson(characters),
+        // 上锁、角色与条目的启用状态同样属于本机状态，不进入导出文件。
+        characters: characters.map(character => cloneJson(stripLocalEnabled(stripLocked(character)))),
     };
 }
 
@@ -523,11 +625,22 @@ function isBadNamedTagList(value) {
         || value.some(item => !isPlainObject(item) || hasBadText(item, ['name', 'tags'])));
 }
 
+const NAMED_TAG_LIST_KEYS = ['outfits', 'costumes', 'clothes', 'dynamicStates'];
+
+// forms 必须是对象数组，每个形态的文本字段与条目列表同样要合规；数量超限的部分由规范化截断，不在这里拒绝。
+function isBadFormList(value) {
+    return isProvided(value) && (!Array.isArray(value)
+        || value.some(form => !isPlainObject(form)
+            || hasBadText(form, ['id', 'name', 'type', 'appearance', 'tags', 'negativeTags', 'danbooruTag'])
+            || NAMED_TAG_LIST_KEYS.some(key => isBadNamedTagList(form[key]))));
+}
+
 /** 文件里的角色条目是否含有类型不合规的字段（决定整条跳过）。 */
 function hasInvalidImportFieldType(raw) {
-    return hasBadText(raw, ['name', 'id', 'type', 'appearance', 'tags', 'negativeTags', 'danbooruTag', 'groupId'])
+    return hasBadText(raw, ['name', 'id', 'type', 'appearance', 'tags', 'negativeTags', 'danbooruTag', 'groupId', 'formName'])
         || isBadAliasList(raw.aliases)
-        || ['outfits', 'costumes', 'clothes', 'dynamicStates'].some(key => isBadNamedTagList(raw[key]));
+        || NAMED_TAG_LIST_KEYS.some(key => isBadNamedTagList(raw[key]))
+        || isBadFormList(raw.forms);
 }
 
 /**
@@ -546,7 +659,7 @@ export function parseCharacterImport(payload, { makeId } = {}) {
     }
     const warnings = [];
     const version = Number.isFinite(Number(payload.version)) ? Number(payload.version) : 1;
-    if (version > CHARACTER_EXPORT_VERSION) {
+    if (version > CHARACTER_EXPORT_VERSION_WITH_FORMS) {
         warnings.push({ code: 'newer-version', message: '文件来自更新的版本，无法识别的字段会被忽略' });
     }
     let invalidGroups = 0;
@@ -587,7 +700,8 @@ export function parseCharacterImport(payload, { makeId } = {}) {
             .filter(key => Object.hasOwn(IMPORT_FIELD_MAP, key))
             .map(key => IMPORT_FIELD_MAP[key]))];
         entries.push({
-            character: stripGroupId(normalizeCharacter(raw, { id: fileId })),
+            // 上锁与启用都是本机状态：文件里的 locked / enabled（含条目的）一律忽略，新角色默认启用。
+            character: stripLocalEnabled(stripLocked(stripGroupId(normalizeCharacter(raw, { id: fileId })))),
             fields,
             groupName: groupNameById.get(String(raw.groupId || '').trim()) || '',
             duplicate,
@@ -648,11 +762,15 @@ export function placeCharactersAfterGroupMembers(rest, placements) {
 /**
  * 计算导入结果，不修改入参；用户确认后再采用返回的 library。
  * options.mode:
- *   'auto'           按 id 替换（默认）。替换保留本地的启用状态、分组与位置；新角色按文件分组名归位（同名并入，没有则新建）。
+ *   'auto'           按 id 替换（默认）。替换保留本地的启用状态（角色、服装 / 动态标签条目、所在分组的开关）、分组与位置；新角色按文件分组名归位（同名并入，没有则新建）。
  *   'existing-group' 导入到 options.groupId。
  *   'new-group'      新建 options.newGroupName 并导入。
  * options.sameIdPolicy（仅非 auto 模式）：'replace'（默认，替换并移入目标分组）| 'keep-both'（副本使用新 id）| 'skip'。
- * options.importNewAsDisabled：新增角色一律以停用状态导入（已有角色的替换不受影响）。
+ * options.importNewAsDisabled：新增角色一律以停用状态导入（已有角色的替换不受影响）；这是导入时的本机选择，文件里没有启用字段。
+ * options.overwriteSameName：未命中 id 时按名字覆盖，保留本地 id；sameIdPolicy 只影响同 id 命中。
+ * options.replaceLocked：仅显式 true 允许替换上锁角色。按 id 或名字命中替换时，默认检查角色自身及导入前分组的锁，
+ *   受保护角色不覆盖字段、不移组，计入 summary.lockedSkipped；允许替换也保留其本地锁。
+ *   同 id 的“跳过 / 保留两者”不受锁影响；新角色导入上锁分组不受限制。
  */
 export function planCharacterImport(library, parsed, options = {}, { makeId } = {}) {
     const mode = options.mode ?? 'auto';
@@ -665,8 +783,13 @@ export function planCharacterImport(library, parsed, options = {}, { makeId } = 
     const usedCharacterIds = new Set(characters.map(character => character.id));
     const usedGroupIds = new Set(groups.map(group => group.id));
     const byId = new Map(characters.map(character => [character.id, character]));
+    const byName = new Map();
+    for (const character of characters) {
+        const key = String(character.name || '').trim();
+        if (key && !byName.has(key)) byName.set(key, character);
+    }
     const warnings = [...parsed.warnings];
-    const summary = { added: 0, replaced: 0, skipped: parsed.skipped, keptBoth: 0, groupsCreated: 0 };
+    const summary = { added: 0, replaced: 0, skipped: parsed.skipped, keptBoth: 0, groupsCreated: 0, lockedSkipped: 0 };
     const details = [];
 
     let fixedGroupId = null;
@@ -711,26 +834,66 @@ export function planCharacterImport(library, parsed, options = {}, { makeId } = 
     // “保留两者”的副本名要避开库里与本次已新增的所有名称 / 别名；增量维护，避免每条都重扫整个库。
     const takenNameKeys = policy === 'keep-both' ? collectNameKeys(characters) : null;
 
-    const toPlace = [];
-    const movedIds = new Set();
+    const toPlace = new Map();
     const addedNames = [];
+    const lockedSkippedNames = [];
     for (const entry of parsed.entries) {
         const { character, fields, duplicate } = entry;
-        const existing = character.id && !duplicate ? byId.get(character.id) : undefined;
+        const matchedById = Boolean(character.id && !duplicate && byId.has(character.id));
+        let existing = matchedById ? byId.get(character.id) : undefined;
+        let matchedByName = false;
+        if (!existing && options.overwriteSameName) {
+            const targetName = String(character.name || '').trim();
+            if (targetName && byName.has(targetName)) {
+                existing = byName.get(targetName);
+                matchedByName = true;
+            }
+        }
         const record = (action, id) => details.push({ name: character.name, id, action });
 
-        if (existing && policy === 'skip') {
+        if (existing && !matchedByName && policy === 'skip') {
             summary.skipped += 1;
             record('skipped', existing.id);
             continue;
         }
-        if (existing && policy === 'replace') {
-            for (const field of fields) existing[field] = cloneJson(character[field]);
+        const replacing = Boolean(existing && (matchedByName || policy === 'replace'));
+        if (replacing && options.replaceLocked !== true && isCharacterLocked(library, existing)) {
+            summary.lockedSkipped += 1;
+            lockedSkippedNames.push(existing.name);
+            record('locked', existing.id);
+            continue;
+        }
+        if (replacing) {
+            const oldName = String(existing.name || '').trim();
+            const localItems = { outfits: existing.outfits, dynamicStates: existing.dynamicStates };
+            const localForms = existing.forms;
+            // formName / forms 在文件里是空值时规范化后没有这个键：替换就是清除，而不是写入 undefined。
+            for (const field of fields) {
+                if (character[field] === undefined) delete existing[field];
+                else existing[field] = cloneJson(character[field]);
+            }
+            // 服装 / 动态标签：按名称对上本机条目，保留它们各自的启用状态（角色自己的 enabled 本来就不在 fields 里）。
+            for (const field of ['outfits', 'dynamicStates']) {
+                if (fields.includes(field)) existing[field] = applyLocalNamedTagEnabled(existing[field], localItems[field]);
+            }
+            if (fields.includes('forms') && Array.isArray(existing.forms)) {
+                existing.forms = applyLocalFormsEnabled(existing.forms, localForms);
+            }
+            // 第一形态的停用标记是本机状态，替换时原样保留；替换后不再有额外形态就没有可停用的形态了。
+            if (!Array.isArray(existing.forms) || !existing.forms.length) delete existing.formDisabled;
+            const newName = String(existing.name || '').trim();
+            if (oldName !== newName) {
+                if (byName.get(oldName) === existing) {
+                    byName.delete(oldName);
+                    const remaining = characters.find(item => String(item.name || '').trim() === oldName);
+                    if (remaining) byName.set(oldName, remaining);
+                }
+                if (newName && !byName.has(newName)) byName.set(newName, existing);
+            }
             summary.replaced += 1;
             record('replaced', existing.id);
-            if (mode !== 'auto' && !movedIds.has(existing.id)) {
-                movedIds.add(existing.id);
-                toPlace.push({ character: existing, groupId: resolveTargetGroup(entry.groupName) });
+            if (mode !== 'auto') {
+                toPlace.set(existing.id, { character: existing, groupId: resolveTargetGroup(entry.groupName) });
             }
             continue;
         }
@@ -743,7 +906,7 @@ export function planCharacterImport(library, parsed, options = {}, { makeId } = 
             ...cloneJson(character),
             id,
             ...(keepBoth ? { aliases: [] } : {}),
-            enabled: options.importNewAsDisabled ? false : character.enabled,
+            enabled: !options.importNewAsDisabled,
         };
         if (keepBoth) {
             added.name = makeCopyName(character.name, takenNameKeys);
@@ -752,18 +915,31 @@ export function planCharacterImport(library, parsed, options = {}, { makeId } = 
             summary.added += 1;
         }
         addedNames.push(added);
+        if (options.overwriteSameName) {
+            const key = String(added.name || '').trim();
+            if (key && !byName.has(key)) byName.set(key, added);
+        }
         if (takenNameKeys) {
             for (const key of [added.name, ...(added.aliases || [])].map(lowerKey)) {
                 if (key) takenNameKeys.add(key);
             }
         }
         record(keepBoth ? 'kept-both' : 'added', id);
-        toPlace.push({ character: added, groupId: resolveTargetGroup(entry.groupName) });
+        toPlace.set(id, { character: added, groupId: resolveTargetGroup(entry.groupName) });
+    }
+
+    if (lockedSkippedNames.length) {
+        warnings.push({
+            code: 'locked-skipped',
+            count: lockedSkippedNames.length,
+            names: lockedSkippedNames.slice(0, 5),
+            message: LOCK_COPY.lockedSkipped(lockedSkippedNames.length),
+        });
     }
 
     const result = placeCharactersAfterGroupMembers(
-        characters.filter(character => !movedIds.has(character.id)),
-        toPlace,
+        characters.filter(character => !toPlace.has(character.id)),
+        toPlace.values(),
     );
 
     const normalized = normalizeCharacterLibrary({ characters: result, groups });

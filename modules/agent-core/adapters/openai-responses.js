@@ -1,5 +1,7 @@
 import OpenAI from 'openai';
+import { buildSamplingParameters } from '../sampling.js';
 import { resolveAgentAuth } from '../provider-auth.js';
+import { readResponseCompletion } from '../runtime/response-completion.js';
 import {
     buildEffectiveReasoningConfig,
     buildSdkRequestInspection,
@@ -9,6 +11,7 @@ import {
     shouldOmitTemperatureForReasoning,
 } from '../reasoning-capabilities.js';
 import { isReasoningOutputVisible } from '../reasoning-config.js';
+import { stripToolProtocolMarker } from './tool-protocol-marker.js';
 
 function cloneJson(value) {
     if (value === undefined) return undefined;
@@ -128,7 +131,7 @@ function extractThoughts(output = []) {
 function resolveInstructions(task) {
     const parts = [
         String(task.systemPrompt || '').trim(),
-        ...((task.messages || [])
+        ...(stripToolProtocolMarker(task.messages || [])
             .filter((message) => message.role === 'system')
             .map((message) => String(message.content || '').trim())),
     ].filter(Boolean);
@@ -180,23 +183,18 @@ function assertResponsesResponseShape(response) {
     throw error;
 }
 
-function responsesTerminationError(status, reason, response) {
-    const error = new Error(status === 'incomplete'
-        ? 'Responses 回复未完整生成。' : status === 'failed'
-            ? 'Responses 生成失败。' : 'Responses 未确认生成完成。');
+function responsesTerminationError(status, reason) {
+    const error = new Error(status === 'failed' ? 'Responses 生成失败。' : 'Responses 生成已取消。');
     error.name = 'OpenAIResponsesTerminationError';
-    error.code = status === 'incomplete' ? 'OPENAI_RESPONSES_INCOMPLETE'
-        : status === 'failed' ? 'OPENAI_RESPONSES_FAILED' : 'OPENAI_RESPONSES_UNFINISHED';
+    error.code = status === 'failed' ? 'OPENAI_RESPONSES_FAILED' : 'OPENAI_RESPONSES_CANCELLED';
     error.reason = reason;
-    const text = extractResponseText(response);
-    if (text) error.partialResponse = { text, finishReason: reason || status, truncated: reason === 'max_output_tokens' };
     return error;
 }
 
 function buildInputMessages(task) {
     const input = [];
 
-    for (const message of task.messages || []) {
+    for (const message of stripToolProtocolMarker(task.messages || [])) {
         if (message.role === 'system') {
             continue;
         }
@@ -252,7 +250,7 @@ function buildInputMessages(task) {
 function buildInputMessagesWithSystem(task) {
     const input = [];
 
-    for (const message of task.messages || []) {
+    for (const message of stripToolProtocolMarker(task.messages || [])) {
         if (message.role === 'system') {
             input.push({
                 role: 'system',
@@ -374,6 +372,8 @@ export class OpenAIResponsesAdapter {
                         name: tool.function.name,
                         description: tool.function.description,
                         parameters: tool.function.parameters,
+                        // Responses otherwise makes optional fields required when normalizing strict schemas.
+                        strict: tool.function.strict ?? false,
                     })),
                     tool_choice: task.toolChoice || 'auto',
                 }
@@ -399,6 +399,8 @@ export class OpenAIResponsesAdapter {
         if (reasoning.mode !== 'off' && reasoning.profileId.startsWith('openai-')) {
             body.include = ['reasoning.encrypted_content'];
         }
+        const samplingParams = buildSamplingParameters('openai-responses', this.config.sampling);
+        Object.assign(body, samplingParams);
         return body;
     }
 
@@ -428,7 +430,7 @@ export class OpenAIResponsesAdapter {
         });
     }
 
-    async chat(task) {
+    async chat(task, transport) {
         const effectiveReasoning = resolveTaskReasoning('openai-responses', this.config, task.reasoning);
         const requestAttempts = [];
         const buildRequestInspection = () => {
@@ -453,8 +455,8 @@ export class OpenAIResponsesAdapter {
         };
         const parseResponse = (response) => {
             assertResponsesResponseShape(response);
-            if (response.status !== 'completed') {
-                throw responsesTerminationError(response.status, response.incomplete_details?.reason, response);
+            if (response.status === 'failed' || response.status === 'cancelled') {
+                throw responsesTerminationError(response.status, response.error?.code);
             }
             const output = response.output;
             const thoughts = isReasoningOutputVisible(effectiveReasoning) ? extractThoughts(output) : [];
@@ -463,7 +465,7 @@ export class OpenAIResponsesAdapter {
                 .map((item, index) => ({
                     id: item.call_id || `response-tool-${index + 1}`,
                     name: item.name || '',
-                    arguments: item.arguments || '{}',
+                    arguments: item.arguments ?? '',
                 }));
             const text = extractResponseText(response);
             return { output, thoughts, toolCalls, text };
@@ -583,13 +585,9 @@ export class OpenAIResponsesAdapter {
                 });
 
                 const response = await stream.finalResponse();
-                // The SDK may finalize an in_progress snapshot on failed/incomplete events or EOF.
-                // Only the wire's completion event authorizes downstream tool execution.
-                if (terminal?.type !== 'response.completed') {
-                    throw responsesTerminationError(terminal?.type?.slice('response.'.length), terminal?.response?.incomplete_details?.reason, response);
-                }
-                if (response.status !== 'completed') { throw responsesTerminationError(response.status, response.incomplete_details?.reason, response); }
-                return response;
+                // The SDK only installs completed terminal snapshots. Incomplete/failed
+                // events carry the actual final output and status in their own response.
+                return terminal?.response || response;
             } catch (error) {
                 throw attachRequestInspection(error);
             }
@@ -601,12 +599,19 @@ export class OpenAIResponsesAdapter {
             : createRequest;
         let response;
         let parsed;
+        const legacy = transport?.legacySystemInInput === true;
+        const claimFallback = () => {
+            if (!transport) return true;
+            if (!transport.claimFallback()) return false;
+            transport.legacySystemInInput = true;
+            return true;
+        };
 
         try {
-            response = await sendRequest(false, 'initial');
+            response = await sendRequest(legacy, 'initial');
             parsed = parseResponse(response);
         } catch (error) {
-            if (!allowCompatibilityFallback || !shouldRetryWithLegacySystem(error)) {
+            if (legacy || !allowCompatibilityFallback || !shouldRetryWithLegacySystem(error) || !claimFallback()) {
                 throw attachRequestInspection(error);
             }
             response = await sendRequest(true, 'legacy_system_error');
@@ -617,10 +622,10 @@ export class OpenAIResponsesAdapter {
             }
         }
 
-        if (allowCompatibilityFallback
+        if (!legacy && allowCompatibilityFallback
             && requestAttempts.length < 2
             && !parsed.text
-            && !parsed.toolCalls.length) {
+            && !parsed.toolCalls.length && claimFallback()) {
             response = await sendRequest(true, 'empty_response');
             try {
                 parsed = parseResponse(response);
@@ -632,11 +637,15 @@ export class OpenAIResponsesAdapter {
         return {
             text: parsed.text,
             toolCalls: parsed.toolCalls,
+            toolCallsAreNative: true,
             thoughts: parsed.thoughts,
-            finishReason: response.incomplete_details?.reason || response.status || 'stop',
+            ...readResponseCompletion('responses', response.incomplete_details?.reason || response.status,
+                parsed.output.some(item => item?.type === 'message' && Array.isArray(item.content)
+                    && item.content.some(part => part?.type === 'refusal'))),
             // A completed response can still explicitly refuse all or part of the request.
             refused: parsed.output.some(item => item?.type === 'message' && Array.isArray(item.content)
                 && item.content.some(part => part?.type === 'refusal')),
+            ...(response.usage ? { usage: response.usage } : {}),
             model: response.model || this.config.model,
             provider: 'openai-responses',
             providerPayload: parsed.output.length

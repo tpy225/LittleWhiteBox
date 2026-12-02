@@ -1,8 +1,15 @@
 import {
+    INTERNAL_WORKSPACE_TOOL_NAMES,
     WORKSPACE_SOURCES,
     buildWorkspaceOpMeta,
     isWorkspaceMutationTool,
 } from '../../shared/workspace-protocol.js';
+import { applyWorkspaceObservations, buildWorkspacePreconditions } from '../../shared/workspace-preconditions.js';
+import { INVALID_LOOKUP_SCOPE, LOOKUP_SCOPES, describeInvalidLookupScope } from '../../shared/lookup-scope.js';
+import { JSAPI_CANCEL_NOTICE } from '../../shared/jsapi-contract.js';
+import { buildPatchFailureResult } from '../../../agent-core/tools/apply-patch-execution.js';
+import { DRAW_COPY } from '../../../draw/assistant/contract.js';
+import { TOOL_NAMES } from '../tooling.js';
 
 export function createHostToolRequestController(deps) {
     const {
@@ -27,9 +34,7 @@ export function createHostToolRequestController(deps) {
         if (typeof args.path === 'string') {
             summary.path = args.path;
         }
-        if (typeof args.patchText === 'string') {
-            summary.patchLength = args.patchText.length;
-        }
+        if (Array.isArray(args.files)) summary.fileCount = args.files.length;
         return summary;
     }
 
@@ -43,9 +48,13 @@ export function createHostToolRequestController(deps) {
     }
 
     function buildWorkspaceRequestMeta(name, args, options = {}) {
+        const run = state.activeRun?.id === options.runId ? state.activeRun : null;
         return buildWorkspaceOpMeta(options.workspaceMeta, {
             source: isWorkspaceMutationTool(name) ? WORKSPACE_SOURCES.TOOL : WORKSPACE_SOURCES.HYDRATE,
             baseVersion: Number(state.runtime?.workspace?.version) || 0,
+            preconditions: isWorkspaceMutationTool(name)
+                ? buildWorkspacePreconditions(name, args, run ? run.workspaceBaseline : state.localSources)
+                : undefined,
             path: typeof args?.path === 'string'
                 ? args.path
                 : (typeof args?.filePath === 'string'
@@ -54,13 +63,13 @@ export function createHostToolRequestController(deps) {
         });
     }
 
-    function postHostToolCall(requestId, name, args, workspaceMeta) {
+    function postHostToolCall(requestId, name, args, workspaceMeta, requestType = 'xb-assistant:tool-call') {
         console.info('[Assistant][ToolCall] iframe->host', {
             requestId,
             toolName: String(name || ''),
             args: summarizeToolArguments(args),
         });
-        post('xb-assistant:tool-call', {
+        post(requestType, {
             requestId,
             name,
             arguments: args,
@@ -70,23 +79,16 @@ export function createHostToolRequestController(deps) {
     }
 
     async function callHostTool(name, args, options = {}) {
-        if (typeof flushBeforeToolCall === 'function') {
-            await flushBeforeToolCall({
-                toolName: String(name || ''),
-                args,
-                runId: options.runId || '',
-            });
-        }
-        const workspaceMeta = buildWorkspaceRequestMeta(name, args, options);
         const requestId = createRequestId('tool');
-        const run = state.activeRun;
-        if (run && run.id === options.runId) {
+        const run = state.activeRun?.id === options.runId ? state.activeRun : null;
+        if (run) {
             run.toolRequestIds.add(requestId);
         }
         return await new Promise((resolve, reject) => {
             let settled = false;
             let timer = null;
             let abortHandler = null;
+            let dispatched = false;
 
             const cleanup = () => {
                 if (timer) {
@@ -110,26 +112,35 @@ export function createHostToolRequestController(deps) {
                 reject(error);
             };
 
-            const finishResolve = (value) => {
+            const finishResolve = (value, observations = [], conflictSnapshot) => {
                 if (settled) return;
                 settled = true;
                 pendingToolCalls.delete(requestId);
                 cleanup();
-                resolve(value);
+                try {
+                    if (run && observations.length) run.workspaceBaseline = applyWorkspaceObservations(run.workspaceBaseline, observations);
+                    options.onWorkspaceObserved?.(observations);
+                    if (conflictSnapshot) options.onWorkspaceConflict?.(conflictSnapshot);
+                    resolve(value);
+                } catch (error) { reject(error); }
             };
 
             abortHandler = () => {
-                post('xb-assistant:tool-abort', { requestId });
+                if (dispatched) post('xb-assistant:tool-abort', { requestId });
                 finishReject(new Error('tool_aborted'));
             };
 
-            timer = setTimeout(() => {
-                post('xb-assistant:tool-abort', { requestId });
+            // Drawing owns provider timeouts and may spend time in a remote queue.
+            // The user's Stop action still aborts it; a generic text-tool deadline must not orphan paid work.
+            if (name !== TOOL_NAMES.DRAW_IMAGE) timer = setTimeout(() => {
+                if (dispatched) post('xb-assistant:tool-abort', { requestId });
                 finishReject(new Error('tool_timeout'));
             }, REQUEST_TIMEOUT_MS);
 
             pendingToolCalls.set(requestId, {
                 runId: options.runId,
+                toolName: name,
+                get dispatched() { return dispatched; },
                 cleanup,
                 resolve: finishResolve,
                 reject: finishReject,
@@ -143,19 +154,28 @@ export function createHostToolRequestController(deps) {
                 options.signal.addEventListener('abort', abortHandler, { once: true });
             }
 
-            postHostToolCall(requestId, name, args, workspaceMeta);
-            options.onDispatched?.();
+            const dispatch = async () => {
+                const cardPaths = name === TOOL_NAMES.CARD_FILES && args.action === 'save' ? args.paths
+                    : name === TOOL_NAMES.CARD_ASSETS && ['set', 'remove'].includes(args.action) ? [args.taskPath] : null;
+                const cardFiles = cardPaths?.filter(path => typeof path === 'string').map(path => ({ path }));
+                const flush = cardFiles?.length ? { toolName: INTERNAL_WORKSPACE_TOOL_NAMES.BATCH_WRITE_FILES, args: { files: cardFiles } }
+                    : isWorkspaceMutationTool(name) ? { toolName: name, args } : null;
+                if (options.runId && flush && typeof flushBeforeToolCall === 'function') {
+                    const flushed = await flushBeforeToolCall(flush);
+                    if (flushed === false) throw new Error('workspace_unsaved_changes');
+                }
+                if (settled) return;
+                const workspaceMeta = buildWorkspaceRequestMeta(name, args, options);
+                dispatched = true;
+                postHostToolCall(requestId, name, args, workspaceMeta, options.requestType);
+                options.onDispatched?.();
+            };
+            void dispatch().catch(finishReject);
         });
     }
 
-    function postHostToolCallWithoutResponse(name, args, options = {}) {
-        const workspaceMeta = buildWorkspaceRequestMeta(name, args, options);
-        const requestId = createRequestId('tool');
-        postHostToolCall(requestId, name, args, workspaceMeta);
-        return requestId;
-    }
-
     function buildToolFailureResult(toolName, args, error) {
+        if (toolName === TOOL_NAMES.APPLY_PATCH && error?.patchIssue) return buildPatchFailureResult(error);
         const raw = String(error?.message || error || 'tool_failed');
         const [code] = raw.split(':');
         return {
@@ -165,11 +185,21 @@ export function createHostToolRequestController(deps) {
             error: code || 'tool_failed',
             raw,
             message: describeError(error),
+            ...(toolName === TOOL_NAMES.DRAW_IMAGE && ['tool_timeout', 'tool_aborted'].includes(code) ? { message: DRAW_COPY.cancelled } : {}),
+            ...(toolName === TOOL_NAMES.RUN_JAVASCRIPT_API && ['tool_timeout', 'tool_aborted'].includes(code)
+                ? { message: `${describeError(error)} ${JSAPI_CANCEL_NOTICE}` } : {}),
+            ...(code === INVALID_LOOKUP_SCOPE ? {
+                parameter: 'scope',
+                received: args?.scope,
+                allowed: LOOKUP_SCOPES,
+                message: describeInvalidLookupScope(args?.scope),
+            } : {}),
         };
     }
 
+    // Returns the hint once per repeated error; the caller adds it to that failing tool result.
     function recordToolErrorForLightBrake(run, toolName, errorCode) {
-        if (!run || !toolName || !errorCode) return;
+        if (!run || !toolName || !errorCode) return '';
         const nextKey = `${toolName}::${errorCode}`;
         if (run.toolErrorStreakKey === nextKey) {
             run.toolErrorStreakCount += 1;
@@ -178,10 +208,9 @@ export function createHostToolRequestController(deps) {
             run.toolErrorStreakCount = 1;
         }
 
-        if (run.toolErrorStreakCount >= 3 && run.lastLightBrakeKey !== nextKey) {
-            run.lightBrakeMessage = `系统提醒：刚刚连续三次调用工具 \`${toolName}\` 都返回了同一个错误：\`${errorCode}\`。请不要继续重复同一路径，改用别的工具、缩小范围，或先向用户确认缺失信息。`;
-            run.lastLightBrakeKey = nextKey;
-        }
+        if (run.toolErrorStreakCount < 3 || run.lastLightBrakeKey === nextKey) return '';
+        run.lastLightBrakeKey = nextKey;
+        return `系统提醒：刚刚连续三次调用工具 \`${toolName}\` 都返回了同一个错误：\`${errorCode}\`。请不要继续重复同一路径，改用别的工具、缩小范围，或先向用户确认缺失信息。`;
     }
 
     function resetToolErrorLightBrake(run) {
@@ -193,7 +222,6 @@ export function createHostToolRequestController(deps) {
     return {
         buildToolFailureResult,
         callHostTool,
-        postHostToolCallWithoutResponse,
         clearPendingToolCalls,
         recordToolErrorForLightBrake,
         resetToolErrorLightBrake,

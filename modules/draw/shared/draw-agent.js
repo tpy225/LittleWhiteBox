@@ -8,20 +8,20 @@ import {
     assertDrawScenePlannerTask,
     beginDrawScenePlannerDiagnostic,
     callDrawScenePlannerAgentRuntime,
+    getDrawAgentDiagnosticHistory,
     getLastDrawAgentDiagnostic,
     normalizeScenePlannerTimeout,
+    resolveRunCustomTools,
     resetDrawAgentRuntimeForTests as resetPureDrawAgentRuntimeForTests,
 } from './draw-agent-runtime.js';
-
-const AGENT_SETTINGS_FILE_KEY = 'settings';
 
 let agentCoreModulePromise = null;
 let agentSettingsReaderPromise = null;
 let requestHeadersProviderPromise = null;
 
 async function loadDefaultAgentSettingsReader() {
-    agentSettingsReaderPromise ||= import('../../../core/server-storage.js')
-        .then((storageModule) => () => storageModule.AssistantStorage.get(AGENT_SETTINGS_FILE_KEY, null))
+    agentSettingsReaderPromise ||= import('../../agent-core/settings-repository.js')
+        .then((repository) => repository.readSharedAgentSettings)
         .catch((error) => {
             agentSettingsReaderPromise = null;
             throw error;
@@ -40,7 +40,7 @@ async function loadDefaultRequestHeadersProvider() {
 }
 
 export async function loadAgentCoreBrowser() {
-    agentCoreModulePromise ||= import('../../agent-core/dist/agent-core-browser.js');
+    agentCoreModulePromise ||= import('../../agent-core/browser-entry.js');
     try {
         return await agentCoreModulePromise;
     } catch (error) {
@@ -185,7 +185,7 @@ export async function callDrawScenePlannerAgent(options = {}) {
     const task = options.task || {};
     const diagnostic = options.diagnostic
         || beginDrawScenePlannerDiagnostic({}, options.onDiagnosticUpdate);
-    assertDrawScenePlannerTask(task, diagnostic);
+    assertDrawScenePlannerTask(task, diagnostic, { customTools: resolveRunCustomTools(options, diagnostic) });
     diagnostic.update({ stage: 'config' });
 
     let agentCore;
@@ -215,6 +215,7 @@ export async function callDrawScenePlannerAgent(options = {}) {
 
 export {
     beginDrawScenePlannerDiagnostic,
+    getDrawAgentDiagnosticHistory,
     getLastDrawAgentDiagnostic,
 };
 

@@ -6,8 +6,8 @@ const http = require('node:http');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 
-const agentCoreBundlePath = path.resolve(__dirname, '../draw-runs/vendor/agent-core-node.cjs');
-const drawRunBundlePath = path.resolve(__dirname, '../draw-runs/vendor/draw-run-runtime.cjs');
+const agentCoreBundlePath = require('./runtime-fixture.js').bundlePath;
+const drawRunBundlePath = require('./runtime-fixture.js').bundlePath;
 
 function listen(server) {
     return new Promise((resolve, reject) => {
@@ -40,7 +40,7 @@ async function main() {
 
     const requests = [];
     let requestError = null;
-    const server = http.createServer(async (request, response) => {
+    const server = http.createServer((request, response) => { const respond = async () => {
         try {
             requests.push({
                 method: request.method,
@@ -73,7 +73,7 @@ async function main() {
             requestError = error;
             response.writeHead(500).end();
         }
-    });
+    }; respond().catch(error => response.destroy(error)); });
     const tempDirectory = await mkdtemp(path.join(tmpdir(), 'lwb-agent-core-node18-'));
     try {
         await listen(server);
@@ -85,8 +85,20 @@ async function main() {
             copyFile(agentCoreBundlePath, isolatedAgentCorePath),
             copyFile(drawRunBundlePath, isolatedDrawRunPath),
         ]);
-        const agentCore = require(isolatedAgentCorePath);
-        const drawRunRuntime = require(isolatedDrawRunPath);
+        const agentCore = require(isolatedAgentCorePath).agentCore;
+        const drawRunRuntime = require(isolatedDrawRunPath).drawRuntime;
+        const vibeBatch = drawRunRuntime.compileDrawRunImages('novelai', [{ scene: 'offline', chars: [] }], {
+            apiBaseUrl: '', apiKey: 'offline', timeout: 5000, requestDelay: { min: 1000, max: 1000 },
+            params: { model: 'nai-diffusion-4-5-full', width: 832, height: 1216 },
+            knownCharacters: [], autoLearnEnabled: false, autoLearnMode: 'new_only', seeds: [1],
+            vibeReferences: [{ encoding: 'offline-reference', strength: .5 }],
+        });
+        assert.equal(vibeBatch.items[0].request.payload.parameters.reference_image_multiple_cached[0].data, 'offline-reference');
+        const toolHost = require(isolatedDrawRunPath).createNodeToolHost();
+        try {
+            await toolHost.define('echo', "return { name: 'echo', action: async args => ({ value: args.value, node: typeof process }) };");
+            assert.deepEqual(JSON.parse(await toolHost.invoke('echo', { value: 18 })), { value: 18, node: 'undefined' });
+        } finally { toolHost.dispose(); }
         const compiled = drawRunRuntime.compileDrawRunImages('sd-webui', [{
             scene: 'portrait',
             chars: [],

@@ -1,7 +1,8 @@
 import { zipSync, strToU8 } from '../../../../libs/fflate.mjs';
 import { isSupportedPublicTextPath } from '../../../agent-core/tools/text-file-types.js';
 import {
-    buildLocalFileRecord as kernelBuildLocalFileRecord,
+    getWorkspaceImageMimeType,
+    normalizeWorkspaceImagePath,
     collectSourceDirectoryPaths as kernelCollectSourceDirectoryPaths,
     createLocalSourceRecord as kernelCreateLocalSourceRecord,
     findLocalDirectoryByPath as kernelFindLocalDirectoryByPath,
@@ -19,15 +20,23 @@ import {
     normalizeWritableLocalFilePath as kernelNormalizeWritableLocalFilePath,
     pickUniqueLocalSourceLabel as kernelPickUniqueLocalSourceLabel,
     summarizeLocalSources as kernelSummarizeLocalSources,
-    upsertLocalSourceDirectory as kernelUpsertLocalSourceDirectory,
+    upsertLocalSourceFile as kernelUpsertLocalSourceFile,
 } from '../../shared/local-workspace-kernel.js';
 import {
     INTERNAL_WORKSPACE_TOOL_NAMES,
     WORKSPACE_KERNEL_VERSION,
     WORKSPACE_SOURCES,
 } from '../../shared/workspace-protocol.js';
+import { buildWorkspacePreconditions, captureWorkspacePath, findWorkspaceConflicts, workspaceMutationScopes, WORKSPACE_CONFLICT } from '../../shared/workspace-preconditions.js';
+import { WORKSPACE_COPY } from './workspace-copy.js';
+import { readWorkspaceImageById } from '../../shared/workspace-images.js';
+import { shouldAutoRevealWorkspace } from '../../shared/window-layout.js';
 import { TOOL_NAMES } from '../tooling.js';
 import { buildWorkspaceTree, collectDirectoryExpansionKeys } from './local-workspace-tree.js';
+import { displayCardWorkspacePath } from '../../../card-workspace/paths.js';
+import { cardMetadataName, rebaseCardName } from '../../../card-workspace/rename.js';
+import { observeBackgroundTask } from '../../../../shared/common/async-errors.js';
+
 
 const LOCAL_SOURCE_PREFIX = 'local/';
 const IMPORT_PROGRESS_INTERVAL_MS = 220;
@@ -76,37 +85,25 @@ function pickUniqueLabel(desiredLabel, existingLabels = new Set()) {
     return kernelPickUniqueLocalSourceLabel(desiredLabel, existingLabels);
 }
 
-function buildLocalFileRecord({ sourceLabel, fileName, relativePath, content, sizeBytes }) {
-    return kernelBuildLocalFileRecord({ sourceLabel, fileName, relativePath, content, sizeBytes });
-}
-
 function createLocalSourceRecord({ sourceId, label, rootPath, importedAt, files, directories }) {
     return kernelCreateLocalSourceRecord({ sourceId, label, rootPath, importedAt, files, directories });
 }
 
 function summarizeImportResult({ importedSources, importedFiles, rejectedFiles, duplicateFiles }) {
-    if (!importedSources && !importedFiles) {
-        if (rejectedFiles) {
-            return '只支持导入文本文件到工作区';
-        }
-        return '没有可导入的文件';
-    }
-
-    const parts = [`已导入 ${importedSources} 个工作区根，${importedFiles} 个文件`];
-    if (rejectedFiles) parts.push(`忽略 ${rejectedFiles} 个非文本文件`);
-    if (duplicateFiles) parts.push(`跳过 ${duplicateFiles} 个重复路径`);
-    return parts.join('，');
+    const parts = [importedFiles
+        ? WORKSPACE_COPY.importCompleted(importedSources, importedFiles)
+        : rejectedFiles.length ? WORKSPACE_COPY.importSupportedFiles : WORKSPACE_COPY.importEmpty];
+    if (duplicateFiles) parts.push(WORKSPACE_COPY.importDuplicates(duplicateFiles));
+    const rejected = rejectedFiles.map(({ name, reason }) => (
+        WORKSPACE_COPY.importRejected(name, WORKSPACE_COPY.importRejectionReasons[reason])
+    ));
+    return [parts.join('，'), ...rejected].join('\n');
 }
 
-function resolveImportedWorkspaceTarget(importedSources = []) {
-    const normalizedSources = normalizeLocalSources(importedSources);
-    if (!normalizedSources.length) return '';
-    const firstSource = normalizedSources[0];
-    if (!firstSource) return '';
-    if (normalizedSources.length === 1 && Array.isArray(firstSource.files) && firstSource.files.length === 1) {
-        return String(firstSource.files[0]?.path || '').trim();
-    }
-    return String(firstSource.rootPath || firstSource.files?.[0]?.path || LOCAL_SOURCE_PREFIX).trim();
+function resolveImportedWorkspaceTarget(importedSources) {
+    const [first] = importedSources;
+    if (!first) return '';
+    return importedSources.length === 1 && first.files.length === 1 ? first.files[0].path : first.rootPath;
 }
 
 function waitForNextFrame() {
@@ -135,27 +132,26 @@ function formatLocalSourceDownloadName(sourceLabel, extension = '') {
     return extension ? `${base}${extension}` : base;
 }
 
-function buildLocalSourceZip(source) {
-    const entries = {};
-    collectSourceDirectoryPaths(source).forEach((directoryPath) => {
-        entries[`${directoryPath}/`] = new Uint8Array();
-    });
-    source.files.forEach((file) => {
-        entries[file.relativePath || file.name || 'untitled.txt'] = strToU8(typeof file.content === 'string' ? file.content : '');
-    });
-    return zipSync(entries, { level: 1 });
+function readDownloadBlob(file) {
+    return file.kind === 'image'
+        ? readWorkspaceImageById(file.blobId)
+        : new Blob([file.content], { type: 'text/plain;charset=utf-8' });
 }
 
-export function buildLocalSourcesArchiveEntries(localSources = []) {
-    const entries = {};
-    normalizeLocalSources(localSources).forEach((source) => {
-        collectSourceDirectoryPaths(source).forEach((directoryPath) => {
-            entries[`${String(source.rootPath || LOCAL_SOURCE_PREFIX)}${directoryPath}/`] = new Uint8Array();
-        });
-        source.files.forEach((file) => {
-            entries[file.path] = strToU8(typeof file.content === 'string' ? file.content : '');
-        });
-    });
+export async function buildLocalSourcesArchiveEntries(localSources = [], prefix = '') {
+    const entries = Object.create(null);
+    for (const source of normalizeLocalSources(localSources)) {
+        const root = source.rootPath;
+        for (const path of [root, ...collectSourceDirectoryPaths(source).map(relative => `${root}${relative}/`)]) {
+            if (path.startsWith(prefix) && path !== prefix) entries[path.slice(prefix.length)] = new Uint8Array();
+        }
+        for (const file of source.files) {
+            if (!file.path.startsWith(prefix)) continue;
+            entries[file.path.slice(prefix.length)] = file.kind === 'image'
+                ? new Uint8Array(await (await readDownloadBlob(file)).arrayBuffer())
+                : strToU8(file.content);
+        }
+    }
     return entries;
 }
 
@@ -258,10 +254,6 @@ function findLocalDirectoryByPath(localSources = [], targetPath = '') {
     return kernelFindLocalDirectoryByPath(localSources, targetPath);
 }
 
-function upsertLocalDirectoryInSources(localSources = [], targetPath = '') {
-    return kernelUpsertLocalSourceDirectory(localSources, targetPath);
-}
-
 function buildExpandedKeysForWorkspaceTarget(sourceId, relativePath = '') {
     const expandedKeys = new Set([`source:${sourceId}`]);
     const segments = String(relativePath || '').split('/').filter(Boolean);
@@ -290,18 +282,20 @@ export function createLocalSourcesManager(deps) {
         state,
         createRequestId,
         showToast,
+        describeError,
         setImportProgress,
         render,
         renderWorkspaceOnly,
-        persistSession,
+        persistWorkspaceUiState: saveWorkspaceUiState,
         onWorkspaceClosed,
         onWorkspaceSelectionChanged,
         callHostTool,
-        postHostToolCallWithoutResponse,
         renderWorkspaceUi = () => {},
     } = deps;
     let workspaceUiPersistTimer = 0;
     const pendingEditorWrites = new Map();
+    const pendingWorkspaceOperations = new Set();
+    let directoryChangeQueue = Promise.resolve();
 
     function getWorkspaceRuntimeMeta() {
         const workspace = state.runtime?.workspace && typeof state.runtime.workspace === 'object'
@@ -369,39 +363,40 @@ export function createLocalSourcesManager(deps) {
         return entry;
     }
 
-    function reconcileWorkspaceTransientState(nextSources = []) {
-        const normalizedSources = normalizeLocalSources(nextSources);
-        const livePaths = new Set(flattenLocalSourceFiles(normalizedSources).map((file) => String(file.path || '').trim()).filter(Boolean));
+    function getDisplaySources() {
+        let sources = normalizeLocalSources(state.localSources);
+        for (const [path, draft] of Object.entries(state.workspaceDrafts || {})) {
+            const match = findLocalFileByPath(sources, path);
+            if (match) {
+                sources = sources.map(source => ({ ...source, files: source.files.map(file => (
+                    file.path === path ? { ...file, content: draft.content } : file
+                )) }));
+            } else {
+                sources.push(createLocalSourceRecord({
+                    sourceId: `draft:${path}`, label: WORKSPACE_COPY.unsavedDraft,
+                    rootPath: draft.file.rootPath, files: [{ ...draft.file, content: draft.content }],
+                }));
+            }
+        }
+        return sources;
+    }
 
-        Object.keys(state.workspaceDrafts || {}).forEach((path) => {
-            const draft = getDraftRecord(path);
-            if (!draft) return;
-            const match = livePaths.has(path) ? findLocalFileByPath(normalizedSources, path) : null;
-            if (!match) {
-                discardPendingEditorWrite(path);
-                return;
-            }
-            if (String(match.file.content || '') === String(draft.content || '')) {
-                clearDraftRecord(path);
-            }
-        });
-
-        Array.from(pendingEditorWrites.keys()).forEach((path) => {
-            if (!livePaths.has(path)) {
-                discardPendingEditorWrite(path, { clearDraft: false });
-            }
-        });
+    function captureRunWorkspaceBaseline() {
+        let sources = normalizeLocalSources(state.localSources);
+        for (const entry of pendingEditorWrites.values()) {
+            if (entry.status === 'error' || entry.status === 'conflict') continue;
+            sources = kernelUpsertLocalSourceFile(sources, entry.path, getDraftRecord(entry.path).content).nextSources;
+        }
+        return sources;
     }
 
     function primeWorkspaceSelection(targetPath = '', options = {}) {
         const normalizedPath = normalizeLocalSourcePath(targetPath);
         if (!normalizedPath) return false;
-        state.isWorkspaceOpen = true;
         state.selectedSourceId = 'all';
         if (normalizedPath.endsWith('/')) {
             state.selectedTreePath = normalizeLocalDirectoryPath(normalizedPath) || LOCAL_SOURCE_PREFIX;
             state.selectedFilePath = '';
-            state.mobileWorkspacePane = 'tree';
             if (options.viewerMode) {
                 state.viewerMode = options.viewerMode;
             } else {
@@ -410,52 +405,32 @@ export function createLocalSourcesManager(deps) {
             return true;
         }
 
+        if (shouldAutoRevealWorkspace()) state.isWorkspaceOpen = true;
         state.selectedFilePath = normalizeWritableLocalFilePath(normalizedPath) || normalizedPath;
         state.selectedTreePath = state.selectedFilePath;
-        state.mobileWorkspacePane = 'viewer';
         if (options.viewerMode) {
             state.viewerMode = options.viewerMode;
         }
         return true;
     }
 
-    function collectBeforeUnloadWorkspaceWrites() {
-        const writesByPath = new Map();
-        Array.from(pendingEditorWrites.values()).forEach((entry) => {
-            if (!entry || entry.disposed || !entry.path) return;
-            const draftContent = getDraftRecord(entry.path)?.content;
-            const queuedContent = entry.queuedContent;
-            const latestContent = draftContent ?? queuedContent ?? entry.inFlightContent;
-            if (latestContent === null || latestContent === undefined) return;
-            if (entry.inFlightPromise && queuedContent === null && draftContent === entry.inFlightContent) {
-                return;
-            }
-            writesByPath.set(entry.path, {
-                path: entry.path,
-                content: String(latestContent),
-            });
-        });
-        return Array.from(writesByPath.values());
-    }
-
-    function postPendingWorkspaceWritesForUnload() {
-        const writes = collectBeforeUnloadWorkspaceWrites();
-        if (!writes.length || typeof postHostToolCallWithoutResponse !== 'function') return false;
-        postHostToolCallWithoutResponse(INTERNAL_WORKSPACE_TOOL_NAMES.BATCH_WRITE_FILES, {
-            files: writes,
-        }, {
-            workspaceMeta: {
-                source: WORKSPACE_SOURCES.EDITOR,
-                baseVersion: getWorkspaceRuntimeMeta().version,
-                path: writes[0]?.path || LOCAL_SOURCE_PREFIX,
-            },
-        });
-        return true;
+    function showWorkspaceOperationError(error) {
+        const raw = String(error?.error || error?.message || error || 'unknown_error');
+        // callWorkspaceHostTool already refreshed the snapshot and notified once.
+        if (raw === WORKSPACE_CONFLICT) return;
+        const localErrors = {
+            workspace_unsaved_changes: WORKSPACE_COPY.operationUnsavedChanges,
+            workspace_host_tool_unavailable: WORKSPACE_COPY.hostUnavailable,
+            workspace_write_failed: WORKSPACE_COPY.writeFailed,
+        };
+        const reason = Object.hasOwn(localErrors, raw) ? localErrors[raw]
+            : describeError?.({ ...error, message: raw }, WORKSPACE_COPY.operationFailedUnknown) ?? WORKSPACE_COPY.operationFailedUnknown;
+        showToast?.(WORKSPACE_COPY.operationFailed(reason));
     }
 
     async function callWorkspaceHostTool(toolName, args = {}, options = {}) {
         if (typeof callHostTool !== 'function') {
-            throw new Error('workspace_host_tool_unavailable');
+            return { ok: false, error: 'workspace_host_tool_unavailable' };
         }
         const path = typeof options.path === 'string'
             ? options.path
@@ -464,47 +439,74 @@ export function createLocalSourcesManager(deps) {
                 : (typeof args?.filePath === 'string'
                     ? args.filePath
                     : (typeof args?.fromPath === 'string' ? args.fromPath : '')));
-        const result = await callHostTool(toolName, args, {
-            workspaceMeta: {
-                source: options.source || WORKSPACE_SOURCES.UI_ACTION,
-                opId: createRequestId('workspace-op'),
-                baseVersion: Number.isFinite(Number(options.baseVersion))
-                    ? Number(options.baseVersion)
-                    : getWorkspaceRuntimeMeta().version,
-                path,
-            },
-        });
+        if (options.source !== WORKSPACE_SOURCES.EDITOR && !await flushPendingWorkspaceChanges({ toolName, args })) {
+            return { ok: false, error: 'workspace_unsaved_changes' };
+        }
+        let conflictSnapshot;
+        let request;
+        let result;
+        try {
+            request = callHostTool(toolName, args, {
+                onWorkspaceObserved: options.onWorkspaceObserved,
+                onWorkspaceConflict: snapshot => { conflictSnapshot = snapshot; },
+                workspaceMeta: {
+                    source: options.source || WORKSPACE_SOURCES.UI_ACTION,
+                    opId: createRequestId('workspace-op'),
+                    preconditions: options.preconditions ?? buildWorkspacePreconditions(toolName, args, state.localSources),
+                    retryContent: options.retryContent,
+                    baseVersion: Number.isFinite(Number(options.baseVersion))
+                        ? Number(options.baseVersion)
+                        : getWorkspaceRuntimeMeta().version,
+                    path,
+                },
+            });
+            pendingWorkspaceOperations.add(request);
+            result = await request;
+        } catch (error) {
+            result = { ...error, ok: false, error: String(error?.message || error) };
+        } finally {
+            pendingWorkspaceOperations.delete(request);
+        }
+        if (result?.error === WORKSPACE_CONFLICT) {
+            options.onWorkspaceConflict?.(conflictSnapshot);
+            if (options.source !== WORKSPACE_SOURCES.EDITOR) {
+                await applyExternalLocalSources(conflictSnapshot);
+                showToast?.(WORKSPACE_COPY.operationConflict);
+            }
+        }
         if (options.updateRuntimeMeta !== false && result && typeof result === 'object') {
             updateWorkspaceRuntimeMeta(result);
         }
         return result;
     }
-    async function flushPendingWorkspaceChanges() {
-        const writes = Array.from(pendingEditorWrites.values());
-        await Promise.all(writes.map(async (entry) => {
-            if (entry?.timer) {
+    function hasPendingWorkspaceChanges() {
+        return pendingEditorWrites.size > 0 || pendingWorkspaceOperations.size > 0 || !!state.localImportProgress?.active;
+    }
+
+    async function flushPendingWorkspaceChanges({ toolName, args } = {}) {
+        const scopes = toolName ? workspaceMutationScopes(toolName, args) : null;
+        const isAffected = path => !scopes || scopes.some(item => (
+            path === item.path || (item.scope === 'tree' && path.startsWith(`${item.path}/`))
+        ));
+        if (!scopes && workspaceUiPersistTimer) persistWorkspaceUiStateImmediately();
+        for (const entry of Array.from(pendingEditorWrites.values()).filter(item => isAffected(item.path))) {
+            if (entry.timer) {
                 clearTimeout(entry.timer);
                 entry.timer = 0;
                 await sendEditorWrite(entry.path);
             }
-            if (entry?.inFlightPromise) {
-                await entry.inFlightPromise.catch(() => {});
-            }
-        }));
-        return Array.from(pendingEditorWrites.values()).every((entry) => (
-            entry?.disposed
-            || (
-                entry?.status !== 'error'
-                && !entry?.timer
-                && !entry?.inFlightPromise
-                && entry?.queuedContent === null
-            )
-        ));
+            if (entry.inFlightPromise) await entry.inFlightPromise;
+        }
+        if (!scopes) {
+            await Promise.all(Array.from(pendingWorkspaceOperations));
+            if (state.localImportProgress?.active) return false;
+        }
+        return !Array.from(pendingEditorWrites.keys()).some(isAffected);
     }
 
     function shouldSkipAuthoritativeRender(nextSources = []) {
         const selectedFilePath = normalizeWritableLocalFilePath(state.selectedFilePath);
-        if (!state.isWorkspaceOpen || state.viewerMode !== 'current' || !selectedFilePath) {
+        if (!state.isWorkspaceOpen || state.viewerMode === 'diff' || !selectedFilePath) {
             return false;
         }
         const pendingEntry = pendingEditorWrites.get(selectedFilePath);
@@ -523,17 +525,18 @@ export function createLocalSourcesManager(deps) {
         return String(nextMatch.file.content || '') === String(liveEditorContent);
     }
 
-    async function applyAuthoritativeLocalSources(nextSources, toastText = '') {
+    async function applyAuthoritativeLocalSources(nextSources, toastText = '', directoryChange = null) {
         const normalizedNextSources = normalizeLocalSources(nextSources);
+        const images = sources => JSON.stringify((sources || []).flatMap(source => source.files.filter(file => file.kind === 'image').map(file => [file.blobId, file.path])));
+        const imagesChanged = images(state.localSources) !== images(normalizedNextSources);
         state.localSources = normalizedNextSources;
         ensureWorkspaceSelection();
-        if (!shouldSkipAuthoritativeRender(normalizedNextSources)) {
+        if (imagesChanged) deps.onWorkspaceImagesChanged?.();
+        if (directoryChange) {
+            deps.onWorkspaceDirectoryChanged?.(directoryChange.fromPath, directoryChange.toPath);
+            renderWorkspaceOnly?.();
+        } else if (!shouldSkipAuthoritativeRender(normalizedNextSources)) {
             render?.();
-        }
-        const persistResult = await persistSession?.();
-        if (persistResult && persistResult.ok === false) {
-            showToast?.(`工作区已更新，但会话保存失败，刷新后可能丢失：${persistResult.error || 'unknown_error'}`);
-            return false;
         }
         if (toastText) {
             showToast?.(toastText);
@@ -546,7 +549,7 @@ export function createLocalSourcesManager(deps) {
             clearTimeout(workspaceUiPersistTimer);
             workspaceUiPersistTimer = 0;
         }
-        persistSession?.();
+        void saveWorkspaceUiState();
     }
 
     function persistWorkspaceUiState() {
@@ -555,7 +558,7 @@ export function createLocalSourcesManager(deps) {
         }
         workspaceUiPersistTimer = window.setTimeout(() => {
             workspaceUiPersistTimer = 0;
-            persistSession?.();
+            void saveWorkspaceUiState();
         }, 180);
     }
 
@@ -563,16 +566,10 @@ export function createLocalSourcesManager(deps) {
         return summarizeLocalSources(state.localSources);
     }
 
-    function findFirstModifiedFile() {
-        return flattenLocalSourceFiles(state.localSources).find((file) => (
-            file.originalContent === null || file.content !== file.originalContent
-        )) || null;
-    }
-
     function getCurrentWorkspaceDirectoryPath() {
-        const selectedTreeDirectory = normalizeLocalDirectoryPath(state.selectedTreePath);
-        if (selectedTreeDirectory) return selectedTreeDirectory;
-        const selectedFile = normalizeWritableLocalFilePath(state.selectedFilePath);
+        const selectedDirectory = String(state.selectedTreePath || '').endsWith('/') && normalizeLocalDirectoryPath(state.selectedTreePath);
+        if (selectedDirectory) return selectedDirectory;
+        const selectedFile = findLocalFileByPath(state.localSources, state.selectedFilePath)?.file.path;
         if (selectedFile) {
             return `${selectedFile.split('/').slice(0, -1).join('/')}/`;
         }
@@ -599,26 +596,14 @@ export function createLocalSourcesManager(deps) {
         return getCurrentWorkspaceDirectoryPath();
     }
 
-    function setMobileWorkspacePane(pane, options = {}) {
-        const nextPane = pane === 'viewer' ? 'viewer' : 'tree';
-        state.mobileWorkspacePane = nextPane;
-        if (options.persist !== false) {
-            persistWorkspaceUiState();
-        }
-        if (options.render) {
-            renderWorkspaceOnly?.();
-        }
-    }
-
     function selectWorkspaceFile(targetPath, options = {}) {
-        const match = findLocalFileByPath(state.localSources, targetPath);
+        const match = findLocalFileByPath(getDisplaySources(), targetPath);
         if (!match) return false;
 
-        state.isWorkspaceOpen = true;
+        if (options.reveal ?? shouldAutoRevealWorkspace()) state.isWorkspaceOpen = true;
         state.selectedSourceId = 'all';
         state.selectedFilePath = match.file.path;
         state.selectedTreePath = match.file.path;
-        state.mobileWorkspacePane = 'viewer';
         if (!options.preserveSearch) {
             state.fileSearchQuery = '';
         }
@@ -634,25 +619,23 @@ export function createLocalSourcesManager(deps) {
         state.treeExpandedKeys = Array.from(expandedKeys);
 
         if (!options.preserveViewerMode) {
-            state.viewerMode = isLocalSourceFileModified(match.file) ? 'diff' : 'current';
+            state.viewerMode = 'current';
         }
         onWorkspaceSelectionChanged?.();
-        persistWorkspaceUiStateImmediately();
+        if (options.persist !== false) persistWorkspaceUiStateImmediately();
         return true;
     }
 
-    function selectWorkspaceDirectory(targetPath) {
+    function selectWorkspaceDirectory(targetPath, options = {}) {
         const match = findLocalDirectoryByPath(state.localSources, targetPath);
         if (!match) return false;
 
-        state.isWorkspaceOpen = true;
         state.selectedSourceId = 'all';
         state.selectedTreePath = match.directoryPath;
         state.selectedFilePath = '';
         state.fileSearchQuery = '';
         state.showModifiedOnly = false;
         state.viewerMode = 'current';
-        state.mobileWorkspacePane = 'tree';
         state.treeExpandedKeys = match.source
             ? Array.from(buildExpandedKeysForWorkspaceTarget(match.source.sourceId, match.relativeDirectoryPath))
             : Array.from(collectDirectoryExpansionKeys(buildWorkspaceTree(normalizeLocalSources(state.localSources), {
@@ -662,18 +645,17 @@ export function createLocalSourcesManager(deps) {
                 isModifiedFile: isLocalSourceFileModified,
             }).nodes));
         onWorkspaceSelectionChanged?.();
-        persistWorkspaceUiStateImmediately();
+        if (options.persist !== false) persistWorkspaceUiStateImmediately();
         return true;
     }
 
     function ensureWorkspaceSelection() {
-        const normalizedSources = normalizeLocalSources(state.localSources);
+        const normalizedSources = getDisplaySources();
         if (!normalizedSources.length) {
             state.selectedSourceId = 'all';
             state.selectedFilePath = '';
             state.selectedTreePath = LOCAL_SOURCE_PREFIX;
             state.viewerMode = 'current';
-            state.mobileWorkspacePane = 'tree';
             state.treeExpandedKeys = [];
             return;
         }
@@ -686,10 +668,6 @@ export function createLocalSourcesManager(deps) {
             modifiedOnly: state.showModifiedOnly,
             isModifiedFile: isLocalSourceFileModified,
         });
-
-        if (!Array.isArray(state.treeExpandedKeys) || !state.treeExpandedKeys.length) {
-            state.treeExpandedKeys = Array.from(collectDirectoryExpansionKeys(workspaceTree.nodes));
-        }
 
         const hasVisibleDirectorySelection = (
             !state.selectedFilePath
@@ -706,32 +684,81 @@ export function createLocalSourcesManager(deps) {
             state.selectedTreePath = state.selectedFilePath || workspaceTree.visibleNodePaths[0] || LOCAL_SOURCE_PREFIX;
         }
 
-        if (!['current', 'original', 'diff'].includes(state.viewerMode)) {
-            state.viewerMode = 'current';
-        }
-        if (!['tree', 'viewer'].includes(String(state.mobileWorkspacePane || ''))) {
-            state.mobileWorkspacePane = state.selectedFilePath ? 'viewer' : 'tree';
-        }
-
-        const selected = findLocalFileByPath(state.localSources, state.selectedFilePath);
-        if (selected) {
-            if (state.viewerMode === 'original' && !hasOriginalSnapshot(selected.file)) {
-                state.viewerMode = isLocalSourceFileModified(selected.file) ? 'diff' : 'current';
-            }
-            if (state.viewerMode === 'diff' && !hasOriginalSnapshot(selected.file)) {
-                state.viewerMode = 'current';
-            }
-        } else {
-            state.viewerMode = 'current';
-            state.mobileWorkspacePane = 'tree';
-        }
+        const selected = findLocalFileByPath(normalizedSources, state.selectedFilePath);
+        if (state.viewerMode === 'diff' && !isLocalSourceFileModified(selected?.file)) state.viewerMode = 'current';
     }
 
     async function applyExternalLocalSources(nextSources, toastText = '') {
         console.info('[Assistant][LocalSources] host->iframe applyExternalLocalSources', summarizeLocalSources(nextSources));
         const normalizedNextSources = normalizeLocalSources(nextSources);
-        reconcileWorkspaceTransientState(normalizedNextSources);
         return await applyAuthoritativeLocalSources(normalizedNextSources, toastText);
+    }
+
+    function applyExternalDirectoryChange(change) {
+        const result = directoryChangeQueue.then(() => relocateDirectoryDrafts(change));
+        directoryChangeQueue = result.then(() => undefined, () => undefined);
+        return result;
+    }
+
+    async function relocateDirectoryDrafts({ fromPath, toPath, localSources }) {
+        // Finish outstanding receipts before replacing their UI snapshot. The
+        // repository rejects late writes at the removed path; their text stays
+        // in workspaceDrafts until it is reattached below.
+        for (;;) {
+            const entries = [...pendingEditorWrites.values()].filter(entry => entry.path.startsWith(fromPath) && !entry.disposed);
+            if (!entries.length) break;
+            for (const entry of entries) {
+                if (entry.timer) { clearTimeout(entry.timer); entry.timer = 0; }
+                entry.disposed = true;
+            }
+            await Promise.all(entries.map(entry => entry.inFlightPromise));
+        }
+        const drafts = Object.entries(state.workspaceDrafts || {}).filter(([path]) => path.startsWith(fromPath));
+        const writes = new Map(drafts.map(([path]) => [path, pendingEditorWrites.get(path)]));
+        for (const [path] of drafts) discardPendingEditorWrite(path);
+        const relocate = path => path?.startsWith(fromPath) ? (toPath ? toPath + path.slice(fromPath.length) : '') : path;
+        state.selectedFilePath = relocate(state.selectedFilePath);
+        state.selectedTreePath = relocate(state.selectedTreePath);
+        if (toPath) {
+            for (const [path, draft] of drafts) {
+                const nextPath = relocate(path);
+                const previous = writes.get(path);
+                const expected = previous.preconditions.find(item => item.path === path && item.scope === 'entry').expected;
+                const saved = findLocalFileByPath(localSources, nextPath)?.file;
+                const name = path === fromPath + 'card.json' ? cardMetadataName(saved?.originalContent) : undefined;
+                const baseline = expected.kind === 'file' ? rebaseCardName(expected.file, name) : null;
+                const rebasedDraft = rebaseCardName({ ...draft.file, content: draft.content }, name);
+                const text = rebasedDraft.content;
+                // Transfer the original evidence, not the newly received content.
+                // The host moved parents; the file itself still needs its guard.
+                const expectedSources = baseline ? kernelUpsertLocalSourceFile(localSources, nextPath, baseline.content,
+                    { originalContent: baseline.originalContent, originalGroupHash: baseline.originalGroupHash }).nextSources : [];
+                const preconditions = buildWorkspacePreconditions(TOOL_NAMES.WRITE, { path: nextPath }, localSources)
+                    .map(item => item.path === nextPath ? { ...item, expected: captureWorkspacePath(expectedSources, nextPath) } : item);
+                const preview = kernelUpsertLocalSourceFile(localSources, nextPath, text, { originalContent: rebasedDraft.originalContent }).file;
+                // A write can have failed solely because its old directory was
+                // moved. Resume only when its original file evidence still fits.
+                const status = previous.status === 'conflict'
+                    && !findWorkspaceConflicts(TOOL_NAMES.WRITE, { path: nextPath }, preconditions, localSources).length
+                    ? 'queued' : previous.status;
+                setDraftRecord(nextPath, { ...draft, status, content: text, file: preview });
+                const entry = { ...previous, status, path: nextPath, preconditions, disposed: false,
+                    inFlightContent: typeof previous.inFlightContent === 'string'
+                        ? rebaseCardName({ ...draft.file, content: previous.inFlightContent }, name).content : previous.inFlightContent,
+                    queuedContent: text, timer: 0, inFlightPromise: null, conflictSnapshot: localSources };
+                pendingEditorWrites.set(nextPath, entry);
+            }
+        }
+        // Paths, drafts and the live editor change together, before any await.
+        // Content equality may skip ordinary receipts, never a path change.
+        await applyAuthoritativeLocalSources(localSources, '', { fromPath, toPath });
+        if (toPath) {
+            // Existing conflicts and failed writes retain their explicit retry.
+            for (const [path] of drafts) await sendEditorWrite(relocate(path));
+            await flushPendingWorkspaceChanges({ toolName: TOOL_NAMES.DELETE, args: { path: toPath } });
+        }
+        persistWorkspaceUiStateImmediately();
+        renderWorkspaceOnly?.();
     }
 
     async function appendLocalSourceFiles(files, options = {}) {
@@ -742,7 +769,7 @@ export function createLocalSourcesManager(deps) {
             const existingLabels = new Set(normalizeLocalSources(state.localSources).map((source) => source.label));
             const importedSources = [];
             let importedFiles = 0;
-            let rejectedFiles = 0;
+            const rejectedFiles = [];
             let duplicateFiles = 0;
             const totalFiles = normalizedFiles.length;
             let processedFiles = 0;
@@ -784,8 +811,15 @@ export function createLocalSourcesManager(deps) {
                         ? normalizeLocalSourcePath(rawRelativePath.split('/').slice(1).join('/')) || normalizeLocalSourcePath(file.name || '')
                         : normalizeLocalSourcePath(file.name || '');
                     const candidatePath = relativePath || normalizeLocalSourcePath(file.name || '');
-                    if (!isSupportedPublicTextPath(candidatePath)) {
-                        rejectedFiles += 1;
+                    const path = `${LOCAL_SOURCE_PREFIX}${sourceLabel}/${candidatePath}`;
+                    const mimeType = getWorkspaceImageMimeType(path);
+                    const isImage = !!mimeType && !!normalizeWorkspaceImagePath(path);
+                    const rejectionReason = isImage
+                        ? file.size === 0 ? 'empty_image'
+                            : file.type && file.type !== mimeType ? 'image_mime_mismatch' : ''
+                        : isSupportedPublicTextPath(candidatePath) ? '' : 'unsupported_format';
+                    if (rejectionReason) {
+                        rejectedFiles.push({ name: rawRelativePath || file.name, reason: rejectionReason });
                         processedFiles += 1;
                         updateImportProgress();
                         continue;
@@ -798,6 +832,13 @@ export function createLocalSourcesManager(deps) {
                     }
                     usedPaths.add(candidatePath);
 
+                    if (isImage) {
+                        sourceFiles.push({ path, blob: file.slice(0, file.size, mimeType) });
+                        processedFiles += 1;
+                        updateImportProgress();
+                        await waitForNextFrame();
+                        continue;
+                    }
                     const content = await readFileAsText(file, {
                         onProgress: (loadedBytes, totalBytesForFile) => {
                             if (!totalBytesForFile) return;
@@ -813,26 +854,14 @@ export function createLocalSourcesManager(deps) {
                             });
                         },
                     });
-                    sourceFiles.push(buildLocalFileRecord({
-                        sourceLabel,
-                        fileName: file.name || candidatePath,
-                        relativePath: candidatePath,
-                        content,
-                        sizeBytes: file.size,
-                    }));
+                    sourceFiles.push({ path, content });
                     processedFiles += 1;
                     updateImportProgress();
                     await waitForNextFrame();
                 }
 
                 if (!sourceFiles.length) continue;
-
-                importedSources.push(createLocalSourceRecord({
-                    sourceId: createRequestId('local-source'),
-                    label: sourceLabel,
-                    importedAt: Date.now(),
-                    files: sourceFiles,
-                }));
+                importedSources.push({ rootPath: `${LOCAL_SOURCE_PREFIX}${sourceLabel}/`, files: sourceFiles });
                 importedFiles += sourceFiles.length;
             }
 
@@ -853,14 +882,7 @@ export function createLocalSourcesManager(deps) {
                 duplicateFiles,
             });
 
-            const files = importedSources.flatMap((source) => (
-                Array.isArray(source.files)
-                    ? source.files.map((file) => ({
-                        path: file.path,
-                        content: file.content,
-                    }))
-                    : []
-            ));
+            const files = importedSources.flatMap(source => source.files);
             const result = await callWorkspaceHostTool(INTERNAL_WORKSPACE_TOOL_NAMES.BATCH_WRITE_FILES, {
                 files,
             }, {
@@ -868,17 +890,19 @@ export function createLocalSourcesManager(deps) {
                 path: resolveImportedWorkspaceTarget(importedSources) || LOCAL_SOURCE_PREFIX,
             });
             if (!result || result.ok === false) {
-                showToast?.(`导入到工作区失败：${String(result?.error || 'workspace_write_failed')}`);
+                showWorkspaceOperationError(result);
                 return false;
             }
             showToast?.(summaryText);
             const autoOpenTarget = resolveImportedWorkspaceTarget(importedSources);
             if (autoOpenTarget) {
-                primeWorkspaceSelection(autoOpenTarget);
+                if (autoOpenTarget.endsWith('/')) selectWorkspaceDirectory(autoOpenTarget);
+                else selectWorkspaceFile(autoOpenTarget);
+                render?.();
             }
             return true;
         } catch (error) {
-            showToast?.(`导入到工作区失败：${String(error?.message || error || 'unknown_error')}`);
+            showWorkspaceOperationError(error);
             return false;
         } finally {
             setImportProgress?.({ active: false });
@@ -897,68 +921,64 @@ export function createLocalSourcesManager(deps) {
             path: source.rootPath,
         });
         if (!result || result.ok === false) {
-            showToast?.(`移除工作区根失败：${String(result?.error || 'unknown_error')}`);
+            showWorkspaceOperationError(result);
             return;
         }
         showToast?.('已移除工作区根');
     }
 
-    function downloadLocalSource(sourceId) {
-        const normalizedId = String(sourceId || '').trim();
-        if (!normalizedId) return false;
-
-        const source = normalizeLocalSources(state.localSources).find((item) => item.sourceId === normalizedId);
-        if (!source || !Array.isArray(source.files) || !source.files.length) {
-            showToast?.('没有可下载的工作区内容');
-            return false;
-        }
-
-        if (source.files.length === 1) {
-            const [file] = source.files;
-            const filename = file.name || file.relativePath || 'untitled.txt';
-            downloadBlob(
-                new Blob([typeof file.content === 'string' ? file.content : ''], { type: 'text/plain;charset=utf-8' }),
-                filename,
-            );
+    async function downloadWorkspaceItem(filename, loadBlob) {
+        try {
+            downloadBlob(await loadBlob(), filename);
             showToast?.(`已下载 ${filename}`);
             return true;
+        } catch (error) {
+            console.warn({ source: import.meta.url, operation: 'downloadWorkspaceItem' }, error);
+            showToast?.(WORKSPACE_COPY.downloadFailed);
+            return false;
         }
+    }
 
-        const zipBytes = buildLocalSourceZip(source);
-        const zipName = `${formatLocalSourceDownloadName(source.label, '.zip')}`;
-        downloadBlob(new Blob([zipBytes], { type: 'application/zip' }), zipName);
-        showToast?.(`已下载 ${zipName}`);
-        return true;
+    function downloadWorkspaceArchive(sources, filename, prefix) {
+        return downloadWorkspaceItem(filename, async () => {
+            const entries = await buildLocalSourcesArchiveEntries(sources, prefix);
+            return new Blob([zipSync(entries, { level: 1 })], { type: 'application/zip' });
+        });
+    }
+
+    function downloadLocalSource(sourceId) {
+        const source = getDisplaySources().find(item => item.sourceId === sourceId);
+        if (!source) return false;
+        if (source.files.length === 1) return downloadLocalFile(source.files[0].path);
+        return downloadLocalDirectory(source.rootPath);
+    }
+
+    function downloadLocalDirectory(path) {
+        const sources = getDisplaySources();
+        const match = findLocalDirectoryByPath(sources, path);
+        if (!match) return false;
+        if (match.directoryPath === LOCAL_SOURCE_PREFIX) return downloadAllLocalSources();
+        const name = match.directoryPath.split('/').filter(Boolean).at(-1);
+        return downloadWorkspaceArchive(sources, formatLocalSourceDownloadName(name, '.zip'), match.directoryPath);
     }
 
     function downloadAllLocalSources() {
-        const normalizedSources = normalizeLocalSources(state.localSources);
-        if (!normalizedSources.length) {
+        const sources = getDisplaySources();
+        if (!sources.length) {
             showToast?.('没有可下载的工作区内容');
             return false;
         }
-
-        const entries = buildLocalSourcesArchiveEntries(normalizedSources);
-        const zipBytes = zipSync(entries, { level: 1 });
         const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-        const zipName = `local-workspace-${stamp}.zip`;
-        downloadBlob(new Blob([zipBytes], { type: 'application/zip' }), zipName);
-        showToast?.(`已下载 ${zipName}`);
-        return true;
+        return downloadWorkspaceArchive(sources, `local-workspace-${stamp}.zip`);
     }
 
     function downloadLocalFile(targetPath) {
-        const match = findLocalFileByPath(state.localSources, targetPath);
+        const match = findLocalFileByPath(getDisplaySources(), targetPath);
         if (!match) {
             showToast?.('目标文件不存在');
             return false;
         }
-        downloadBlob(
-            new Blob([typeof match.file.content === 'string' ? match.file.content : ''], { type: 'text/plain;charset=utf-8' }),
-            match.file.name || match.file.relativePath || 'untitled.txt',
-        );
-        showToast?.(`已下载 ${match.file.name || match.file.relativePath || 'untitled.txt'}`);
-        return true;
+        return downloadWorkspaceItem(match.file.name, () => readDownloadBlob(match.file));
     }
 
     async function clearLocalSources() {
@@ -973,91 +993,87 @@ export function createLocalSourcesManager(deps) {
                 path: LOCAL_SOURCE_PREFIX,
             });
             if (!result || result.ok === false) {
-                showToast?.(`清空失败：${String(result?.error || 'unknown_error')}`);
+                showWorkspaceOperationError(result);
                 return false;
             }
-            if (normalizeLocalSources(state.localSources).length) {
-                await applyExternalLocalSources([]);
-            }
         } catch (error) {
-            showToast?.(`清空失败：${String(error?.message || error || 'unknown_error')}`);
+            showWorkspaceOperationError(error);
             return false;
         }
         showToast?.('已清空工作区');
         return true;
     }
 
-    async function resolveEditorStaleConflict(entry, staleResult) {
-        const confirmed = window.confirm('文件已被其他操作修改。\n确定：用当前编辑内容覆盖远端\n取消：丢弃当前改动并加载远端');
-        if (confirmed) {
-            entry.baseVersion = Number(staleResult?.workspaceVersion) || getWorkspaceRuntimeMeta().version;
-            entry.error = '';
-            entry.queuedContent = null;
-            await sendEditorWrite(entry.path);
-            return;
-        }
-        if (Array.isArray(staleResult?.currentSnapshot)) {
-            updateWorkspaceRuntimeMeta(staleResult);
-            await applyExternalLocalSources(staleResult.currentSnapshot);
-        }
-        discardPendingEditorWrite(entry.path);
-        showToast?.('已加载远端版本，当前改动已丢弃');
+    function updateEditorStatus(entry, status, error = '') {
+        entry.status = status;
+        entry.error = error;
+        setDraftRecord(entry.path, { status, error });
     }
 
-    async function sendEditorWrite(targetPath) {
-        const normalizedPath = String(targetPath || '').trim();
-        const entry = pendingEditorWrites.get(normalizedPath);
-        if (!entry || entry.disposed || entry.inFlightPromise) return entry?.inFlightPromise || null;
-        const content = entry.queuedContent;
-        entry.queuedContent = null;
-        entry.inFlightContent = content;
-        entry.status = 'saving';
-        const writePromise = callWorkspaceHostTool(TOOL_NAMES.WRITE, {
-            path: normalizedPath,
-            content,
-        }, {
-            source: WORKSPACE_SOURCES.EDITOR,
-            baseVersion: entry.baseVersion,
-            path: normalizedPath,
-        }).then(async (result) => {
-            entry.inFlightPromise = null;
-            if (entry.disposed) {
-                return result;
-            }
-            if (!result || result.ok === false) {
-                if (result?.error === 'stale_workspace_version') {
-                    await resolveEditorStaleConflict(entry, result);
-                    return result;
-                }
-                entry.status = 'error';
-                entry.error = String(result?.error || 'workspace_write_failed');
-                showToast?.(`保存失败：${entry.error}`);
-                return result;
-            }
+    async function resolveEditorConflict(path, action) {
+        const entry = pendingEditorWrites.get(path);
+        if (!entry || entry.inFlightPromise) return false;
+        if (action === 'saved') {
+            if (entry.conflictSnapshot) await applyExternalLocalSources(entry.conflictSnapshot);
+            discardPendingEditorWrite(path);
+            ensureWorkspaceSelection();
+            render?.();
+            return true;
+        }
+        if (action === 'mine' && entry.conflictSnapshot) {
+            entry.preconditions = buildWorkspacePreconditions(TOOL_NAMES.WRITE, { path }, entry.conflictSnapshot);
+        }
+        entry.queuedContent = getDraftRecord(path).content;
+        updateEditorStatus(entry, 'queued');
+        await sendEditorWrite(path, { retryContent: action === 'retry' ? entry.inFlightContent : undefined });
+        return !pendingEditorWrites.has(path);
+    }
 
-            entry.baseVersion = Number(result.workspaceVersion) || getWorkspaceRuntimeMeta().version;
-            entry.status = 'idle';
-            entry.error = '';
-            if (entry.queuedContent !== null && entry.queuedContent !== entry.inFlightContent) {
-                await sendEditorWrite(normalizedPath);
+    async function sendEditorWrite(targetPath, { retryContent } = {}) {
+        const entry = pendingEditorWrites.get(targetPath);
+        if (!entry || entry.disposed || entry.inFlightPromise) return entry?.inFlightPromise || null;
+        if (entry.status === 'conflict' || entry.status === 'error' || entry.queuedContent === null) return null;
+        // Confirm the same uncertain write before advancing to newer typing.
+        // A failed retry must not replace the only evidence of that write.
+        const content = typeof retryContent === 'string' ? retryContent : entry.queuedContent;
+        if (entry.queuedContent === content) entry.queuedContent = null;
+        entry.inFlightContent = content;
+        updateEditorStatus(entry, 'saving');
+        const writePromise = callWorkspaceHostTool(TOOL_NAMES.WRITE, { path: targetPath, content }, {
+            source: WORKSPACE_SOURCES.EDITOR,
+            preconditions: entry.preconditions,
+            retryContent,
+            onWorkspaceObserved: observations => { if (observations.length) entry.preconditions = observations; },
+            onWorkspaceConflict: snapshot => { entry.conflictSnapshot = normalizeLocalSources(snapshot); },
+            path: targetPath,
+        }).then(async result => {
+            entry.inFlightPromise = null;
+            if (entry.disposed) return result;
+            if (!result || result.ok === false) {
+                if (result?.error === WORKSPACE_CONFLICT) {
+                    updateEditorStatus(entry, 'conflict');
+                    await applyExternalLocalSources(entry.conflictSnapshot);
+                } else {
+                    updateEditorStatus(entry, 'error', String(result?.error || 'workspace_write_failed'));
+                }
+                renderWorkspaceOnly?.();
                 return result;
             }
-            if (entry.queuedContent === entry.inFlightContent) {
-                entry.queuedContent = null;
+            updateEditorStatus(entry, 'idle');
+            if (entry.queuedContent !== null && entry.queuedContent !== content) {
+                await sendEditorWrite(targetPath);
+                return result;
             }
-            if (entry.queuedContent === null) {
-                clearDraftRecord(normalizedPath);
-                pendingEditorWrites.delete(normalizedPath);
-            }
+            clearDraftRecord(targetPath);
+            pendingEditorWrites.delete(targetPath);
+            renderWorkspaceOnly?.();
             return result;
-        }).catch((error) => {
+        }).catch(error => {
             entry.inFlightPromise = null;
-            if (entry.disposed) {
-                return null;
+            if (!entry.disposed) {
+                updateEditorStatus(entry, 'error', String(error?.message || error));
+                renderWorkspaceOnly?.();
             }
-            entry.status = 'error';
-            entry.error = String(error?.message || error || 'workspace_write_failed');
-            showToast?.(`保存失败：${entry.error}`);
             return null;
         });
         entry.inFlightPromise = writePromise;
@@ -1066,43 +1082,33 @@ export function createLocalSourcesManager(deps) {
 
     function updateLocalFileContent(targetPath, content, options = {}) {
         const match = findLocalFileByPath(state.localSources, targetPath);
-        const existingDraft = getDraftRecord(targetPath);
-        if (!match && !existingDraft) return false;
-        const nextContent = typeof content === 'string' ? content : String(content ?? '');
-        const currentText = existingDraft?.content ?? String(match?.file?.content || '');
-        if (nextContent === currentText) return true;
-        const draft = setDraftRecord(targetPath, {
-            content: nextContent,
-            status: 'queued',
-            error: '',
-        });
+        const previous = getDraftRecord(targetPath);
+        if (!match && !previous) return false;
+        const nextContent = String(content ?? '');
+        if (nextContent === (previous?.content ?? match?.file.content)) {
+            if (options.flush) observeBackgroundTask(flushPendingWorkspaceChanges({ toolName: TOOL_NAMES.WRITE, args: { path: targetPath } }), { source: import.meta.url, operation: "updateLocalFileContent" });
+            return true;
+        }
         const entry = pendingEditorWrites.get(targetPath) || {
             path: targetPath,
-            baseVersion: getWorkspaceRuntimeMeta().version,
-            inFlightPromise: null,
-            inFlightContent: null,
-            queuedContent: null,
-            timer: 0,
-            status: 'queued',
-            error: '',
+            preconditions: buildWorkspacePreconditions(TOOL_NAMES.WRITE, { path: targetPath }, state.localSources),
+            inFlightPromise: null, inFlightContent: null, queuedContent: null, timer: 0, status: 'queued',
         };
+        setDraftRecord(targetPath, {
+            file: previous?.file || { ...match.file },
+            content: nextContent, status: entry.status, error: entry.error || '',
+        });
         entry.queuedContent = nextContent;
-        entry.status = draft?.status || 'queued';
-        entry.error = '';
-        if (entry.timer) {
-            clearTimeout(entry.timer);
-        }
-        entry.timer = window.setTimeout(() => {
-            entry.timer = 0;
-            void sendEditorWrite(targetPath);
-        }, 16);
         pendingEditorWrites.set(targetPath, entry);
-        if (options.flush) {
-            void flushPendingWorkspaceChanges();
+        if (entry.timer) clearTimeout(entry.timer);
+        if (entry.status !== 'conflict' && entry.status !== 'error') {
+            entry.timer = window.setTimeout(() => {
+                entry.timer = 0;
+                observeBackgroundTask(sendEditorWrite(targetPath), { source: import.meta.url, operation: "callback" });
+            }, 16);
         }
-        if (options.render) {
-            render?.();
-        }
+        if (options.flush) observeBackgroundTask(flushPendingWorkspaceChanges({ toolName: TOOL_NAMES.WRITE, args: { path: targetPath } }), { source: import.meta.url, operation: "updateLocalFileContent" });
+        if (options.render) render?.();
         return true;
     }
 
@@ -1159,7 +1165,7 @@ export function createLocalSourcesManager(deps) {
             showToast?.(`新建失败：${String(result?.error || 'workspace_write_failed')}`);
             return false;
         }
-        primeWorkspaceSelection(normalizedPath, { viewerMode: 'diff' });
+        primeWorkspaceSelection(normalizedPath, { viewerMode: 'current' });
         return true;
     }
 
@@ -1189,10 +1195,6 @@ export function createLocalSourcesManager(deps) {
                 showToast?.(`新建目录失败：${String(result?.error || 'workspace_write_failed')}`);
                 return false;
             }
-            if (!findLocalDirectoryByPath(state.localSources, normalizedPath)) {
-                const upsert = upsertLocalDirectoryInSources(state.localSources, normalizedPath);
-                await applyExternalLocalSources(upsert.nextSources);
-            }
         } catch (error) {
             showToast?.(`新建目录失败：${String(error?.message || error || 'workspace_write_failed')}`);
             return false;
@@ -1212,9 +1214,15 @@ export function createLocalSourcesManager(deps) {
 
         const enteredPath = window.prompt('输入新的工作区路径', formatWorkspacePromptPath(currentPath));
         if (enteredPath === null) return false;
-        const normalizedNextPath = fileMatch
-            ? normalizeWorkspacePromptFilePath(enteredPath)
-            : normalizeWorkspacePromptDirectoryPath(enteredPath);
+        const image = fileMatch?.file.kind === 'image' ? fileMatch.file : null;
+        const normalizedInput = normalizeLocalSourcePath(enteredPath);
+        const normalizedNextPath = image
+            ? normalizeWorkspaceImagePath(normalizedInput.startsWith(LOCAL_SOURCE_PREFIX) ? normalizedInput : `${LOCAL_SOURCE_PREFIX}${normalizedInput}`)
+            : fileMatch ? normalizeWorkspacePromptFilePath(enteredPath) : normalizeWorkspacePromptDirectoryPath(enteredPath);
+        if (image && normalizedNextPath && getWorkspaceImageMimeType(normalizedNextPath) !== image.mimeType) {
+            showToast?.(WORKSPACE_COPY.imageRenameFormat);
+            return false;
+        }
         if (!normalizedNextPath) {
             showToast?.(`请输入有效的工作区${fileMatch ? '文件' : '目录'}路径`);
             return false;
@@ -1229,15 +1237,15 @@ export function createLocalSourcesManager(deps) {
             path: currentPath,
         });
         if (!result || result.ok === false) {
-            const message = String(result?.error || 'unknown_error');
-            if (message === 'local_destination_exists') {
-                showToast?.('目标路径已存在，请换一个路径');
-                return false;
-            }
-            showToast?.(`重命名失败：${message}`);
+            showWorkspaceOperationError(result);
             return false;
         }
-        primeWorkspaceSelection(normalizedNextPath);
+        if (image) {
+            selectWorkspaceFile(normalizedNextPath);
+            render?.();
+        } else {
+            primeWorkspaceSelection(normalizedNextPath);
+        }
         return true;
     }
 
@@ -1252,8 +1260,8 @@ export function createLocalSourcesManager(deps) {
 
         const confirmed = window.confirm(
             fileMatch
-                ? `确定删除 ${currentPath} 吗？`
-                : `确定删除目录 ${currentPath} 及其下 ${directoryMatch.files.length} 个文件吗？`,
+                ? `确定删除 ${displayCardWorkspacePath(currentPath)} 吗？`
+                : `确定删除目录 ${displayCardWorkspacePath(currentPath)} 及其下 ${directoryMatch.files.length} 个文件吗？`,
         );
         if (!confirmed) return false;
         const result = await callWorkspaceHostTool(TOOL_NAMES.DELETE, {
@@ -1263,27 +1271,28 @@ export function createLocalSourcesManager(deps) {
             path: currentPath,
         });
         if (!result || result.ok === false) {
-            showToast?.(`删除失败：${String(result?.error || 'unknown_error')}`);
+            showWorkspaceOperationError(result);
             return false;
         }
         return true;
     }
 
-    function openWorkspace(targetPath = '') {
+    function focusWorkspaceTarget(targetPath = '', { reveal = shouldAutoRevealWorkspace() } = {}) {
         if (targetPath) {
-            const opened = (isLocalRootPath(targetPath) && selectWorkspaceDirectory(LOCAL_SOURCE_PREFIX))
-                || selectWorkspaceFile(targetPath)
-                || selectWorkspaceDirectory(targetPath);
+            const selectionOptions = { persist: false, reveal: false };
+            const opened = (isLocalRootPath(targetPath) && selectWorkspaceDirectory(LOCAL_SOURCE_PREFIX, selectionOptions))
+                || selectWorkspaceFile(targetPath, selectionOptions)
+                || selectWorkspaceDirectory(targetPath, selectionOptions);
             if (!opened) {
-                showToast?.(`没有找到 ${targetPath}`);
+                showToast?.(`没有找到 ${displayCardWorkspacePath(targetPath)}`);
                 return false;
             }
-            render?.();
-            return true;
+        } else {
+            ensureWorkspaceSelection();
         }
 
-        state.isWorkspaceOpen = true;
-        ensureWorkspaceSelection();
+        if (reveal) state.isWorkspaceOpen = true;
+        state.workspacePanelMode = 'workspace';
         persistWorkspaceUiStateImmediately();
         render?.();
         return true;
@@ -1291,37 +1300,21 @@ export function createLocalSourcesManager(deps) {
 
     function closeWorkspace() {
         if (!state.isWorkspaceOpen) return;
-        void flushPendingWorkspaceChanges();
+        observeBackgroundTask(flushPendingWorkspaceChanges(), { source: import.meta.url, operation: "closeWorkspace" });
         state.isWorkspaceOpen = false;
         onWorkspaceClosed?.();
         persistWorkspaceUiStateImmediately();
         render?.();
     }
 
-    function toggleWorkspace() {
-        if (state.isWorkspaceOpen) {
-            closeWorkspace();
-            return;
-        }
-        openWorkspace(state.selectedFilePath);
-    }
-
-    function openFirstModifiedFile() {
-        const firstModified = findFirstModifiedFile();
-        if (!firstModified) return false;
-        return openWorkspace(firstModified.path);
-    }
-
-    function selectWorkspaceNode(targetPath) {
+    function selectWorkspaceNode(targetPath, options = {}) {
         const normalizedTargetPath = normalizeLocalSourcePath(targetPath);
         if (!normalizedTargetPath) return false;
         if (isLocalRootPath(normalizedTargetPath)) {
-            state.isWorkspaceOpen = true;
             state.selectedSourceId = 'all';
             state.selectedTreePath = LOCAL_SOURCE_PREFIX;
             state.selectedFilePath = '';
             state.viewerMode = 'current';
-            state.mobileWorkspacePane = 'tree';
             state.treeExpandedKeys = Array.from(collectDirectoryExpansionKeys(buildWorkspaceTree(normalizeLocalSources(state.localSources), {
                 selectedSourceId: 'all',
                 searchQuery: state.fileSearchQuery,
@@ -1330,13 +1323,14 @@ export function createLocalSourcesManager(deps) {
             }).nodes));
             onWorkspaceSelectionChanged?.();
             persistWorkspaceUiState();
-            renderWorkspaceOnly?.();
+            if (options.render !== false) renderWorkspaceOnly?.();
             return true;
         }
 
         const fileMatch = findLocalFileByPath(state.localSources, normalizedTargetPath);
         if (fileMatch) {
             const opened = selectWorkspaceFile(normalizedTargetPath, {
+                reveal: true,
                 preserveSourceFilter: true,
                 preserveSearch: true,
                 preserveModifiedOnly: true,
@@ -1350,15 +1344,13 @@ export function createLocalSourcesManager(deps) {
         const dirMatch = findLocalDirectoryByPath(state.localSources, normalizedTargetPath);
         if (!dirMatch) return false;
 
-        state.isWorkspaceOpen = true;
         state.selectedSourceId = 'all';
         state.selectedTreePath = dirMatch.directoryPath;
         state.selectedFilePath = '';
         state.viewerMode = 'current';
-        state.mobileWorkspacePane = 'tree';
         onWorkspaceSelectionChanged?.();
         persistWorkspaceUiState();
-        renderWorkspaceOnly?.();
+        if (options.render !== false) renderWorkspaceOnly?.();
         return true;
     }
 
@@ -1377,6 +1369,12 @@ export function createLocalSourcesManager(deps) {
     function setWorkspaceSearchQuery(value) {
         state.fileSearchQuery = String(value || '');
         ensureWorkspaceSelection();
+        if (state.fileSearchQuery.trim()) {
+            const matchingTree = buildWorkspaceTree(getDisplaySources(), {
+                searchQuery: state.fileSearchQuery, modifiedOnly: state.showModifiedOnly, isModifiedFile: isLocalSourceFileModified,
+            });
+            state.treeExpandedKeys = [...new Set([...state.treeExpandedKeys, ...collectDirectoryExpansionKeys(matchingTree.nodes)])];
+        }
         persistWorkspaceUiState();
         renderWorkspaceOnly?.();
     }
@@ -1389,7 +1387,7 @@ export function createLocalSourcesManager(deps) {
     }
 
     function setWorkspaceViewerMode(mode) {
-        if (!['current', 'original', 'diff'].includes(mode)) return;
+        if (!['current', 'diff', 'settings', 'source'].includes(mode)) return;
         state.viewerMode = mode;
         ensureWorkspaceSelection();
         persistWorkspaceUiState();
@@ -1410,7 +1408,7 @@ export function createLocalSourcesManager(deps) {
 
     function renderWorkspace(container, options = {}) {
         ensureWorkspaceSelection();
-        const normalizedSources = normalizeLocalSources(state.localSources);
+        const normalizedSources = getDisplaySources();
         const summary = summarizeLocalSources(normalizedSources);
         const workspaceTree = buildWorkspaceTree(normalizedSources, {
             selectedSourceId: 'all',
@@ -1418,7 +1416,7 @@ export function createLocalSourcesManager(deps) {
             modifiedOnly: state.showModifiedOnly,
             isModifiedFile: isLocalSourceFileModified,
         });
-        const selectedMatch = findLocalFileByPath(state.localSources, state.selectedFilePath);
+        const selectedMatch = findLocalFileByPath(normalizedSources, state.selectedFilePath);
         const selectedDraft = getDraftRecord(state.selectedFilePath);
         const renderedSelectedMatch = selectedMatch && selectedDraft
             ? {
@@ -1435,6 +1433,9 @@ export function createLocalSourcesManager(deps) {
             summary,
             workspaceTree,
             selectedMatch: renderedSelectedMatch,
+            editorDraft: selectedDraft,
+            savedFileExists: !!findLocalFileByPath(state.localSources, state.selectedFilePath),
+            onResolveConflict: action => { observeBackgroundTask(resolveEditorConflict(state.selectedFilePath, action), { source: import.meta.url, operation: "onResolveConflict" }); },
             workspaceState: {
                 selectedSourceId: 'all',
                 selectedFilePath: state.selectedFilePath,
@@ -1442,18 +1443,17 @@ export function createLocalSourcesManager(deps) {
                 fileSearchQuery: state.fileSearchQuery,
                 showModifiedOnly: state.showModifiedOnly,
                 viewerMode: state.viewerMode,
-                mobileWorkspacePane: state.mobileWorkspacePane,
                 treeExpandedKeys: state.treeExpandedKeys,
                 workspaceVersion: getWorkspaceRuntimeMeta().version,
                 workspaceDrafts: state.workspaceDrafts,
             },
             isModifiedFile: isLocalSourceFileModified,
-            hasOriginalSnapshot,
+            manageFiles: true,
             onDownloadAll: () => {
-                downloadAllLocalSources();
+                observeBackgroundTask(downloadAllLocalSources(), { source: import.meta.url, operation: 'onDownloadAll' });
             },
             onClearAll: () => {
-                void clearLocalSources();
+                observeBackgroundTask(clearLocalSources(), { source: import.meta.url, operation: "onClearAll" });
             },
             onCloseWorkspace: () => {
                 closeWorkspace();
@@ -1469,6 +1469,7 @@ export function createLocalSourcesManager(deps) {
             },
             onSelectFile: (targetPath) => {
                 selectWorkspaceFile(targetPath, {
+                    reveal: true,
                     preserveSourceFilter: true,
                     preserveSearch: true,
                     preserveModifiedOnly: true,
@@ -1476,34 +1477,34 @@ export function createLocalSourcesManager(deps) {
                 renderWorkspaceOnly?.();
             },
             onSelectNode: (targetPath) => {
-                selectWorkspaceNode(targetPath);
+                selectWorkspaceNode(targetPath, { render: false });
             },
             onSetViewerMode: (mode) => {
                 setWorkspaceViewerMode(mode);
             },
-            onShowTree: () => {
-                setMobileWorkspacePane('tree', { render: true });
-            },
             onDownloadFile: (targetPath) => {
-                downloadLocalFile(targetPath);
+                observeBackgroundTask(downloadLocalFile(targetPath), { source: import.meta.url, operation: 'onDownloadFile' });
+            },
+            onDownloadDirectory: (targetPath) => {
+                observeBackgroundTask(downloadLocalDirectory(targetPath), { source: import.meta.url, operation: 'onDownloadDirectory' });
             },
             onRestoreFile: (targetPath) => {
-                void restoreLocalFile(targetPath);
+                observeBackgroundTask(restoreLocalFile(targetPath), { source: import.meta.url, operation: "onRestoreFile" });
             },
             onUpdateFileContent: (targetPath, content, nextOptions = {}) => {
                 return updateLocalFileContent(targetPath, content, nextOptions);
             },
             onCreateFile: (targetPath) => {
-                void createLocalFileAt(targetPath);
+                observeBackgroundTask(createLocalFileAt(targetPath), { source: import.meta.url, operation: "onCreateFile" });
             },
             onCreateDirectory: (targetPath) => {
-                void createLocalDirectoryAt(targetPath);
+                observeBackgroundTask(createLocalDirectoryAt(targetPath), { source: import.meta.url, operation: "onCreateDirectory" });
             },
             onRenamePath: (targetPath) => {
-                void renameLocalPath(targetPath);
+                observeBackgroundTask(renameLocalPath(targetPath), { source: import.meta.url, operation: "onRenamePath" });
             },
             onDeletePath: (targetPath) => {
-                void deleteLocalPath(targetPath);
+                observeBackgroundTask(deleteLocalPath(targetPath), { source: import.meta.url, operation: "onDeletePath" });
             },
         });
     }
@@ -1518,24 +1519,24 @@ export function createLocalSourcesManager(deps) {
         downloadAllLocalSources,
         restoreLocalFile,
         updateLocalFileContent,
-        setMobileWorkspacePane,
         createLocalFileAt,
         createLocalDirectoryAt,
         renameLocalPath,
         deleteLocalPath,
         clearLocalSources,
         applyExternalLocalSources,
-        openWorkspace,
+        applyExternalDirectoryChange,
+        focusWorkspaceTarget,
         closeWorkspace,
-        toggleWorkspace,
         selectWorkspaceFile,
         selectWorkspaceNode,
         setWorkspaceWidth,
         renderWorkspace,
         ensureWorkspaceSelection,
         getWorkspaceSummary,
-        openFirstModifiedFile,
         flushPendingWorkspaceChanges,
-        postPendingWorkspaceWritesForUnload,
+        hasPendingWorkspaceChanges,
+        resolveEditorConflict,
+        captureRunWorkspaceBaseline,
     };
 }

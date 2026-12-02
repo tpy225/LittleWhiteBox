@@ -21,16 +21,22 @@ export function createCheckCard(record: ActionCheckRecord, pending: boolean) {
     const rolling = diceSpan('xb-dice-rolling-label', labels.rolling);
     result.rollingSlot.append(rolling);
     const copy = diceSpan('xb-dice-copy');
-    copy.append(diceSpan('xb-dice-action', record.request.action));
-    if (record.rule === 'd20' && record.request.stakes) {
-        const text = diceSpan('xb-dice-stakes-text', record.request.stakes);
-        if (record.request.stakes.length > 96) {
-            const details = document.createElement('details'); details.className = 'xb-dice-stakes';
-            const summary = document.createElement('summary'); summary.textContent = labels.stakesDetails;
-            details.append(summary, text); copy.append(details);
-        } else {
-            const stakes = diceSpan('xb-dice-stakes');
-            stakes.append(diceSpan('xb-dice-stakes-label', labels.stakes), text); copy.append(stakes);
+    function renderCopy(settled: boolean): void {
+        copy.replaceChildren(diceSpan('xb-dice-action', record.request.action));
+        for (const branch of ['success', 'failure'] as const) {
+            const text = record.request[branch];
+            if (!text) { continue; }
+            const row = diceSpan('xb-dice-consequence-row');
+            row.dataset.branch = branch;
+            row.append(diceSpan('xb-dice-consequence-label', labels.consequences[branch]),
+                diceSpan('xb-dice-consequence', text));
+            copy.append(row);
+        }
+        if (!settled) { return; }
+        if (record.context) {
+            const details = document.createElement('details'); details.className = 'xb-dice-context';
+            const summary = document.createElement('summary'); summary.textContent = labels.context;
+            details.append(summary, diceSpan('xb-dice-context-text', record.context)); copy.append(details);
         }
     }
     const status = diceSpan('xb-dice-status'); status.hidden = true;
@@ -43,10 +49,11 @@ export function createCheckCard(record: ActionCheckRecord, pending: boolean) {
         if (record.rule === 'coc7') { element.dataset.verdict = record.result.verdict; }
         identity.hidden = record.rule === 'coc7';
         element.setAttribute('aria-label', record.rule === 'coc7' ? result.label : `${name}检定：${result.label}`);
-        copy.hidden = false; rolling.hidden = true;
+        renderCopy(true);
+        rolling.hidden = true;
         result.settle();
     }
-    function present(isPending: boolean, retainCopy = false): void {
+    function present(isPending: boolean): void {
         delete element.dataset.state;
         delete element.dataset.revealed;
         delete element.dataset.outcome;
@@ -55,7 +62,7 @@ export function createCheckCard(record: ActionCheckRecord, pending: boolean) {
         if (isPending) {
             element.dataset.state = 'rolling';
             element.setAttribute('aria-label', `${name}检定，${labels.rolling}`);
-            copy.hidden = !retainCopy;
+            renderCopy(false);
             result.draw(0);
         } else { settle(); }
     }
@@ -65,7 +72,7 @@ export function createCheckCard(record: ActionCheckRecord, pending: boolean) {
         result.element.replaceWith(replacement.element);
         result = replacement;
         result.rollingSlot.append(rolling);
-        present(isPending, true);
+        present(isPending);
     }
     present(pending);
     return { element, status, settle, update, draw: (progress: number) => result.draw(progress) };

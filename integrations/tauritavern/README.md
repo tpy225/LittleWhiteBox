@@ -2,9 +2,10 @@
 
 ## Compatibility and ownership
 
-This optional integration targets **official TauriTavern v2.3.0 stable** and its
-[ChatSurface v1 contract](https://github.com/Darkatse/TauriTavern/blob/v2.3.0/docs/API/ChatSurface.md).
-Later TT releases are not validation targets. The host marker and managed-ownership
+This optional integration targets [**official TauriTavern v2.5.0 stable**](https://github.com/Darkatse/TauriTavern/blob/v2.5.0/docs/API/ChatSurface.md)
+and its ChatSurface v1 contract.
+Use this release for source review and acceptance tests, not older local checkouts.
+The host marker and managed-ownership
 decision are read once by `environment.js`; a TT session without virtualization
 is distinct from ordinary SillyTavern.
 
@@ -69,13 +70,9 @@ the integration owns no persistent data. Do not leave old-path re-export shims.
 ## Validation
 
 ```sh
-npm run test:tauritavern-chat-surface
-node --test modules/story-summary/tests/chat-toggle.test.js modules/story-summary/tests/hide-state.test.js
-npm run lint:imports
-npm run test:story-summary:runtime
-npm run test:story-summary:bundle
-npm run build:assistant:manifest
-node --test modules/assistant/tests/file-manifest.test.js
+npm test
+npm run check
+npm run build
 ```
 
 Moving files requires rebuilding the assistant file manifest. The TT portable

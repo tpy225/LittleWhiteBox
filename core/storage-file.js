@@ -2,8 +2,10 @@
 // 服务器文件存储工具
 // ═══════════════════════════════════════════════════════════════════════════
 
-import { runWithAbortDeadline, throwIfSignalAborted } from '../shared/common/abort-utils.js';
+import { runWithAbortDeadline, throwIfSignalAborted, mergeAbortSignals } from '../shared/common/abort-utils.js';
 import { STORAGE_COPY } from './storage-copy.js';
+import { observeBackgroundTask } from '../shared/common/async-errors.js';
+
 
 const toBase64 = (text) => btoa(unescape(encodeURIComponent(text)));
 const STORAGE_UPLOAD_TIMEOUT_MS = 5000;
@@ -105,7 +107,7 @@ export class StorageFile {
             this._loading = loading;
             loading.finally(() => {
                 if (this._loading === loading) this._loading = null;
-            }).catch(() => {});
+            }).catch((caughtError) => { console.warn({ source: import.meta.url, operation: "_loadInternal" }, caughtError); });
         }
 
         return await this._loading;
@@ -184,26 +186,31 @@ export class StorageFile {
         return this._enqueueWrite(() => this._replaceAndSave(candidate, silent));
     }
 
-    async updateAndSave(updater, { silent = true } = {}) {
+    async updateAndSave(updater, { silent = true, signal } = {}) {
         if (typeof updater !== 'function') {
             throw new TypeError('存储更新器必须是函数');
         }
 
         return this._enqueueWrite(async () => {
+            throwIfSignalAborted(signal);
             const current = await this._loadInternal();
+            throwIfSignalAborted(signal);
             const draft = canonicalizeRecord(current).data;
             const result = await updater(draft);
+            throwIfSignalAborted(signal);
             const nextData = result === undefined ? draft : result;
-            return this._replaceAndSave(canonicalizeRecord(nextData), silent);
+            return this._replaceAndSave(canonicalizeRecord(nextData), silent, signal);
         });
     }
 
-    async _replaceAndSave(candidate, silent) {
+    async _replaceAndSave(candidate, silent, signal) {
         await this._loadInternal();
+        throwIfSignalAborted(signal);
         const nextVersion = Math.max(this._dirtyVersion, this._savedVersion) + 1;
         this._saving = true;
         try {
-            await this._uploadJson(candidate.json);
+            await this._uploadJson(candidate.json, signal);
+            throwIfSignalAborted(signal);
             this._cache = candidate.data;
             this._dirtyVersion = nextVersion;
             this._savedVersion = nextVersion;
@@ -219,9 +226,14 @@ export class StorageFile {
         }
     }
 
+    /**
+     * @template T
+     * @param {() => T | Promise<T>} operation
+     * @returns {Promise<T>}
+     */
     _enqueueWrite(operation) {
         const result = this._writeQueue.then(operation, operation);
-        this._writeQueue = result.catch(() => {});
+        this._writeQueue = result.catch((caughtError) => { console.warn({ source: import.meta.url, operation: "_enqueueWrite" }, caughtError); });
         return result;
     }
 
@@ -277,7 +289,7 @@ export class StorageFile {
         const delay = Math.min(30000, 2000 * (2 ** Math.max(0, this._retryCount - 1)));
         this._retryTimer = setTimeout(() => {
             this._retryTimer = null;
-            this.saveNow({ silent: true });
+            observeBackgroundTask(this.saveNow({ silent: true }), { source: import.meta.url, operation: "callback" });
         }, delay);
     }
 
@@ -295,22 +307,23 @@ export class StorageFile {
             : error;
     }
 
-    async _uploadJson(json) {
+    async _uploadJson(json, signal) {
         const base64 = toBase64(json);
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), STORAGE_UPLOAD_TIMEOUT_MS);
-        let res;
-        try {
-            res = await this._fetch('/api/files/upload', {
+        await runWithAbortDeadline(async deadline => {
+            const requestSignal = mergeAbortSignals(deadline, signal);
+            const res = await this._fetch('/api/files/upload', {
                 method: 'POST',
                 headers: this._getRequestHeaders(),
                 body: JSON.stringify({ name: this.filename, data: base64 }),
-                signal: controller.signal,
+                signal: requestSignal,
             });
-        } finally {
-            clearTimeout(timeoutId);
-        }
-        if (!res.ok) throw new Error(`服务器返回 ${res.status}`);
+            throwIfSignalAborted(requestSignal);
+            if (!res.ok) {
+                const error = new Error(`服务器返回 ${res.status}`);
+                error.code = 'STORAGE_HTTP_FAILURE';
+                throw error;
+            }
+        }, { timeoutMs: STORAGE_UPLOAD_TIMEOUT_MS });
     }
 
     clearCache() {

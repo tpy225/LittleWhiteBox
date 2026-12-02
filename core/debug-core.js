@@ -1,17 +1,23 @@
 ﻿import { formatErrorDetails } from './error-details.js';
 
+import { createConsoleForwarder } from './console-forward.js';
+
+// Bypass our own console interceptor when reporting a logger failure.
+const originalConsoleWarn = console.warn.bind(console);
+const reportLoggerFailure = error => originalConsoleWarn({ source: import.meta.url }, error);
+
 let eventCenterPromise = null;
 
 async function getEventCenter() {
     if (!eventCenterPromise) {
         eventCenterPromise = import("./event-manager.js")
             .then((module) => module.EventCenter)
-            .catch(() => null);
+            .catch(error => { reportLoggerFailure(error); return null; });
     }
     return await eventCenterPromise;
 }
 
-const DEFAULT_MAX_LOGS = 200;
+const DEFAULT_MAX_LOGS = 100;
 
 function now() {
     return Date.now();
@@ -115,17 +121,17 @@ class LoggerCore {
         return this._buffer.slice();
     }
 
+    snapshot() {
+        return {
+            version: 1,
+            exportedAt: now(),
+            maxSize: this._maxSize,
+            logs: this.getAll(),
+        };
+    }
+
     export() {
-        return JSON.stringify(
-            {
-                version: 1,
-                exportedAt: now(),
-                maxSize: this._maxSize,
-                logs: this.getAll(),
-            },
-            null,
-            2
-        );
+        return JSON.stringify(this.snapshot(), null, 2);
     }
 
     _push(entry) {
@@ -172,40 +178,40 @@ class LoggerCore {
         if (typeof window !== "undefined") {
             try {
                 this._originalOnError = window.onerror;
-            } catch {}
+            } catch (caughtError) { reportLoggerFailure(caughtError); }
             try {
                 this._originalOnUnhandledRejection = window.onunhandledrejection;
-            } catch {}
+            } catch (caughtError) { reportLoggerFailure(caughtError); }
 
             try {
                 window.onerror = (message, source, lineno, colno, error) => {
                     try {
                         const loc = source ? `${source}:${lineno || 0}:${colno || 0}` : "";
                         this.error("window", `${String(message || "error")} ${loc}`.trim(), error || null);
-                    } catch {}
+                    } catch (caughtError) { reportLoggerFailure(caughtError); }
                     try {
                         if (typeof this._originalOnError === "function") {
                             return this._originalOnError(message, source, lineno, colno, error);
                         }
-                    } catch {}
+                    } catch (caughtError) { reportLoggerFailure(caughtError); }
                     return false;
                 };
-            } catch {}
+            } catch (caughtError) { reportLoggerFailure(caughtError); }
 
             try {
                 window.onunhandledrejection = (event) => {
                     try {
                         const reason = event?.reason;
                         this.error("promise", "Unhandled promise rejection", reason || null);
-                    } catch {}
+                    } catch (caughtError) { reportLoggerFailure(caughtError); }
                     try {
                         if (typeof this._originalOnUnhandledRejection === "function") {
                             return this._originalOnUnhandledRejection(event);
                         }
-                    } catch {}
+                    } catch (caughtError) { reportLoggerFailure(caughtError); }
                     return undefined;
                 };
-            } catch {}
+            } catch (caughtError) { reportLoggerFailure(caughtError); }
         }
 
     }
@@ -224,67 +230,67 @@ class LoggerCore {
 
             try {
                 if (typeof this._originalConsole.log === "function") {
-                    console.log = (...args) => {
+                    console.log = createConsoleForwarder(this._originalConsole.log, (args) => {
                         try {
                             const intercepted = getInterceptedConsoleEntry(args);
                             if (intercepted) {
                                 if (this._enabled) this.info(intercepted.moduleId, intercepted.message);
-                                return;
+                                return true;
                             }
-                        } catch {}
-                        return this._originalConsole.log(...args);
-                    };
+                        } catch (caughtError) { reportLoggerFailure(caughtError); }
+                        return false;
+                    });
                 }
-            } catch {}
+            } catch (caughtError) { reportLoggerFailure(caughtError); }
 
             try {
                 if (typeof this._originalConsole.info === "function") {
-                    console.info = (...args) => {
+                    console.info = createConsoleForwarder(this._originalConsole.info, (args) => {
                         try {
                             const intercepted = getInterceptedConsoleEntry(args);
                             if (intercepted) {
                                 if (this._enabled) this.info(intercepted.moduleId, intercepted.message);
-                                return;
+                                return true;
                             }
-                        } catch {}
-                        return this._originalConsole.info(...args);
-                    };
+                        } catch (caughtError) { reportLoggerFailure(caughtError); }
+                        return false;
+                    });
                 }
-            } catch {}
+            } catch (caughtError) { reportLoggerFailure(caughtError); }
 
             try {
                 if (typeof this._originalConsole.warn === "function") {
-                    console.warn = (...args) => {
+                    console.warn = createConsoleForwarder(this._originalConsole.warn, (args) => {
                         try {
                             const intercepted = getInterceptedConsoleEntry(args);
                             if (intercepted) {
                                 if (this._enabled) this.warn(intercepted.moduleId, intercepted.message);
-                                return;
+                                return true;
                             }
                             const msg = args.map(a => (typeof a === "string" ? a : safeStringify(a))).join(" ");
                             this.warn("console", msg);
-                        } catch {}
-                        return this._originalConsole.warn(...args);
-                    };
+                        } catch (caughtError) { reportLoggerFailure(caughtError); }
+                        return false;
+                    });
                 }
-            } catch {}
+            } catch (caughtError) { reportLoggerFailure(caughtError); }
 
             try {
                 if (typeof this._originalConsole.error === "function") {
-                    console.error = (...args) => {
+                    console.error = createConsoleForwarder(this._originalConsole.error, (args) => {
                         try {
                             const intercepted = getInterceptedConsoleEntry(args);
                             if (intercepted) {
                                 if (this._enabled) this.error(intercepted.moduleId, intercepted.message, null);
-                                return;
+                                return true;
                             }
                             const msg = args.map(a => (typeof a === "string" ? a : safeStringify(a))).join(" ");
                             this.error("console", msg, null);
-                        } catch {}
-                        return this._originalConsole.error(...args);
-                    };
+                        } catch (caughtError) { reportLoggerFailure(caughtError); }
+                        return false;
+                    });
                 }
-            } catch {}
+            } catch (caughtError) { reportLoggerFailure(caughtError); }
         }
     }
 
@@ -298,20 +304,17 @@ class LoggerCore {
                 } else {
                     window.onerror = null;
                 }
-            } catch {}
+            } catch (caughtError) { reportLoggerFailure(caughtError); }
             try {
                 if (this._originalOnUnhandledRejection !== null && this._originalOnUnhandledRejection !== undefined) {
                     window.onunhandledrejection = this._originalOnUnhandledRejection;
                 } else {
                     window.onunhandledrejection = null;
                 }
-            } catch {}
+            } catch (caughtError) { reportLoggerFailure(caughtError); }
         }
     }
 
-    ensureConsoleFilters() {
-        this._mountConsoleHooks();
-    }
 }
 
 const logger = new LoggerCore();
@@ -325,11 +328,12 @@ export const xbLog = {
     warn: (moduleId, ...args) => logger.warn(moduleId, ...args),
     error: (moduleId, message, err) => logger.error(moduleId, message, err),
     getAll: () => logger.getAll(),
+    snapshot: () => logger.snapshot(),
     clear: () => logger.clear(),
     export: () => logger.export(),
 };
 
-logger.ensureConsoleFilters();
+logger.enable();
 
 export const CacheRegistry = (() => {
     const _registry = new Map();
@@ -394,22 +398,14 @@ export const CacheRegistry = (() => {
 
 export function enableDebugMode() {
     getEventCenter().then((EventCenter) => {
-        try { EventCenter?.enableDebug?.(); } catch {}
-    });
+        EventCenter.enableDebug();
+    }).catch(reportLoggerFailure);
 }
 
 export function disableDebugMode() {
     getEventCenter().then((EventCenter) => {
-        try { EventCenter?.disableDebug?.(); } catch {}
-    });
-}
-
-export function enablePersistentDebugLogging() {
-    xbLog.enable();
-}
-
-export function disablePersistentDebugLogging(options = {}) {
-    xbLog.disable(options);
+        EventCenter.disableDebug();
+    }).catch(reportLoggerFailure);
 }
 
 if (typeof window !== "undefined") {

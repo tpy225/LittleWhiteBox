@@ -149,7 +149,6 @@ const LOOSE_ARGUMENT_KEYS_BY_TOOL = {
     PlanCreate: ['title', 'details', 'priority', 'owner', 'blockedBy'],
     PlanUpdate: ['id', 'status', 'details', 'priority', 'owner', 'blockedBy'],
     PlanList: ['status'],
-    apply_patch: ['patchText'],
 };
 
 function extractFirstLooseField(source = '', keys = [], nextKeys = []) {
@@ -255,17 +254,36 @@ function parseKnownLooseArgumentsObject(source = '', toolName = '') {
     return null;
 }
 
-export function parseLooseArgumentsObject(text = '', toolName = '') {
-    const source = String(text || '').trim();
-    if (!source) return null;
-    try {
-        const parsed = JSON.parse(source);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-    } catch {
-        // Fall through to key-based recovery.
+export function hasTrailingArgumentData(source) {
+    if (source[0] !== '{') return false;
+    let depth = 0;
+    let quoted = false;
+    let escaped = false;
+    for (let index = 0; index < source.length; index += 1) {
+        const char = source[index];
+        if (quoted) {
+            if (escaped) escaped = false;
+            else if (char === '\\') escaped = true;
+            else if (char === '"') quoted = false;
+            continue;
+        }
+        if (char === '"') quoted = true;
+        else if (char === '{' || char === '[') depth += 1;
+        else if (char === '}' || char === ']') {
+            depth -= 1;
+            if (depth !== 0) continue;
+            // A complete argument object followed by more data is not a loose
+            // string to repair. Retain it verbatim for JSON validation instead.
+            try { JSON.parse(source.slice(0, index + 1)); } catch { return false; }
+            return source.slice(index + 1).trim().length > 0;
+        }
     }
+    return false;
+}
+
+function parseLooseArgumentsFallback(source, toolName) {
     // Guessing generic keys can mistake nested text for fields and discard the real payload.
-    if (!Object.hasOwn(LOOSE_ARGUMENT_KEYS_BY_TOOL, toolName)) return null;
+    if (!Object.hasOwn(LOOSE_ARGUMENT_KEYS_BY_TOOL, toolName) || hasTrailingArgumentData(source)) return null;
     const knownParsed = parseKnownLooseArgumentsObject(source, toolName);
     if (knownParsed) return knownParsed;
     const keys = LOOSE_ARGUMENT_KEYS_BY_TOOL[toolName];
@@ -276,6 +294,18 @@ export function parseLooseArgumentsObject(text = '', toolName = '') {
         args[key] = parseLoosePrimitive(value);
     });
     return Object.keys(args).length ? args : null;
+}
+
+export function parseLooseArgumentsObject(text = '', toolName = '') {
+    const source = String(text || '').trim();
+    if (!source) return null;
+    try {
+        const parsed = JSON.parse(source);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch {
+        return parseLooseArgumentsFallback(source, toolName);
+    }
+    return parseLooseArgumentsFallback(source, toolName);
 }
 
 export function repairLooseToolArguments(text = '', toolName = '') {

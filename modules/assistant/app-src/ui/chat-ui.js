@@ -1,6 +1,13 @@
+import { messageImages } from '../../shared/image-tools.js';
+import { createImageResultGallery } from './image-results.js';
+import { deliveredText } from '../../plugins/delivery/history.js';
+import { isTimelineCompaction } from '../state/compaction-history.js';
+import { compactionRow } from './compaction-row.js';
 import { buildMarkdownFragment } from '../../../agent-core/ui/message-markdown.js';
 import { createToolActivityProjection } from './tool-activity.js';
 import { createToolProcess } from './tool-process.js';
+import { createMessageActions, MESSAGE_ACTION_COPY } from './message-actions.js';
+import { getMessageActions } from '../state/message-actions.js';
 import { expandMessageWindow, getMessageWindow } from '../../../agent-core/ui/message-windowing.js';
 
 function isAssistantToolCallMessageForWindow(message) {
@@ -53,70 +60,26 @@ export function createChatUi(deps) {
     const {
         state,
         getToolActivity,
+        getToolActions,
         normalizeThoughtBlocks,
         normalizeAttachments,
         renderAttachmentGallery,
+        isImageInputEnabled = () => true,
         onLocalPathClick,
     } = deps;
 
     let chatScrollTicking = false;
+    let bottomFollowPending = false;
+    let userScrollDirection = 0;
+    let lastChatScrollTop = 0;
     let chatScrollHideTimer = null;
     let renderCache = {
         kind: '',
         units: [],
     };
-    const projectTools = createToolActivityProjection(getToolActivity);
+    const projectTools = createToolActivityProjection(getToolActivity, getToolActions);
     const processViews = new WeakMap();
-
-    async function copyText(text) {
-        const normalized = String(text || '');
-        if (!normalized) return false;
-
-        try {
-            const textarea = document.createElement('textarea');
-            try {
-                textarea.value = normalized;
-                textarea.setAttribute('readonly', 'readonly');
-                textarea.style.position = 'fixed';
-                textarea.style.left = '0';
-                textarea.style.top = '0';
-                textarea.style.width = '2em';
-                textarea.style.height = '2em';
-                textarea.style.padding = '0';
-                textarea.style.border = '0';
-                textarea.style.outline = '0';
-                textarea.style.boxShadow = 'none';
-                textarea.style.background = 'transparent';
-                textarea.style.opacity = '0';
-                textarea.style.pointerEvents = 'none';
-                textarea.style.fontSize = '16px';
-                document.body.appendChild(textarea);
-                try {
-                    textarea.focus({ preventScroll: true });
-                } catch {
-                    textarea.focus();
-                }
-                textarea.select();
-                textarea.setSelectionRange(0, textarea.value.length);
-                const copied = document.execCommand('copy');
-                if (copied) return true;
-            } finally {
-                textarea.remove();
-            }
-        } catch {
-            // Fall through to the async clipboard path.
-        }
-
-        try {
-            if (navigator.clipboard?.writeText) {
-                await navigator.clipboard.writeText(normalized);
-                return true;
-            }
-        } catch {
-            // Fall through to false.
-        }
-        return false;
-    }
+    const appendMessageActions = createMessageActions(state);
 
     function buildTextSignature(text) {
         const value = String(text || '');
@@ -151,10 +114,12 @@ export function createChatUi(deps) {
                 type: attachment.type,
                 size: attachment.size,
             })),
+            imageInput: message.attachments?.length ? isImageInputEnabled() : undefined,
             streaming: Boolean(message.streaming),
             ui: Number.isInteger(messageIndex) && messageIndex >= 0
                 ? {
                     editing: state.editingMessageIndex === messageIndex,
+                    actions: getMessageActions(state.messages, messageIndex),
                     actionFeedback,
                 }
                 : undefined,
@@ -315,8 +280,9 @@ export function createChatUi(deps) {
             bubble.dataset.messageIndex = String(messageIndex);
         }
         const assistantContentText = String(message.content || '').trim();
-        const canShowAssistantActions = message.role === 'assistant' && !!assistantContentText;
-        const isEditing = canShowAssistantActions && state.editingMessageIndex === messageIndex;
+        const canShowActions = getMessageActions(state.messages, messageIndex).length > 0;
+        const isEditing = canShowActions && state.editingMessageIndex === messageIndex;
+        bubble.classList.toggle('is-editing', isEditing);
 
         const metaRow = document.createElement('div');
         metaRow.className = 'xb-assistant-meta-row';
@@ -327,47 +293,6 @@ export function createChatUi(deps) {
             ? '你'
             : `小白助手${message.streaming ? ' · 正在生成' : ''}${Array.isArray(message.thoughts) && message.thoughts.length ? ` · 含 ${message.thoughts.length} 段思考` : ''}`;
         metaRow.appendChild(meta);
-
-        if (canShowAssistantActions) {
-            const actions = document.createElement('div');
-            actions.className = 'xb-assistant-message-actions';
-            const getActionDefinition = (action, label, title) => {
-                const feedbackKey = `${action}:${messageIndex}`;
-                const feedbackState = state.messageActionFeedback?.[feedbackKey] || '';
-                if (feedbackState === 'success') {
-                    return { action, label: '✓', title: '已复制' };
-                }
-                if (feedbackState === 'error') {
-                    return { action, label: '!', title: '复制失败' };
-                }
-                return { action, label, title };
-            };
-            const actionDefinitions = isEditing
-                ? [
-                    { action: 'save-edit', label: '✓', title: '保存这条消息的修改' },
-                    { action: 'cancel-edit', label: '✕', title: '取消本次修改' },
-                ]
-                : [
-                    getActionDefinition('copy', '⧉', '复制整条消息'),
-                    { action: 'edit', label: '✎', title: '编辑这条消息' },
-                    { action: 'reroll', label: '↻', title: '从这里重新生成后续回复' },
-                    { action: 'delete', label: '🗑', title: '删除这条消息' },
-                ];
-
-            actionDefinitions.forEach((item) => {
-                const button = document.createElement('button');
-                button.type = 'button';
-                button.className = 'xb-assistant-message-action';
-                button.dataset.messageAction = item.action;
-                button.dataset.messageIndex = String(messageIndex);
-                button.textContent = item.label;
-                button.title = item.title;
-                button.setAttribute('aria-label', item.title);
-                actions.appendChild(button);
-            });
-
-            metaRow.appendChild(actions);
-        }
 
         bubble.appendChild(metaRow);
 
@@ -385,8 +310,7 @@ export function createChatUi(deps) {
             const textarea = document.createElement('textarea');
             textarea.className = 'xb-assistant-message-editor';
             textarea.value = assistantContentText;
-            textarea.rows = Math.min(Math.max(assistantContentText.split('\n').length, 4), 14);
-            textarea.setAttribute('aria-label', '编辑助手消息');
+            textarea.setAttribute('aria-label', MESSAGE_ACTION_COPY.editor);
             editorWrap.appendChild(textarea);
             bubble.appendChild(editorWrap);
         } else if (bodyText) {
@@ -411,20 +335,25 @@ export function createChatUi(deps) {
             bubble.appendChild(gallery);
         }
 
+        if (canShowActions) {
+            appendMessageActions(bubble, message, messageIndex, isEditing);
+        }
+
         return bubble;
     }
 
-    function createMessageRenderUnit(message, messageIndex) {
+    function createMessageRenderUnit(message, messageIndex, deliveryBody) {
+        const display = deliveryBody === undefined ? message : { ...message, role: 'assistant', content: deliveryBody };
         const signature = JSON.stringify({
             type: 'message',
             messageIndex,
-            message: getRenderableMessageSignature(message, messageIndex),
+            message: getRenderableMessageSignature(display, messageIndex),
         });
         return {
             key: message,
             signature,
             build: () => {
-                const node = buildMessageBubble(message, messageIndex);
+                const node = buildMessageBubble(display, messageIndex);
                 node.dataset.renderSignature = signature;
                 return node;
             },
@@ -449,7 +378,18 @@ export function createChatUi(deps) {
         return { key: view, build: () => view.node, update: () => view.update(messages, running) };
     }
 
-    function collectRenderUnits(startIndex, endIndex) {
+    function createImageResultUnit(message, images) {
+        const current = new Map((state.localSources || []).flatMap(source => source.files || []).filter(file => file.kind === 'image').map(file => [file.blobId, file]));
+        images = images.map(file => current.has(file.blobId) ? { ...file, ...current.get(file.blobId) } : { ...file, unavailable: true });
+        const unit = { key: message, signature: JSON.stringify(images), build: () => {
+            const view = createImageResultGallery(images, { open: onLocalPathClick });
+            unit.dispose = view.dispose;
+            return view.node;
+        } };
+        return unit;
+    }
+
+    function collectMessageUnits(startIndex, endIndex) {
         const units = [];
         for (let start = startIndex; start < endIndex;) {
             let end = start + 1;
@@ -467,9 +407,15 @@ export function createChatUi(deps) {
                 if (index === firstTool) {
                     units.push(createProcessUnit(state.messages.slice(firstTool, processEnd),
                         !!state.isBusy && end === state.messages.length));
-                    index = processEnd - 1;
-                } else if (state.messages[index].role !== 'tool' && !state.messages[index].approvalRequest) {
-                    units.push(createMessageRenderUnit(state.messages[index], index));
+                }
+                const message = state.messages[index];
+                const images = messageImages(message);
+                if (images.length) units.push(createImageResultUnit(message, images));
+                const body = deliveredText(state.messages, index);
+                if (body !== undefined) {
+                    units.push(createMessageRenderUnit(message, index, body));
+                } else if ((index < firstTool || index >= processEnd) && message.role !== 'tool' && !message.approvalRequest) {
+                    units.push(createMessageRenderUnit(message, index));
                 }
             }
             start = end;
@@ -477,16 +423,48 @@ export function createChatUi(deps) {
         return units;
     }
 
-    function createHistoryGateRenderUnit(hiddenBefore = 0) {
+    function collectRenderUnits(start, end) {
+        const records = state.compactions || [];
+        if (!records.length && !state.compactionPending) return collectMessageUnits(start, end);
+        const units = [];
+        let epoch = start ? state.messages[start - 1].compactionEpoch || 0 : 0;
+        const emitUntil = limit => {
+            while (epoch < limit) {
+                const record = records[epoch];
+                // Imported old summaries have no recorded event to display.
+                if (isTimelineCompaction(record)) units.push(compactionRow(epoch, record));
+                epoch++;
+            }
+        };
+        for (let i = start; i < end;) {
+            const position = state.messages[i].compactionEpoch || 0;
+            emitUntil(position);
+            let next = i + 1;
+            while (next < end && (state.messages[next].compactionEpoch || 0) === position) next++;
+            units.push(...collectMessageUnits(i, next));
+            i = next;
+        }
+        emitUntil(records.length);
+        if (state.compactionPending) units.push(compactionRow(records.length, null));
+        return units;
+    }
+
+    function createHistoryGateRenderUnit(container, hiddenBefore) {
         const signature = `history-gate:${hiddenBefore}`;
         return {
             key: 'history-gate',
             signature,
             build: () => {
-                const gate = document.createElement('div');
+                const gate = document.createElement('button');
+                gate.type = 'button';
                 gate.className = 'xb-assistant-history-gate';
                 gate.dataset.renderSignature = signature;
                 gate.textContent = `较早记录 ${hiddenBefore} 轮`;
+                gate.addEventListener('click', () => {
+                    state.autoScroll = false;
+                    userScrollDirection = 0;
+                    revealOlderMessages(container);
+                });
                 return gate;
             },
         };
@@ -501,23 +479,26 @@ export function createChatUi(deps) {
             const node = reuse ? retained.node : unit.build();
             unit.update?.();
             if (container.children[index] !== node) container.insertBefore(node, container.children[index] || null);
-            return { key: unit.key, signature: unit.signature, node };
+            return { key: unit.key, signature: unit.signature, node, dispose: reuse ? retained.dispose : unit.dispose };
         });
         const nodes = new Set(nextUnits.map(unit => unit.node));
+        for (const old of previousUnits) if (!nodes.has(old.node)) old.dispose?.();
         for (const child of Array.from(container.children)) if (!nodes.has(child)) child.remove();
         return nextUnits;
     }
 
     function renderMessages(container) {
         if (!container) return;
+        const content = container.firstElementChild;
         container.classList.toggle('is-busy', !!state.isBusy);
-        if (!state.messages.length) {
+        if (!state.messages.length && !state.compactions?.some(isTimelineCompaction)) {
             if (renderCache.kind === 'empty') return;
-            container.replaceChildren();
+            for (const unit of renderCache.units || []) unit.dispose?.();
+            content.replaceChildren();
             const empty = document.createElement('div');
             empty.className = 'xb-assistant-empty';
-            empty.innerHTML = '<h2>你好！我是小白助手</h2><p>我是 SillyTavern 中 LittleWhiteBox（小白X）插件的内置技术支持助手。</p><p>我可以帮你做很多事情，比如：</p><ul><li><strong>解答问题与排查报错</strong>：解答关于 SillyTavern 或小白X插件的代码、设置、模块行为等问题，帮你排查报错。</li><li><strong>编写与创作辅助</strong>：辅助你写角色卡、写插件、写 STscript 脚本、整理设定或构思剧情。</li><li><strong>查询实例状态</strong>：我可以执行斜杠命令，帮你查询当前酒馆的 API、模型、角色状态等实时信息。</li><li><strong>查阅文档与源码</strong>：我可以读取酒馆和插件的前端源码及参考文档，为你提供准确的技术支持。</li></ul><p>另外，如果你希望我以特定的性格、语气和你交流，或者有特定的工作习惯要求，你可以随时告诉我，我可以将这些设定保存到我的专属身份设定文件中跨会话记住；当前最大上下文约 258k，并会在 228k 附近自动总结，尽量减少频繁压缩又保持长期记忆。</p><p>今天有什么我可以帮你的吗？</p>';
-            container.appendChild(empty);
+            empty.innerHTML = '<h2>你好！我是小白助手</h2><p>我是 SillyTavern 中 LittleWhiteBox（小白X）插件的内置技术支持助手。</p><p>我可以帮你做很多事情，比如：</p><ul><li><strong>解答问题与排查报错</strong>：解答关于 SillyTavern 或小白X插件的代码、设置、模块行为等问题，帮你排查报错。</li><li><strong>编写与创作辅助</strong>：辅助你写角色卡、写插件、写 STscript 脚本、整理设定或构思剧情。</li><li><strong>查询实例状态</strong>：我可以执行斜杠命令，帮你查询当前酒馆的 API、模型、角色状态等实时信息。</li><li><strong>查阅文档与源码</strong>：我可以读取酒馆和插件的前端源码及参考文档，为你提供准确的技术支持。</li></ul><p>另外，如果你希望我以特定的性格、语气和你交流，或者有特定的工作习惯要求，你可以随时告诉我，我可以将这些设定保存到我的专属身份设定文件中跨会话记住。</p><p>今天有什么我可以帮你的吗？</p>';
+            content.appendChild(empty);
             renderCache = {
                 kind: 'empty',
                 units: [],
@@ -529,7 +510,7 @@ export function createChatUi(deps) {
         const visibleUnitSpecs = collectRenderUnits(messageWindow.visibleStartIndex, messageWindow.visibleEndIndex);
         const unitSpecs = messageWindow.hiddenBefore
             ? [
-                createHistoryGateRenderUnit(messageWindow.hiddenBefore),
+                createHistoryGateRenderUnit(container, messageWindow.hiddenBefore),
                 ...visibleUnitSpecs,
             ]
             : visibleUnitSpecs;
@@ -542,17 +523,13 @@ export function createChatUi(deps) {
         }
 
         const previousScrollTop = container.scrollTop;
-        const nextUnits = applyRenderUnits(container, previousUnits, unitSpecs);
+        const nextUnits = applyRenderUnits(content, previousUnits, unitSpecs);
         renderCache = {
             kind: 'messages',
             units: nextUnits,
         };
 
-        if (state.autoScroll) {
-            container.scrollTop = container.scrollHeight;
-        } else {
-            container.scrollTop = previousScrollTop;
-        }
+        if (!state.autoScroll) container.scrollTop = previousScrollTop;
     }
 
     function revealOlderMessages(container) {
@@ -577,20 +554,111 @@ export function createChatUi(deps) {
         }
     }
 
-    function scrollChatToBottom(container) {
-        if (!container) return;
-        const apply = () => {
-            container.scrollTop = container.scrollHeight;
+    function atChatBottom(container) {
+        return container.scrollHeight - container.clientHeight - container.scrollTop <= 1;
+    }
+
+    function resumeChatFollowing() {
+        userScrollDirection = 0;
+        state.autoScroll = true;
+    }
+
+    function noteChatScrollInput(container, direction) {
+        userScrollDirection = direction;
+        // The compositor may already have moved the chat before the passive input event.
+        pauseIfChatMovedUp(container);
+        lastChatScrollTop = container.scrollTop;
+    }
+
+    function pauseIfChatMovedUp(container) {
+        if (userScrollDirection < 0 && container.scrollTop < lastChatScrollTop) state.autoScroll = false;
+    }
+
+    function bindChatScrollInput(container) {
+        let touch = null;
+        let scrollbarTop = null;
+        lastChatScrollTop = container.scrollTop;
+        container.addEventListener('wheel', event => {
+            if (!event.defaultPrevented && !event.ctrlKey && !event.shiftKey && Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+                noteChatScrollInput(container, Math.sign(event.deltaY));
+            }
+        }, { passive: true });
+        container.addEventListener('keydown', event => {
+            if (event.defaultPrevented || event.altKey || event.metaKey
+                || (event.ctrlKey && event.key !== 'Home' && event.key !== 'End')
+                || event.target.closest('input, textarea, select, [contenteditable]')
+                || (event.key === ' ' && event.target.closest('button, summary'))) return;
+            const direction = event.key === ' ' ? (event.shiftKey ? -1 : 1)
+                : ['ArrowUp', 'PageUp', 'Home'].includes(event.key) ? -1
+                    : ['ArrowDown', 'PageDown', 'End'].includes(event.key) ? 1 : 0;
+            if (direction) noteChatScrollInput(container, direction);
+        });
+        container.addEventListener('touchstart', event => {
+            touch = event.touches.length === 1 ? event.touches[0] : null;
+        }, { passive: true });
+        container.addEventListener('touchmove', event => {
+            const point = event.touches.length === 1 ? event.touches[0] : null;
+            if (!event.defaultPrevented && point && touch) {
+                const dy = touch.clientY - point.clientY;
+                if (Math.abs(dy) > Math.abs(touch.clientX - point.clientX)) noteChatScrollInput(container, Math.sign(dy));
+            }
+            touch = point;
+        }, { passive: true });
+        container.addEventListener('pointerdown', event => {
+            scrollbarTop = null;
+            if (event.button !== 0 || event.target !== container || container.offsetWidth <= container.clientWidth) return;
+            const gutter = container.getBoundingClientRect().left + container.clientLeft + container.clientWidth;
+            if (event.clientX >= gutter) scrollbarTop = container.scrollTop;
+        });
+        const trackScroll = () => {
+            if (scrollbarTop !== null && scrollbarTop !== container.scrollTop) {
+                userScrollDirection = Math.sign(container.scrollTop - scrollbarTop);
+                lastChatScrollTop = scrollbarTop;
+                scrollbarTop = container.scrollTop;
+            }
+            pauseIfChatMovedUp(container);
+            if (userScrollDirection > 0 && atChatBottom(container)) resumeChatFollowing();
+            else if (!state.autoScroll && userScrollDirection < 0 && revealOlderMessages(container)) {
+                userScrollDirection = 0;
+                if (scrollbarTop !== null) scrollbarTop = container.scrollTop;
+            }
+            lastChatScrollTop = container.scrollTop;
         };
-        apply();
-        requestAnimationFrame(() => {
-            apply();
-            requestAnimationFrame(apply);
+        container.addEventListener('scroll', event => {
+            if (event.target === container) trackScroll();
+            // A nested code pane consumed the input; later chat layout changes are unrelated.
+            else if (container.scrollTop === lastChatScrollTop) userScrollDirection = 0;
+        }, true);
+        container.addEventListener('pointerup', () => {
+            if (scrollbarTop !== null) trackScroll();
+            scrollbarTop = null;
+        });
+        container.addEventListener('pointercancel', () => { scrollbarTop = null; });
+        container.addEventListener('scrollend', () => {
+            userScrollDirection = 0;
+            scrollbarTop = null;
+        });
+    }
+
+    function followChatToBottom(container) {
+        if (!container || !state.autoScroll || bottomFollowPending) return;
+        bottomFollowPending = true;
+        // Finish the synchronous render (including the composer) before browser scroll events.
+        queueMicrotask(() => {
+            bottomFollowPending = false;
+            // A render can run after the browser moved the chat but before its scroll event.
+            pauseIfChatMovedUp(container);
+            if (state.autoScroll && container.isConnected) {
+                container.scrollTop = container.scrollHeight;
+                lastChatScrollTop = container.scrollTop;
+            }
         });
     }
 
     function scrollChatToTop(container) {
-        if (!container) return;
+        state.autoScroll = false;
+        userScrollDirection = -1;
+        if (revealOlderMessages(container)) userScrollDirection = 0;
         container.scrollTo({ top: 0, behavior: 'smooth' });
     }
 
@@ -641,11 +709,11 @@ export function createChatUi(deps) {
     return {
         renderMessages,
         renderApprovalPanel,
-        scrollChatToBottom,
+        followChatToBottom,
+        bindChatScrollInput,
+        resumeChatFollowing,
         scrollChatToTop,
-        revealOlderMessages,
         updateChatScrollButtonsVisibility,
         handleAssistantChatScroll,
-        copyText,
     };
 }

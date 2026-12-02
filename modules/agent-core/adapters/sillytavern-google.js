@@ -1,9 +1,11 @@
-import { requireResponseCompletion } from '../runtime/response-completion.js';
+import { createIdentifier } from '../../../shared/common/identifier.js';
+import { GOOGLE_SYNTHETIC_HISTORY_SIGNATURE, googleSignatureFromToolId } from '../../../shared/host-llm/google-tool-history.js';
+import { readResponseCompletion } from '../runtime/response-completion.js';
+import { buildSamplingParameters } from '../sampling.js';
 import {
     assertHostChatCompletionsClient,
     browserHostChatCompletionsClient,
     buildHostGoogleGeneratePayload,
-    HOST_CHAT_COMPLETIONS_SOURCE_MAKERSUITE,
 } from '../../../shared/host-llm/chat-completions/client.js';
 import {
     buildEffectiveReasoningConfig,
@@ -11,6 +13,8 @@ import {
 } from './request-inspection.js';
 import { resolveTaskReasoning } from '../reasoning-capabilities.js';
 import { isReasoningOutputVisible } from '../reasoning-config.js';
+import { stripToolProtocolMarker } from './tool-protocol-marker.js';
+import { prepareGoogleToolParameters } from './google-tool-schema.js';
 
 function cloneJson(value) {
     if (value === undefined) return undefined;
@@ -86,6 +90,16 @@ function buildMediaPartFromInlineData(inlineData = {}) {
     return null;
 }
 
+// Gemini requires a signature on the first call in a parallel batch.
+function signHostToolBatch(calls) {
+    if (calls?.length && !calls[0].signature) calls[0].signature = GOOGLE_SYNTHETIC_HISTORY_SIGNATURE;
+}
+
+function openAiGoogleSignature(call) {
+    const google = call.extra_content?.google;
+    return google?.thought_signature || google?.thoughtSignature || googleSignatureFromToolId(call.id);
+}
+
 function buildHostGoogleMessageFromContent(content = {}, index = 0) {
     const normalized = normalizeContent(content);
     if (!normalized.parts.length) return null;
@@ -132,6 +146,7 @@ function buildHostGoogleMessageFromContent(content = {}, index = 0) {
     });
 
     if (toolCalls.length) {
+        signHostToolBatch(toolCalls);
         hostMessage.content.push({
             type: 'tool_calls',
             tool_calls: toolCalls,
@@ -145,7 +160,7 @@ function buildHostGoogleMessageFromContent(content = {}, index = 0) {
 }
 
 function buildHostGoogleMessages(task = {}) {
-    const sourceMessages = Array.isArray(task.messages) ? task.messages : [];
+    const sourceMessages = stripToolProtocolMarker(Array.isArray(task.messages) ? task.messages : []);
     const messages = [];
     sourceMessages.forEach((message) => {
         if (!message || typeof message !== 'object') return;
@@ -159,6 +174,17 @@ function buildHostGoogleMessages(task = {}) {
         }
         const cloned = cloneJson(message) || {};
         delete cloned.providerPayload;
+        if (cloned.role === 'assistant' && cloned.tool_calls?.length) {
+            const savedCalls = message.providerPayload?.openaiCompatibleMessage?.tool_calls;
+            const signedBatch = savedCalls?.some(openAiGoogleSignature) ? savedCalls : [];
+            for (const call of cloned.tool_calls) {
+                const original = signedBatch.find(saved => saved.id === call.id);
+                if (original) call.function = cloneJson(original.function);
+                const signature = openAiGoogleSignature(original || call);
+                if (signature && !call.signature) call.signature = signature;
+            }
+            signHostToolBatch(cloned.tool_calls);
+        }
         messages.push(cloned);
     });
     const systemPrompt = typeof task.systemPrompt === 'string' ? task.systemPrompt : '';
@@ -192,8 +218,8 @@ function extractFunctionCalls(content = {}) {
     return (content.parts || [])
         .map((part) => part?.functionCall || null)
         .filter((item) => item?.name)
-        .map((item, index) => ({
-            id: item.id || `st-google-tool-${index + 1}`,
+        .map((item) => ({
+            id: item.id,
             name: item.name,
             arguments: JSON.stringify(item.args || {}),
         }));
@@ -241,7 +267,7 @@ function emitStreamProgress(task, payload) {
     });
 }
 
-function createGoogleStreamAccumulator(task, effectiveReasoning, config = {}, provider = 'sillytavern-google') {
+function createGoogleStreamAccumulator(task, effectiveReasoning, config = {}) {
     let text = '';
     let toolCalls = [];
     let thoughts = [];
@@ -254,8 +280,12 @@ function createGoogleStreamAccumulator(task, effectiveReasoning, config = {}, pr
             model = event.model || event.modelVersion || model;
             finishReason = event?.candidates?.[0]?.finishReason || finishReason;
             const content = getEventContent(event);
-            if (content.parts.length) {
-                parts.push(...(cloneJson(content.parts) || []));
+            // Assign once on the cloned native parts so tool results and replay share the same IDs.
+            for (const part of content.parts) {
+                if (part?.functionCall?.name && !part.functionCall.id) {
+                    part.functionCall.id = `st-google-tool-${createIdentifier()}`;
+                }
+                parts.push(part);
             }
             text = mergeStreamText(text, extractVisibleText(content));
             toolCalls = mergeToolCalls(toolCalls, extractFunctionCalls(content));
@@ -274,23 +304,14 @@ function createGoogleStreamAccumulator(task, effectiveReasoning, config = {}, pr
                 role: 'model',
                 parts: parts.length ? parts : (text ? [{ text }] : []),
             });
-            if (!finishReason) {
-                console.warn('[SillyTavernGoogle] 流式回應未含 finishReason，事件與累積內容如下', {
-                    provider,
-                    model,
-                    text,
-                    partsCount: parts.length,
-                    toolCallsCount: toolCalls.length,
-                    thoughtsCount: thoughts.length,
-                });
-            }
             return {
                 text,
                 toolCalls,
+                toolCallsAreNative: true,
                 thoughts,
-                finishReason: requireResponseCompletion('google', finishReason, false, text),
+                ...readResponseCompletion('google', finishReason),
                 model,
-                provider,
+                provider: 'sillytavern-google',
                 providerPayload: buildProviderPayload(content),
             };
         },
@@ -298,9 +319,6 @@ function createGoogleStreamAccumulator(task, effectiveReasoning, config = {}, pr
 }
 
 export class SillyTavernGoogleAdapter {
-    provider = 'sillytavern-google';
-    source = HOST_CHAT_COMPLETIONS_SOURCE_MAKERSUITE;
-
     constructor(config, hostClient = browserHostChatCompletionsClient) {
         this.config = config;
         this.hostClient = assertHostChatCompletionsClient(hostClient);
@@ -312,13 +330,22 @@ export class SillyTavernGoogleAdapter {
 
     buildPayload(
         task,
-        effectiveReasoning = resolveTaskReasoning(this.provider, this.config, task.reasoning),
+        effectiveReasoning = resolveTaskReasoning('sillytavern-google', this.config, task.reasoning),
     ) {
         const reasoning = effectiveReasoning;
         // SillyTavern's JSON wrapper omits stop reasons; SSE preserves the provider's terminal evidence.
         const stream = true;
         const messages = this.buildMessages(task);
-        const payload = buildHostGoogleGeneratePayload(this.config, task, messages, stream, this.source);
+        const payload = buildHostGoogleGeneratePayload(this.config, task, messages, stream);
+        // SillyTavern forwards each tool.function as a Google function declaration;
+        // parametersJsonSchema keeps the complete JSON Schema.
+        if (payload.tools) {
+            payload.tools = payload.tools.map(tool => {
+                if (tool.type !== 'function') return tool;
+                const { parameters, ...declaration } = tool.function;
+                return { ...tool, function: { ...declaration, ...(parameters ? { parametersJsonSchema: prepareGoogleToolParameters(parameters) } : {}) } };
+            });
+        }
         if (reasoning.mode === 'on') {
             payload.reasoning_effort = reasoning.effort;
             payload.include_reasoning = isReasoningOutputVisible(reasoning);
@@ -329,12 +356,14 @@ export class SillyTavernGoogleAdapter {
             payload.reasoning_effort = 'auto';
             payload.include_reasoning = isReasoningOutputVisible(reasoning);
         }
+        const samplingParams = buildSamplingParameters('sillytavern-google', this.config.sampling);
+        Object.assign(payload, samplingParams);
         return payload;
     }
 
     async inspectRequest(task, options = {}) {
         const effectiveReasoning = options.effectiveReasoning
-            || resolveTaskReasoning(this.provider, this.config, task.reasoning);
+            || resolveTaskReasoning('sillytavern-google', this.config, task.reasoning);
         const payload = options.payload || this.buildPayload(task, effectiveReasoning);
         const request = await this.hostClient.buildHostChatCompletionGenerateRequest(
             payload,
@@ -346,7 +375,7 @@ export class SillyTavernGoogleAdapter {
     buildRequestInspection(
         request,
         task = {},
-        effectiveReasoning = resolveTaskReasoning(this.provider, this.config, task.reasoning),
+        effectiveReasoning = resolveTaskReasoning('sillytavern-google', this.config, task.reasoning),
     ) {
         const controlFields = {
             ...(Object.hasOwn(request?.body || {}, 'reasoning_effort')
@@ -357,7 +386,7 @@ export class SillyTavernGoogleAdapter {
                 : {}),
         };
         return {
-            provider: this.provider,
+            provider: 'sillytavern-google',
             model: this.config.model,
             transport: 'sillytavern-chat-completions',
             request: redactRequestSecrets(request),
@@ -371,7 +400,7 @@ export class SillyTavernGoogleAdapter {
 
     async chat(task) {
         const effectiveReasoning = resolveTaskReasoning(
-            this.provider,
+            'sillytavern-google',
             this.config,
             task.reasoning,
         );
@@ -382,7 +411,7 @@ export class SillyTavernGoogleAdapter {
         };
 
         try {
-            const accumulator = createGoogleStreamAccumulator(task, effectiveReasoning, this.config, this.provider);
+            const accumulator = createGoogleStreamAccumulator(task, effectiveReasoning, this.config);
             await this.hostClient.streamHostChatCompletion(payload, event => accumulator.accept(event), { signal: task.signal, onRequest });
             return { ...accumulator.result(), requestInspection };
         } catch (error) {

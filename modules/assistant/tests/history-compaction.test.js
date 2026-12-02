@@ -1,287 +1,150 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
-
-import { SUMMARY_SYSTEM_PROMPT } from '../app-src/prompts/system-prompt.js';
-import { createContextStatsController } from '../app-src/runtime/context-stats.js';
+import test from 'node:test';
 import { createHistoryCompactionController } from '../app-src/runtime/history-compaction.js';
-import { setHostChatCompletionsRequestHeadersProvider } from '../../../shared/host-llm/chat-completions/client.js';
-import { createAssistantRuntime } from '../app-src/runtime.js';
+import { currentHistorySummary } from '../app-src/state/compaction-history.js';
+import { selectCompactionRange } from '../app-src/runtime/compaction-range.js';
+import { buildProviderMessagesFromHistory } from '../../agent-core/runtime/protocol.js';
 import { estimateConversationTokens } from '../../agent-core/runtime/context-tokens.js';
+import { readResponseCompletion } from '../../agent-core/runtime/response-completion.js';
+import { settleAssistantRunFailure } from '../app-src/runtime/run-failure.js';
+import { summaryResult, summarySource } from './helpers/summary.js';
+import { resolveCompactionProviderConfig } from '../app-src/runtime/compaction-provider.js';
 
-test('assistant estimates track the current replayed reasoning and tool definitions', () => {
-    const state = { historySummary: '', contextStats: {} };
-    const config = { provider: 'openai-compatible', model: 'deepseek-chat', reasoning: { mode: 'on' } };
-    const tools = [{ type: 'function', function: { name: 'Read', parameters: {} } }];
-    const preserved = { role: 'assistant', content: '', reasoning_content: 'thinking '.repeat(1000) };
-    const messages = [{ role: 'assistant', content: '', providerPayload: { openaiCompatibleMessage: preserved } },
-        { role: 'user', content: 'next' }];
-    const controller = createContextStatsController({ state, MAX_CONTEXT_TOKENS: 258000,
-        getToolDefinitions: () => tools, getActiveProviderConfig: () => config });
-    const initial = controller.updateContextStats(messages);
-    assert.equal(initial, estimateConversationTokens({ messages, tools, providerConfig: config }));
-    assert.equal(state.contextStats.source, 'estimated');
-    preserved.reasoning_content += 'more reasoning '.repeat(1000);
-    assert.ok(controller.updateContextStats(messages) > initial);
-    config.reasoning.mode = 'off';
-    const withoutReasoning = controller.updateContextStats(messages);
-    assert.ok(withoutReasoning < initial);
-    preserved.reasoning_content += 'not replayed';
-    assert.equal(controller.updateContextStats(messages), withoutReasoning);
-    tools.push({ type: 'function', function: { name: 'Search', parameters: { query: { type: 'string' } } } });
-    assert.ok(controller.updateContextStats(messages) > withoutReasoning);
-    assert.equal(controller.updateContextStats(messages, []),
-        estimateConversationTokens({ messages, tools: [], providerConfig: config }));
+// Contracts: preserve the user's instruction and complete newest groups within budget
+// (lost work / invalid provider requests); use one visible operation even for chunked summaries.
+const message = (role, content) => ({ role, content });
+const batch = id => [{ role: 'assistant', toolCalls: [{ id, name: 'Write', arguments: '{}' }] }, { role: 'tool', toolCallId: id, content: 'ok' }];
+test('keep the three fitting batches and never round up to take a large fourth batch', () => {
+    const user = message('user', '开始写我的卡');
+    const older = message('user', 'Previous');
+    const big = batch('large');
+    const recent = ['a', 'b', 'c'].flatMap(batch);
+    const messages = [older, user, ...big, ...recent];
+    for (const cost of [100, 800]) {
+        const { archived, retained } = selectCompactionRange(messages, [1, 900, cost - 1, 1, 20, 10, 20, 10, 30, 10], 1000);
+        assert.deepEqual(archived, [older, ...big]);
+        assert.deepEqual(retained, [user, ...recent]);
+    }
+    const latest = selectCompactionRange([older, user, ...big], [1, 900, 1, 799], 1000);
+    assert.deepEqual(latest.retained, [user]);
+    assert.deepEqual(latest.archived, [older, ...big]);
 });
 
-test('replayed historical reasoning alone triggers local compaction and cancellation leaves history untouched', async () => {
-    const state = { messages: [
-        { role: 'user', content: 'old' },
-        { role: 'assistant', content: 'answer', providerPayload: { openaiCompatibleMessage: {
-            role: 'assistant', content: 'answer', reasoning_content: 'r'.repeat(800000),
-        } } },
-        { role: 'user', content: 'next' },
-    ], historySummary: '', archivedTurnCount: 0, contextStats: {} };
-    const config = { provider: 'openai-compatible', model: 'deepseek-chat', reasoning: { mode: 'on' } };
-    const tools = [{ type: 'function', function: { name: 'Read', parameters: {} } }];
-    const meter = createContextStatsController({ state, MAX_CONTEXT_TOKENS: 258000, TOOL_DEFINITIONS: tools,
-        getActiveProviderConfig: () => config });
-    assert.ok(estimateConversationTokens({ messages: state.messages, tools }) < 228000);
-    assert.ok(meter.updateContextStats(state.messages) > 228000);
-    const controller = createHistoryCompactionController({ state, ...meter,
-        render() {}, persistSession() {}, showToast() {}, getActiveProviderConfig: () => config,
-        buildTextWithAttachmentSummary: text => text, trimForSummary: text => text,
-        SUMMARY_SYSTEM_PROMPT, DEFAULT_PRESERVED_TURNS: 1, MIN_PRESERVED_TURNS: 1,
-        SUMMARY_TRIGGER_TOKENS: 228000,
-        toProviderMessages: messages => [{ role: 'system', content: state.historySummary }, ...messages],
-    });
-    let summaries = 0;
-    const adapter = { chat: async () => { summaries++; return { text: 'summary' }; } };
-    const originalMessages = structuredClone(state.messages);
-    await assert.rejects(controller.ensureContextBudget(adapter, AbortSignal.abort()), { name: 'AbortError' });
-    assert.deepEqual(state.messages, originalMessages);
-    assert.equal(state.historySummary, '');
-    assert.equal(summaries, 0);
-    const result = await controller.ensureContextBudget(adapter);
-    assert.equal(summaries, 1);
-    assert.equal(state.historySummary, 'summary');
-    assert.deepEqual(state.messages, [{ role: 'user', content: 'next' }]);
-    assert.ok(state.contextStats.usedTokens < 228000);
-    assert.equal(state.contextStats.source, 'estimated');
-    assert.ok(result.every(m => !m.providerPayload));
-});
-
-test('assistant tool continuations never request Host counting and restart native sessions after local compaction', async t => {
-    let headerRequests = 0;
-    setHostChatCompletionsRequestHeadersProvider(() => { headerRequests++; return {}; });
-    t.after(() => setHostChatCompletionsRequestHeadersProvider(null));
-    for (const mode of ['stateless', 'session', 'oversize-tool', 'compact-session']) { await t.test(mode, async t => {
-        const state = { messages: [{ role: 'user', content: '开始任务' }], historySummary: '', archivedTurnCount: 0 };
-        if (mode === 'compact-session') state.messages.unshift(
-            { role: 'user', content: '旧任务' }, { role: 'assistant', content: 'r'.repeat(500000) });
-        const toolText = mode === 'oversize-tool' ? 'r'.repeat(900000)
-            : mode === 'compact-session' ? 'r'.repeat(350000) : '工具结果';
-        const requests = [], pending = new Map();
-        const run = { id: 'test', controller: new AbortController(), toolRequestIds: new Set() };
-        state.activeRun = run;
-        const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 403 }));
-        const runtime = createAssistantRuntime({ state, pendingToolCalls: pending, pendingApprovals: new Map(),
-            render() {}, persistSession() {}, showToast() {}, createRequestId: () => 'tool-request',
-            post(type, payload) { if (type === 'xb-assistant:tool-call') pending.get(payload.requestId).resolve({ ok: true, text: toolText }); },
-            safeJsonParse: JSON.parse, describeError: String, isAbortError: e => e?.name === 'AbortError',
-            formatToolResultDisplay: message => ({ details: message.content }),
-            buildTextWithAttachmentSummary: text => text, buildUserContentParts: message => message.content,
-            normalizeAttachments: value => value || [], normalizeThoughtBlocks: value => value || [],
-            getActiveProviderConfig: () => ({ provider: 'google', model: 'gemini-test' }),
-            SYSTEM_PROMPT: '规则', SUMMARY_SYSTEM_PROMPT: '总结', HISTORY_SUMMARY_PREFIX: '记忆',
-            MAX_CONTEXT_TOKENS: 258000, SUMMARY_TRIGGER_TOKENS: 228000,
-            DEFAULT_PRESERVED_TURNS: 1, MIN_PRESERVED_TURNS: 1, MAX_TOOL_ROUNDS: 4, REQUEST_TIMEOUT_MS: 1000,
-            TOOL_DEFINITIONS: [], TOOL_NAMES: { READ: 'Read' },
-            createAdapter: () => ({ supportsSessionToolLoop: mode !== 'stateless', async chat(request) {
-                if (request.toolChoice === 'none') return { text: '历史摘要' };
-                requests.push(request);
-                return requests.length === 1 ? { text: '', toolCalls: [{ id: 'read', name: 'Read', arguments: '{}' }] } : { text: '完成' };
-            } }),
-        });
-        await runtime.runAssistantLoop(run);
-        assert.equal(requests.length, 2);
-        assert.equal(fetch.mock.callCount(), 0);
-        assert.equal(headerRequests, 0);
-        assert.equal(state.messages.at(-1).content, '完成');
-        assert.equal(state.contextStats.source, 'estimated');
-        if (mode === 'session' || mode === 'oversize-tool') assert.equal(requests[1].toolResponses.length, 1);
-        else {
-            assert.equal(requests[1].toolResponses, undefined);
-            assert.ok(Array.isArray(requests[1].messages));
-            assert.ok(requests[1].messages.some(m => m.role === 'tool'));
-        }
-        if (mode === 'compact-session') {
-            assert.ok(state.historySummary);
-            assert.ok(!requests[1].messages.some(m => m.content === '旧任务'));
-            assert.ok(state.contextStats.usedTokens < 228000);
-        }
-    }); }
-});
-
-test('history compaction source includes full archived tool details', async () => {
-    const longToolDetail = [
-        '12 export const fragileConfig = true;',
-        '13 export function boot() {}',
-        'x'.repeat(1200),
-        '1401 exactTechnicalMarkerAfterOldTinyLimit();',
-    ].join('\n');
-    const state = {
-        messages: [
-            { role: 'user', content: '检查这个配置为什么失效。' },
-            {
-                role: 'assistant',
-                content: '',
-                toolCalls: [{
-                    name: 'Read',
-                    arguments: '{"filePath":"modules/demo.js"}',
-                }],
-            },
-            {
-                role: 'tool',
-                toolName: 'Read',
-                content: '{}',
-            },
-            { role: 'assistant', content: '结论是 fragileConfig 没有被导出。' },
-            { role: 'user', content: '继续。' },
-        ],
-        archivedTurnCount: 0,
-        historySummary: '旧结论：modules/old.js 里有 pending 状态。',
-        contextStats: { usedTokens: 999 },
-        progressLabel: '',
-        uiMessageWindowLimit: 100,
-    };
-    let summarySource = '';
-    let summaryRequest = null;
-    const toasts = [];
+function harness(respond, options = {}) {
+    const state = { messages: [{ ...message('user', 'historical '.repeat(2000)), handoff: 'card handoff fixture' }, ...batch('old-call'), message('assistant', 'previous task finished'),
+        message('user', '开始写我的卡'), ...batch('latest')],
+        compactions: [{ summary: 'original memory' }], contextStats: {} };
+    const requests = [], stages = [];
+    let saves = 0;
+    const providerConfig = { provider: 'openai-compatible', maxTokens: 200 };
     const controller = createHistoryCompactionController({
-        state,
-        render() {},
-        persistSession() {},
-        showToast(message) {
-            toasts.push(message);
-        },
-        getActiveProviderConfig() {
-            return {
-                temperature: 0.7,
-                maxTokens: 12000,
-                reasoning: { mode: 'on', effort: 'high', output: 'hide' },
-            };
-        },
-        formatToolResultDisplay(message) {
-            assert.equal(message.toolName, 'Read');
-            return {
-                summary: '已读取文件：modules/demo.js',
-                details: longToolDetail,
-            };
-        },
-        buildTextWithAttachmentSummary(text) {
-            return text;
-        },
-        trimForSummary(text, limit = 1800) {
-            const normalized = String(text || '').replace(/\s+/g, ' ').trim();
-            if (normalized.length <= limit) return normalized;
-            return `${normalized.slice(0, limit)}…`;
-        },
-        SUMMARY_SYSTEM_PROMPT,
-        DEFAULT_PRESERVED_TURNS: 1,
-        MIN_PRESERVED_TURNS: 1,
-        SUMMARY_TRIGGER_TOKENS: 1,
-        buildContextMeterLabel() {
-            return '999 tokens';
-        },
-        updateContextStats() {
-            state.contextStats.usedTokens = 999;
-        },
-        toProviderMessages(messages) {
-            return messages;
-        },
+        state, render() { stages.push(state.compactionPending); }, persistSession() { saves++; },
+        getActiveProviderConfig: () => providerConfig, formatToolResultDisplay: () => ({}),
+        buildTextWithAttachmentSummary: text => text,
+        compactionThreshold: () => 3000, requestInputLimit: () => 4000,
+        toProviderMessages: (messages, { historySummary = currentHistorySummary(state) } = {}) => [message('system', historySummary), ...buildProviderMessagesFromHistory(messages)],
+        updateContextStats(messages) { state.contextStats = { usedTokens: estimateConversationTokens({ messages, providerConfig }) }; },
+        ...options,
     });
+    const adapter = { chat: async request => { requests.push(request); return respond(request, requests.length); } };
+    return { state, requests, stages, run: (signal, options) => controller.ensureContextBudget(adapter, signal, options), saves: () => saves };
+}
 
-    await controller.ensureContextBudget({
-        async chat(request) {
-            summaryRequest = request;
-            summarySource = request.messages[0].content;
-            return { text: '压缩后的摘要' };
+test('manual compression takes one logistics snapshot per run; an unavailable logistics API never bills main', async () => {
+    let resolutions = 0, chunks = 0;
+    const cheap = { provider: 'openai-compatible', model: 'Cheap', maxTokens: 1000, temperature: 0.65,
+        reasoning: { mode: 'off' }, sampling: { topP: { enabled: true, value: 0.8 } } };
+    const config = { currentPresetName: 'main', presets: { main: { model: 'Main' } }, logisticsConfig: cheap, compactionApi: 'logistics' };
+    const options = {
+        getCompactionProviderConfig() { resolutions++; return resolveCompactionProviderConfig(config); },
+        createAdapter(selected) {
+            assert.equal(selected.model, 'Cheap');
+            assert.deepEqual(selected.sampling, cheap.sampling);
+            return { async chat(request) {
+                chunks++; config.logisticsConfig = null;
+                assert.equal(request.temperature, 0.65);
+                assert.equal(request.reasoning.mode, 'off');
+                return summaryResult('supplied by Cheap');
+            } };
         },
-    }, new AbortController().signal);
-
-    assert.equal(summaryRequest?.maxTokens, 12000);
-    assert.deepEqual(summaryRequest?.reasoning, { mode: 'inherit', output: 'hide' });
-    assert.match(summarySource, /已有历史摘要（当前记忆底稿/);
-    assert.match(summarySource, /modules\/old\.js/);
-    assert.match(summarySource, /工具输出详情:\n12 export const fragileConfig = true/);
-    assert.match(summarySource, /exactTechnicalMarkerAfterOldTinyLimit/);
-    assert.equal(state.uiMessageWindowLimit, 5);
-
-    state.messages = [
-        { role: 'user', content: '这段摘要调用会失败。' },
-        { role: 'assistant', content: '需要保留的本地降级内容。' },
-        { role: 'user', content: '继续当前任务。' },
-    ];
-    state.archivedTurnCount = 0;
-    state.contextStats.usedTokens = 999;
-    await controller.ensureContextBudget({
-        async chat() {
-            throw new Error('summary request failed');
-        },
-    }, new AbortController().signal);
-
-    assert.equal(toasts.includes('历史摘要生成失败，已使用本地降级摘要。'), true);
-    assert.match(state.historySummary, /压缩后的摘要/);
-    assert.match(state.historySummary, /需要保留的本地降级内容/);
+    };
+    const h = harness(assert.fail, options);
+    await h.run(new AbortController().signal, { manual: true });
+    assert.ok(chunks > 1);
+    assert.equal(resolutions, 1);
+    assert.equal(currentHistorySummary(h.state), 'supplied by Cheap');
+    for (const logisticsConfig of [null, cheap]) {
+        config.logisticsConfig = logisticsConfig;
+        const broken = harness(assert.fail, { ...options, createAdapter: () => ({ async chat() { throw new Error('unavailable'); } }) });
+        const original = structuredClone(broken.state.messages);
+        await assert.rejects(broken.run(new AbortController().signal, { manual: true }), /后勤 API/);
+        assert.deepEqual(broken.state.messages, original);
+        assert.equal(currentHistorySummary(broken.state), 'original memory');
+    }
+    assert.equal(resolveCompactionProviderConfig({ ...config, compactionApi: 'main' }), null);
 });
 
-test('history compaction propagates cancellation without mutating archived history', async () => {
-    const originalMessages = [
-        { role: 'user', content: '需要归档的第一轮。' },
-        { role: 'assistant', content: '第一轮答复。' },
-        { role: 'user', content: '需要归档的第二轮。' },
-        { role: 'assistant', content: '第二轮答复。' },
-        { role: 'user', content: '保留当前轮。' },
-    ];
-    const state = {
-        messages: structuredClone(originalMessages),
-        archivedTurnCount: 0,
-        historySummary: '取消前的摘要',
-        contextStats: { usedTokens: 999 },
-        progressLabel: '',
-        uiMessageWindowLimit: 100,
-    };
-    const toasts = [];
-    let persistCount = 0;
-    const controller = createHistoryCompactionController({
-        state,
-        render() {},
-        persistSession() { persistCount += 1; },
-        showToast(message) { toasts.push(message); },
-        getActiveProviderConfig() { return { maxTokens: 12000 }; },
-        formatToolResultDisplay() { return {}; },
-        buildTextWithAttachmentSummary(text) { return text; },
-        trimForSummary(text, limit = 1800) { return String(text || '').slice(0, limit); },
-        SUMMARY_SYSTEM_PROMPT,
-        DEFAULT_PRESERVED_TURNS: 1,
-        MIN_PRESERVED_TURNS: 1,
-        SUMMARY_TRIGGER_TOKENS: 1,
-        buildContextMeterLabel() { return '999 tokens'; },
-        updateContextStats() { state.contextStats.usedTokens = 999; },
-        toProviderMessages(messages) { return messages; },
+// Manual action contracts (paid requests / lost conversation): below the threshold,
+// archive only older turns; no older turn means no request; failure leaves history intact.
+test('manual compaction works below threshold and preserves the latest user and complete tool group', async () => {
+    const h = harness(() => summaryResult('memory'));
+    h.state.messages[0].content = 'earlier '.repeat(100);
+    const latest = structuredClone(h.state.messages.slice(4));
+    await h.run(new AbortController().signal);
+    assert.equal(h.requests.length, 0);
+    await h.run(new AbortController().signal, { manual: true });
+    assert.equal(h.requests.length, 1);
+    assert.deepEqual(h.state.messages, latest);
+    await h.run(new AbortController().signal, { manual: true });
+    assert.equal(h.requests.length, 1);
+});
+
+for (const cancel of [false, true]) test(`manual compaction keeps history on ${cancel ? 'cancellation' : 'failure'}`, async () => {
+    const abort = new AbortController();
+    const h = harness(() => { if (cancel) abort.abort(); throw new Error('fixture failure'); });
+    h.state.messages[0].content = 'earlier '.repeat(100);
+    const original = structuredClone(h.state.messages);
+    await assert.rejects(h.run(abort.signal, { manual: true }));
+    assert.deepEqual(h.state.messages, original);
+    assert.equal(currentHistorySummary(h.state), 'original memory');
+    assert.equal(h.saves(), 0);
+});
+
+for (const reason of ['stop', 'tool_calls', undefined]) {
+    test(`one checkpoint for all chunks after ${reason || 'missing completion'}; next call continues with original user and tool pair`, async () => {
+        const h = harness((_, n) => ({ ...readResponseCompletion('openai', reason), ...summaryResult('merged memory ' + n) }));
+        const messages = await h.run(new AbortController().signal);
+        const record = h.state.compactions.at(-1);
+        assert.ok(record.after < record.before);
+        assert.equal(record.summary, 'merged memory ' + h.requests.length);
+        assert.deepEqual(h.stages, [true, false]);
+        assert.equal(h.saves(), 1);
+        assert.ok(h.requests.length > 1);
+        assert.ok(summarySource(h.requests[0]).includes('original memory'));
+        assert.ok(h.requests.some(request => summarySource(request).includes('previous task finished')));
+        // The page handoff stored with an archived user message must survive into the summary.
+        assert.ok(h.requests.some(request => summarySource(request).includes('card handoff fixture')));
+        for (let i = 1; i < h.requests.length; i++) assert.ok(summarySource(h.requests[i]).includes('merged memory ' + i));
+        assert.deepEqual(messages.map(m => m.role), ['system', 'user', 'assistant', 'tool']);
+        assert.equal(messages[1].content, '开始写我的卡');
+        assert.equal(messages[3].tool_call_id, 'latest');
+        const count = h.requests.length;
+        await h.run(new AbortController().signal);
+        assert.equal(h.requests.length, count);
     });
-    const abortError = new DOMException('The operation was aborted.', 'AbortError');
+}
 
-    await assert.rejects(
-        controller.ensureContextBudget({
-            async chat() { throw abortError; },
-        }, new AbortController().signal),
-        error => error === abortError,
-    );
-
-    assert.equal(state.historySummary, '取消前的摘要');
-    assert.equal(state.archivedTurnCount, 0);
-    assert.deepEqual(state.messages, originalMessages);
-    assert.equal(persistCount, 0);
-    assert.deepEqual(toasts, []);
+test('failure settlement retains completed tool evidence and persists silent interruption', () => {
+    const group = [{ role: 'assistant', content: 'reading', toolCalls: [{ id: 'a', name: 'Read', arguments: '{}' }] },
+        { role: 'tool', toolCallId: 'a', content: 'observed' }];
+    const messages = [{ role: 'user', content: 'earlier' }, { role: 'assistant', content: 'answered' },
+        { role: 'user', content: 'current' }, ...structuredClone(group),
+        { role: 'assistant', content: 'partial', streaming: true }];
+    let saved;
+    settleAssistantRunFailure({ messages, notice: '', pushMessage() { assert.fail('No notice requested'); },
+        persistSession() { saved = structuredClone(messages); } });
+    assert.deepEqual(saved.slice(3, 5), group);
+    assert.equal(saved[1].error, undefined);
+    assert.equal(saved.at(-1).error, true);
+    assert.equal(saved.at(-1).streaming, false);
 });

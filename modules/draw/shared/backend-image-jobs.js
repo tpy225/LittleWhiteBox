@@ -1,3 +1,5 @@
+import { SERVER_PLUGIN_VERSION } from '../../../shared/server-plugin/identity.js';
+import { SERVER_PLUGIN_COPY } from '../../../shared/server-plugin/copy.js';
 const JOBS_ENDPOINT = '/api/plugins/littlewhitebox-server/v1/jobs';
 const STATUS_ENDPOINT = '/api/plugins/littlewhitebox-server/status';
 const DEFAULT_REQUEST_TIMEOUT = 15_000;
@@ -5,6 +7,9 @@ const DEFAULT_MAX_CONSECUTIVE_RETRIES = 6;
 const DEFAULT_MAX_RETRY_DELAY = 10_000;
 
 export const IMAGE_BATCH_JOBS_CAPABILITY = 'image-batch-jobs-v1';
+export const DRAW_WORK_CANCELLATION_CAPABILITY = 'draw-work-cancellation-v1';
+export const REQUIRED_IMAGE_JOBS_PLUGIN_VERSION = SERVER_PLUGIN_VERSION;
+export const IMAGE_JOBS_UNAVAILABLE_MESSAGE = `小白X后台任务不可用。${SERVER_PLUGIN_COPY.install}`;
 
 const forcedDetachSignals = new WeakSet();
 

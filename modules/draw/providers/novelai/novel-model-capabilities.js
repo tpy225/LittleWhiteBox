@@ -1,6 +1,6 @@
 export const NOVEL_MODEL_IDS = Object.freeze({
     V5_FULL: 'nai-diffusion-5-full',
-    // 2026-10-08 上线的 V5 Full Medium Effort：蒸馏模型，独立 model id，
+    // V5 Full Medium Effort：蒸馏模型，独立 model id，
     // 协议与 V5 Full 一致，但步数锁定 14、采样器锁定 Euler Ancestral。
     V5_FULL_MEDIUM: 'nai-diffusion-5-full-medium',
     V5_CURATED: 'nai-diffusion-5-curated',
@@ -11,7 +11,9 @@ export const NOVEL_PROMPT_GUIDES = Object.freeze({
     V5: 'v5',
 });
 
-export const NOVEL_V5_MAX_CHARACTERS = 22;
+// Product limit shared by the planner, settings and image request validation.
+// This size was verified with the drawing schema on Gemini native tools.
+export const NOVEL_V5_MAX_CHARACTERS = 10;
 
 const LEGACY_CAPABILITY = Object.freeze({
     family: 'legacy',
@@ -46,6 +48,14 @@ export function getNovelModelCapability(model) {
 
 export function isNovelV5Model(model) {
     return getNovelModelCapability(model).family === 'v5';
+}
+
+export function isNovelV45Model(model) {
+    return model === 'nai-diffusion-4-5-full' || model === 'nai-diffusion-4-5-curated';
+}
+
+export function supportsNovelCharacterReference(model) {
+    return isNovelV45Model(model) || isNovelV5Model(model);
 }
 
 export function getNovelModelCapabilitiesForUi() {

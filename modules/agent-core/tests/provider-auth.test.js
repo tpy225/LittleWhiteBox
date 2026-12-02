@@ -14,8 +14,7 @@ const messages = [{ role: 'user', content: 'ping' }];
 
 const browserBuild = await build({ entryPoints: ['modules/agent-core/provider-config.js'],
     bundle: true, write: false, platform: 'browser', format: 'esm', logLevel: 'silent' });
-// Trusted first-party module compiled in memory to exercise the browser SDK exports.
-// eslint-disable-next-line no-unsanitized/method
+// eslint-disable-next-line no-unsanitized/method -- Trusted first-party module compiled in memory to exercise the browser SDK exports.
 const browserCore = await import(`data:text/javascript;base64,${Buffer.from(browserBuild.outputFiles[0].text).toString('base64')}`);
 
 // Exact SSE shapes are external provider protocols, not snapshots of implementation.
@@ -52,7 +51,7 @@ function wireResponse(provider, tool, streaming) {
 
 async function mockProvider(t, provider, { streaming = false, status = 200, requireModelListBearer = false } = {}) {
     const requests = [];
-    const server = createServer(async (request, response) => {
+    const server = createServer((request, response) => { const respond = async () => {
         let raw = '';
         for await (const chunk of request) raw += chunk;
         requests.push({ url: request.url, headers: request.headers, body: raw ? JSON.parse(raw) : null });
@@ -67,7 +66,7 @@ async function mockProvider(t, provider, { streaming = false, status = 200, requ
             response.writeHead(200, { 'Content-Type': streaming ? 'text/event-stream' : 'application/json' });
             response.end(wireResponse(provider, requests.length === 1, streaming));
         }
-    });
+    }; respond().catch(error => response.destroy(error)); });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
     return { baseUrl: `http://127.0.0.1:${server.address().port}`, requests };
@@ -99,6 +98,7 @@ test('direct Agent requests preserve explicit auth through real SDK requests and
         'Accept: review-fake-ambient-accept',
         'Content-Type: application/x-www-form-urlencoded',
     ].join('\n');
+    env.ANTHROPIC_CUSTOM_HEADERS = `${env.OPENAI_CUSTOM_HEADERS}\nanthropic-version: ambient-version`;
     const previous = new Map(Object.keys(env).map(key => [key, process.env[key]]));
     Object.assign(process.env, env);
     t.after(() => { for (const [key, value] of previous) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } });
@@ -125,6 +125,10 @@ test('direct Agent requests preserve explicit auth through real SDK requests and
                         const key = apiKey?.trim() || '';
                         for (const request of service.requests) {
                             assertAuth(request.headers, provider, key);
+                            if (provider === 'anthropic') {
+                                assert.equal(request.headers['content-type'], 'application/json');
+                                assert.equal(request.headers['anthropic-version'], '2023-06-01');
+                            }
                             if (provider.startsWith('openai-')) {
                                 assert.equal(request.headers['content-type'], 'application/json');
                                 assert.equal(request.headers.accept, 'application/json');
@@ -148,9 +152,9 @@ test('model listing allows no key and never retries authentication failures as a
                 const service = await mockProvider(t, provider);
                 assert.deepEqual(await pullModelsForProvider({ provider, apiKey, baseUrl: service.baseUrl }), ['test-model']);
                 assert.equal(service.requests.length, 1);
-                assertAuth(service.requests[0].headers, provider, apiKey.trim());
+                assertAuth(service.requests[0].headers, 'openai-compatible', apiKey.trim());
                 const query = new URL(service.requests[0].url, service.baseUrl).searchParams;
-                assert.equal(query.get('key'), provider === 'google' && apiKey ? apiKey.trim() : null);
+                assert.equal(query.get('key'), null);
             });
         }
         for (const status of [401, 403]) {
@@ -189,7 +193,7 @@ test('Claude model listing sends only the selected auth header without guessing 
                     assert.deepEqual(await pullModelsForProvider({ provider, baseUrl, apiKey, modelListAuth }, { signal: controller.signal }), ['test-model']);
                     assert.equal(requests.length, before + 1);
                     const request = requests.at(-1);
-                    assertAuth(request.headers, modelListAuth === 'bearer' ? 'openai-compatible' : 'anthropic', apiKey?.trim() || '');
+                    assertAuth(request.headers, modelListAuth === 'x-api-key' ? 'anthropic' : 'openai-compatible', apiKey?.trim() || '');
                     assert.equal(new URL(request.url).search, '');
                     assert.equal(request.signal, controller.signal);
                 }
@@ -213,11 +217,13 @@ test('Claude model listing does not retry 401 or 403 with another auth shape', a
     }
 });
 
-test('Claude model listing reaches Bearer-only relays with the configured key in either channel', async t => {
+// Acceptance (401/protocol failure): a fresh default must reach Bearer-only
+// relays immediately, without asking the user to change authentication.
+test('Claude model listing defaults reach Bearer-only relays with the configured key in either channel', async t => {
     for (const provider of ['anthropic', 'sillytavern-claude']) {
         const service = await mockProvider(t, 'anthropic', { requireModelListBearer: true });
         assert.deepEqual(await pullModelsForProvider({ provider, baseUrl: service.baseUrl,
-            apiKey: ' test-key ', modelListAuth: 'bearer' }), ['test-model']);
+            apiKey: ' test-key ' }), ['test-model']);
         assert.equal(service.requests.length, 1);
         assertAuth(service.requests[0].headers, 'openai-compatible', 'test-key');
     }

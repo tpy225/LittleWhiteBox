@@ -485,7 +485,6 @@ export function createEbookAgentRunner(deps = {}) {
         safeJsonParse,
         isAbortError,
         TOOL_NAMES: EBOOK_TOOL_NAMES,
-        maxRounds: 16,
     });
 
     async function runDelegate(args = {}, parentRun = {}) {
@@ -916,7 +915,7 @@ export function createEbookAgentRunner(deps = {}) {
             state.activeController = null;
             state.toolTrace = [];
             state.liveToolTurn = null;
-            await refreshBooksAndFiles().catch(() => {});
+            await refreshBooksAndFiles().catch((caughtError) => { console.warn({ source: import.meta.url, operation: "runAgent" }, caughtError); });
             render();
         }
     }

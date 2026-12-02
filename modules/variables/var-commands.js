@@ -7,6 +7,7 @@ import { getContext } from "../../../../../extensions.js";
 import { getLocalVariable, setLocalVariable } from "../../../../../variables.js";
 import { createModuleEvents, event_types } from "../../core/event-manager.js";
 import jsYaml from "../../libs/js-yaml.mjs";
+import { tryParseJson } from '../../shared/common/json-candidate.js';
 import {
     lwbSplitPathWithBrackets,
     lwbSplitPathAndValue,
@@ -18,6 +19,8 @@ import {
     deepClone,
 } from "../../core/variable-path.js";
 
+import { ownsVariable, readOwnedVariable } from './state3/runtime/variables.js';
+
 const MODULE_ID = 'varCommands';
 const TAG_RE_XBGETVAR = /\{\{xbgetvar::([^}]+)\}\}/gi;
 const TAG_RE_XBGETVAR_YAML = /\{\{xbgetvar_yaml::([^}]+)\}\}/gi;
@@ -25,6 +28,19 @@ const TAG_RE_XBGETVAR_YAML_IDX = /\{\{xbgetvar_yaml_idx::([^}]+)\}\}/gi;
 
 let events = null;
 let initialized = false;
+let readProjection;
+
+/** A request-local read view; native variables and stored chat data are untouched. */
+export function exposeVariableReads(values, roots) {
+    const previous = readProjection, own = { values, roots: new Set(roots) };
+    readProjection = own;
+    return () => { if (readProjection === own) readProjection = previous; };
+}
+
+/** A projected root may be absent in the staged state; it must not fall back to saved data. */
+export function projectedVariableRead(root) {
+    return readProjection?.roots.has(root) ? { value: readProjection.values[root] } : undefined;
+}
 
 function getMsgKey(msg) {
     return (typeof msg?.mes === 'string') ? 'mes'
@@ -36,12 +52,14 @@ export function parseValueForSet(value) {
         const t = String(value ?? '').trim();
 
         if (t.startsWith('{') || t.startsWith('[')) {
-            try { return JSON.parse(t); } catch {}
+            const candidate = tryParseJson(t);
+            if (candidate.ok) return candidate.value;
         }
 
         const looksLikeJson = (t[0] === '{' || t[0] === '[') && /[:\],}]/.test(t);
         if (looksLikeJson && !t.includes('"') && t.includes("'")) {
-            try { return JSON.parse(t.replace(/'/g, '"')); } catch {}
+            const candidate = tryParseJson(t.replace(/'/g, '"'));
+            if (candidate.ok) return candidate.value;
         }
 
         if (t === 'true' || t === 'false' || t === 'null') {
@@ -123,13 +141,17 @@ export function lwbResolveVarPath(path) {
         if (!segs.length) return '';
 
         const rootName = String(segs[0]);
-        const rootRaw = getLocalVariable(rootName);
+        const metadata = getContext().chatMetadata;
+        const projected = projectedVariableRead(rootName);
+        const typed = Boolean(projected) || ownsVariable(metadata, rootName);
+        const rootRaw = projected ? projected.value
+            : typed ? readOwnedVariable(metadata, rootName) : getLocalVariable(rootName);
 
         if (segs.length === 1) {
             return valueToString(rootRaw);
         }
 
-        const obj = maybeParseObject(rootRaw);
+        const obj = typed ? rootRaw !== null && typeof rootRaw === 'object' ? rootRaw : undefined : maybeParseObject(rootRaw);
         if (!obj) return '';
 
         let cur = obj;
@@ -222,25 +244,27 @@ function formatYamlWithIndex(obj, indent) {
                     lines.push(`${pad}- {}  # [${idx}]`);
                 } else {
                     const firstKey = keys[0];
+                    const firstKeyFormatted = formatScalar(firstKey);
                     const firstVal = item[firstKey];
                     const firstFormatted = formatValue(firstVal, indent + 2);
 
                     if (typeof firstVal === 'object' && firstVal !== null) {
-                        lines.push(`${pad}- ${firstKey}:  # [${idx}]`);
+                        lines.push(`${pad}- ${firstKeyFormatted}:  # [${idx}]`);
                         lines.push(firstFormatted);
                     } else {
-                        lines.push(`${pad}- ${firstKey}: ${firstFormatted}  # [${idx}]`);
+                        lines.push(`${pad}- ${firstKeyFormatted}: ${firstFormatted}  # [${idx}]`);
                     }
 
                     for (let i = 1; i < keys.length; i++) {
                         const k = keys[i];
+                        const keyFormatted = formatScalar(k);
                         const v = item[k];
                         const vFormatted = formatValue(v, indent + 2);
                         if (typeof v === 'object' && v !== null) {
-                            lines.push(`${pad}  ${k}:`);
+                            lines.push(`${pad}  ${keyFormatted}:`);
                             lines.push(vFormatted);
                         } else {
-                            lines.push(`${pad}  ${k}: ${vFormatted}`);
+                            lines.push(`${pad}  ${keyFormatted}: ${vFormatted}`);
                         }
                     }
                 }
@@ -259,12 +283,13 @@ function formatYamlWithIndex(obj, indent) {
 
         const lines = [];
         for (const [key, val] of Object.entries(obj)) {
+            const keyFormatted = formatScalar(key);
             const vFormatted = formatValue(val, indent + 1);
             if (typeof val === 'object' && val !== null) {
-                lines.push(`${pad}${key}:`);
+                lines.push(`${pad}${keyFormatted}:`);
                 lines.push(vFormatted);
             } else {
-                lines.push(`${pad}${key}: ${vFormatted}`);
+                lines.push(`${pad}${keyFormatted}: ${vFormatted}`);
             }
         }
         return lines.join('\n');
@@ -280,23 +305,13 @@ function formatValue(val, indent) {
 }
 
 function formatScalar(v) {
-    if (v === null) return 'null';
-    if (v === undefined) return '';
-    if (typeof v === 'boolean') return String(v);
-    if (typeof v === 'number') return String(v);
-    if (typeof v === 'string') {
-        const needsQuote =
-            v === '' ||
-            /^\s|\s$/.test(v) ||                       // 首尾空格
-            /[:[]\]{}&*!|>'"%@`#,]/.test(v) ||         // YAML 易歧义字符
-            /^(?:true|false|null)$/i.test(v) ||        // YAML 关键字
-            /^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(v);     // 纯数字字符串
-        if (needsQuote) {
-            return `"${v.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-        }
-        return v;
-    }
-    return String(v);
+    // Keep each scalar on one physical line so array index comments stay outside
+    // the value. The YAML dumper owns escaping and ambiguous string quoting.
+    return jsYaml.dump(v, {
+        flowLevel: 0,
+        lineWidth: -1,
+        quotingType: '"',
+    }).trimEnd();
 }
 
 export function replaceXbGetVarInChat(chat) {
@@ -317,7 +332,7 @@ export function replaceXbGetVarInChat(chat) {
             result = hasYaml ? replaceXbGetVarYamlInString(result) : result;
             result = hasYamlIdx ? replaceXbGetVarYamlIdxInString(result) : result;
             msg[key] = result;
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "replaceXbGetVarInChat" }, caughtError); }
     }
 }
 
@@ -342,7 +357,7 @@ export function applyXbGetVarForMessage(messageId, writeback = true) {
         if (writeback && out !== old) {
             msg[key] = out;
         }
-    } catch {}
+    } catch (caughtError) { console.warn({ source: import.meta.url, operation: "applyXbGetVarForMessage" }, caughtError); }
 }
 
 export function parseDirectivesTokenList(tokens) {
@@ -582,7 +597,7 @@ export function lwbAssignVarPath(path, value) {
                         globalThis.LWB_Guard.save?.();
                     }
                 }
-            } catch {}
+            } catch (caughtError) { console.warn({ source: import.meta.url, operation: "lwbAssignVarPath" }, caughtError); }
         }
 
         const absPath = normalizePath(path);
@@ -595,7 +610,7 @@ export function lwbAssignVarPath(path, value) {
                 guardOk = !!g?.allow;
                 if ('value' in g) guardVal = g.value;
             }
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "lwbAssignVarPath" }, caughtError); }
 
         if (!guardOk) return '';
 
@@ -673,7 +688,7 @@ export function lwbDeleteVarPath(path) {
                     const g = globalThis.LWB_Guard.validate('delNode', absPath);
                     if (!g?.allow) return '';
                 }
-            } catch {}
+            } catch (caughtError) { console.warn({ source: import.meta.url, operation: "lwbDeleteVarPath" }, caughtError); }
 
             setLocalVariable(rootName, '');
             return '';
@@ -697,7 +712,7 @@ export function lwbDeleteVarPath(path) {
                 const g = globalThis.LWB_Guard.validate('delNode', absPath);
                 if (!g?.allow) return '';
             }
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "lwbDeleteVarPath" }, caughtError); }
 
         const lastKey = subSegs[subSegs.length - 1];
         if (Array.isArray(cur)) {
@@ -710,7 +725,7 @@ export function lwbDeleteVarPath(path) {
                 }
             }
         } else {
-            try { delete cur[lastKey]; } catch {}
+            try { delete cur[lastKey]; } catch (caughtError) { console.warn({ source: import.meta.url, operation: "lwbDeleteVarPath" }, caughtError); }
         }
 
         setLocalVariable(rootName, safeJSONStringify(obj));
@@ -742,7 +757,7 @@ export function lwbPushVarPath(path, value) {
                     const g = globalThis.LWB_Guard.validate('push', absPath, vParsed);
                     if (!g?.allow) return '';
                 }
-            } catch {}
+            } catch (caughtError) { console.warn({ source: import.meta.url, operation: "lwbPushVarPath" }, caughtError); }
 
             const rootRaw = getLocalVariable(rootName);
             let arr;
@@ -775,7 +790,7 @@ export function lwbPushVarPath(path, value) {
                 const g = globalThis.LWB_Guard.validate('push', absPath, vParsed);
                 if (!g?.allow) return '';
             }
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "lwbPushVarPath" }, caughtError); }
 
         arr.push(vParsed);
         parent[lastKey] = arr;
@@ -829,7 +844,7 @@ export function lwbRemoveArrayItemByValue(path, valuesToRemove) {
                     const g = globalThis.LWB_Guard.validate('delNode', absIndexPath);
                     if (!g?.allow) continue;
                 }
-            } catch {}
+            } catch (caughtError) { console.warn({ source: import.meta.url, operation: "lwbRemoveArrayItemByValue" }, caughtError); }
 
             if (idx >= 0 && idx < cur.length) {
                 cur.splice(idx, 1);
@@ -879,7 +894,7 @@ function registerXbGetVarSlashCommand() {
                 }
             },
         }));
-    } catch {}
+    } catch (caughtError) { console.warn({ source: import.meta.url, operation: "registerXbGetVarSlashCommand" }, caughtError); }
 }
 
 function registerXbSetVarSlashCommand() {
@@ -1015,7 +1030,7 @@ function registerXbSetVarSlashCommand() {
                                 toSet = safeJSONStringify(expanded) || rest;
                             }
                         }
-                    } catch {}
+                    } catch (caughtError) { console.warn({ source: import.meta.url, operation: "callback" }, caughtError); }
 
                     lwbAssignVarPath(realPath, toSet);
                     return '';
@@ -1024,7 +1039,7 @@ function registerXbSetVarSlashCommand() {
                 }
             },
         }));
-    } catch {}
+    } catch (caughtError) { console.warn({ source: import.meta.url, operation: "registerXbSetVarSlashCommand" }, caughtError); }
 }
 
 function registerXbAddVarSlashCommand() {
@@ -1087,7 +1102,7 @@ function registerXbAddVarSlashCommand() {
                 }
             },
         }));
-    } catch {}
+    } catch (caughtError) { console.warn({ source: import.meta.url, operation: "registerXbAddVarSlashCommand" }, caughtError); }
 }
 
 function registerXbDelVarSlashCommand() {
@@ -1126,7 +1141,7 @@ function registerXbDelVarSlashCommand() {
                 }
             },
         }));
-    } catch {}
+    } catch (caughtError) { console.warn({ source: import.meta.url, operation: "registerXbDelVarSlashCommand" }, caughtError); }
 }
 
 function registerXbPushVarSlashCommand() {
@@ -1187,7 +1202,7 @@ function registerXbPushVarSlashCommand() {
                 }
             },
         }));
-    } catch {}
+    } catch (caughtError) { console.warn({ source: import.meta.url, operation: "registerXbPushVarSlashCommand" }, caughtError); }
 }
 
 function onMessageRendered(data) {
@@ -1201,7 +1216,7 @@ function onMessageRendered(data) {
         if (typeof id === 'number') {
             applyXbGetVarForMessage(id, true);
         }
-    } catch {}
+    } catch (caughtError) { console.warn({ source: import.meta.url, operation: "onMessageRendered" }, caughtError); }
 }
 
 export function initVarCommands() {

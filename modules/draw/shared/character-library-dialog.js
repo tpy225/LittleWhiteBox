@@ -10,13 +10,14 @@ import {
     UNGROUPED_NAME,
     planCharacterImport,
 } from './character-library.js';
+import { CHARACTER_LOCK_COPY as LOCK_COPY } from './character-lock-copy.js';
 
 const SAME_ID_POLICIES = Object.freeze([
     { value: 'replace', label: '用最新文件替换（并移入目标分组）', hint: '文件里的内容覆盖本地同 id 角色，并移入目标分组。' },
     { value: 'keep-both', label: '保留两者', hint: '导入的角色使用新 id 并加“副本”后缀，本地角色不变。' },
     { value: 'skip', label: '跳过', hint: '不导入这些角色，本地保持不变。' },
 ]);
-const AUTO_POLICY_HINT = '替换，保留本地的启用状态、分组和位置。';
+const AUTO_POLICY_HINT = '替换，保留本地的启用状态（角色、服装 / 动态标签条目、分组开关）、分组和位置。';
 const FILE_NAME_FALLBACK = '导入的角色';
 const EXPORT_NAME_MAX_CHARS = 64;
 
@@ -34,7 +35,6 @@ export function buildCharacterExportFileName({ scope = 'all', groupName = '' } =
     if (scope === 'all') return 'character-tags.json';
     if (scope === 'selection') return 'character-tags-selection.json';
     const safe = Array.from(String(groupName ?? '')
-        // eslint-disable-next-line no-control-regex
         .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '')
         .trim())
         .slice(0, EXPORT_NAME_MAX_CHARS)
@@ -80,13 +80,13 @@ function describeWarning(warning) {
  * 打开导入对话框。
  * @param {object} params
  * @param {Document} params.document 宿主页面 document（所有 DOM 操作都经由它）
- * @param {object|function} params.library 当前角色库，或返回当前角色库的函数（每次重算预览时读取，避免对话框打开期间库已变化）
+ * @param {object|Function} params.library 当前角色库，或返回当前角色库的函数（每次重算预览时读取，避免对话框打开期间库已变化）
  * @param {object} params.parsed parseCharacterImport 的返回值
  * @param {string} params.fileName 文件名（仅用于展示与默认分组名）
- * @param {function} params.onConfirm 点击“导入”时以 { plan, options } 调用；抛错则对话框保持打开并显示错误
- * @param {function} [params.onClose] 对话框关闭（含取消、Esc、导入完成）时调用
- * @param {function} [params.makeId] 透传给 planCharacterImport（测试用）
- * @returns {{ element: Element, close: function, getPlan: function }}
+ * @param {Function} params.onConfirm 点击“导入”时以 { plan, options } 调用；抛错则对话框保持打开并显示错误
+ * @param {Function} [params.onClose] 对话框关闭（含取消、Esc、导入完成）时调用
+ * @param {Function} [params.makeId] 透传给 planCharacterImport（测试用）
+ * @returns {{ element: Element, close: Function, getPlan: Function }}
  */
 export function openCharacterImportDialog({ document, library, parsed, fileName = '', onConfirm, onClose, makeId } = {}) {
     if (!document?.body) throw new TypeError('缺少 document');
@@ -102,6 +102,8 @@ export function openCharacterImportDialog({ document, library, parsed, fileName 
         newGroupName: defaultGroupNameFromFileName(fileName),
         policy: 'replace',
         importNewAsDisabled: false,
+        overwriteSameName: false,
+        replaceLocked: false,
         plan: null,
         error: '',
         closed: false,
@@ -206,6 +208,27 @@ export function openCharacterImportDialog({ document, library, parsed, fileName 
     disabledField.appendChild(create(document, 'p', { className: 'lwb-cid-hint', text: '已有角色的替换不受影响。' }));
     body.appendChild(disabledField);
 
+    // 同名覆盖与锁保护是独立选项；同名覆盖不能隐式解除锁保护。
+    const overwriteSameNameField = create(document, 'div', { className: 'lwb-cid-field' });
+    const overwriteSameNameBox = create(document, 'input', { attrs: { type: 'checkbox', 'data-role': 'overwrite-same-name' } });
+    overwriteSameNameBox.checked = state.overwriteSameName;
+    overwriteSameNameField.appendChild(create(document, 'label', { className: 'lwb-cid-choice' }, [
+        overwriteSameNameBox,
+        create(document, 'span', { text: '同名角色直接覆盖' }),
+    ]));
+    overwriteSameNameField.appendChild(create(document, 'p', { className: 'lwb-cid-hint', text: '遇到同名角色时直接覆盖（保留本地 ID），不追加为重复角色。' }));
+    body.appendChild(overwriteSameNameField);
+
+    const lockedField = create(document, 'div', { className: 'lwb-cid-field' });
+    const lockedBox = create(document, 'input', { attrs: { type: 'checkbox', 'data-role': 'replace-locked' } });
+    lockedBox.checked = state.replaceLocked;
+    lockedField.appendChild(create(document, 'label', { className: 'lwb-cid-choice' }, [
+        lockedBox,
+        create(document, 'span', { text: LOCK_COPY.replaceLockedLabel }),
+    ]));
+    lockedField.appendChild(create(document, 'p', { className: 'lwb-cid-hint', text: LOCK_COPY.replaceLockedHint }));
+    body.appendChild(lockedField);
+
     // 预览
     const preview = create(document, 'div', { className: 'lwb-cid-preview', attrs: { 'data-role': 'preview', 'aria-live': 'polite' } });
     const errorBox = create(document, 'p', { className: 'lwb-cid-alert', attrs: { role: 'alert', 'data-role': 'error' } });
@@ -233,6 +256,8 @@ export function openCharacterImportDialog({ document, library, parsed, fileName 
         newGroupName: state.newGroupName,
         sameIdPolicy: state.policy,
         importNewAsDisabled: state.importNewAsDisabled,
+        overwriteSameName: state.overwriteSameName,
+        replaceLocked: state.replaceLocked,
     });
 
     const computePlan = () => {
@@ -294,6 +319,7 @@ export function openCharacterImportDialog({ document, library, parsed, fileName 
         addChip('added', `新增 ${summary.added}`);
         addChip('replaced', `替换 ${summary.replaced}`);
         addChip('skipped', `跳过 ${summary.skipped}`);
+        if (summary.lockedSkipped) addChip('lockedSkipped', LOCK_COPY.lockedSkippedSummary(summary.lockedSkipped));
         if (summary.keptBoth) addChip('keptBoth', `保留两者 ${summary.keptBoth}`);
         if (summary.groupsCreated) addChip('groupsCreated', `新建分组 ${summary.groupsCreated}`);
         setShown(chips, true);
@@ -317,7 +343,9 @@ export function openCharacterImportDialog({ document, library, parsed, fileName 
         // 没有任何会写入的内容时不允许点“导入”
         const changes = summary.added + summary.replaced + summary.keptBoth;
         if (changes === 0) {
-            errorBox.textContent = '没有可导入的角色（全部被跳过或文件为空）';
+            errorBox.textContent = summary.lockedSkipped
+                ? LOCK_COPY.nothingImportableLocked
+                : '没有可导入的角色（全部被跳过或文件为空）';
             setShown(errorBox, true);
         }
         confirmBtn.disabled = changes === 0;
@@ -347,6 +375,15 @@ export function openCharacterImportDialog({ document, library, parsed, fileName 
     });
     disabledBox.addEventListener('change', () => {
         state.importNewAsDisabled = Boolean(disabledBox.checked);
+        refresh();
+    });
+    overwriteSameNameBox.addEventListener('change', () => {
+        state.overwriteSameName = Boolean(overwriteSameNameBox.checked);
+        refresh();
+    });
+
+    lockedBox.addEventListener('change', () => {
+        state.replaceLocked = Boolean(lockedBox.checked);
         refresh();
     });
 
@@ -383,24 +420,18 @@ export function openCharacterImportDialog({ document, library, parsed, fileName 
         state.closed = true;
         document.removeEventListener('keydown', onKeydown, true);
         overlay.parentNode?.removeChild(overlay);
-        try { previousFocus?.focus?.(); } catch { /* 原焦点元素已不在文档中时忽略 */ }
+        try { previousFocus?.focus?.(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "close" }, caughtError); }
         onClose?.();
     }
 
     cancelBtn.addEventListener('click', close);
     confirmBtn.addEventListener('click', () => {
         if (confirmBtn.disabled) return;
-        // 以点击瞬间的库重算一次，保证采用的结果与最新本地数据一致
-        const result = computePlan();
-        if (!result.plan) {
-            state.error = result.error;
-            errorBox.textContent = result.error;
-            setShown(errorBox, true);
-            confirmBtn.disabled = true;
-            return;
-        }
+        // 点击时重算并同步预览；若角色刚被上锁而不再有可写入项，不能以旧预览提交。
+        refresh();
+        if (confirmBtn.disabled) return;
         try {
-            onConfirm?.({ plan: result.plan, options: result.options });
+            onConfirm?.({ plan: state.plan, options: buildOptions() });
         } catch (error) {
             errorBox.textContent = String(error?.message || '导入失败');
             setShown(errorBox, true);
@@ -415,7 +446,7 @@ export function openCharacterImportDialog({ document, library, parsed, fileName 
     document.body.appendChild(overlay);
     document.addEventListener('keydown', onKeydown, true);
     refresh();
-    try { radios.auto.focus(); } catch { /* 不可聚焦环境（如无头 DOM）忽略 */ }
+    try { radios.auto.focus(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "openCharacterImportDialog" }, caughtError); }
 
     return {
         element: overlay,
@@ -452,12 +483,12 @@ export function describeExportScopes(library, selectedIds = []) {
  * 默认范围：有已选角色时为“当前已选”，否则“全部”。取消、Esc、点遮罩都不会导出。
  * @param {object} params
  * @param {Document} params.document 宿主页面 document
- * @param {object|function} params.library 当前角色库，或返回它的函数（打开时读取）
- * @param {string[]|function} [params.selectedIds] 当前已选的角色 id，或返回它们的函数（打开时读取）
- * @param {function} params.onConfirm 点击“导出”时以 { scope, groupId, groupName, ids, count, request } 调用；
+ * @param {object|Function} params.library 当前角色库，或返回它的函数（打开时读取）
+ * @param {string[]|Function} [params.selectedIds] 当前已选的角色 id，或返回它们的函数（打开时读取）
+ * @param {Function} params.onConfirm 点击“导出”时以 { scope, groupId, groupName, ids, count, request } 调用；
  *        request 可直接传给 exportCharacters；抛错则对话框保持打开并显示错误
- * @param {function} [params.onClose] 对话框关闭（含取消、Esc、点遮罩、导出完成）时调用
- * @returns {{ element: Element, close: function, getChoice: function }}
+ * @param {Function} [params.onClose] 对话框关闭（含取消、Esc、点遮罩、导出完成）时调用
+ * @returns {{ element: Element, close: Function, getChoice: Function }}
  */
 export function openCharacterExportDialog({ document, library, selectedIds, onConfirm, onClose } = {}) {
     if (!document?.body) throw new TypeError('缺少 document');
@@ -620,7 +651,7 @@ export function openCharacterExportDialog({ document, library, selectedIds, onCo
         state.closed = true;
         document.removeEventListener('keydown', onKeydown, true);
         overlay.parentNode?.removeChild(overlay);
-        try { previousFocus?.focus?.(); } catch { /* 原焦点元素已不在文档中时忽略 */ }
+        try { previousFocus?.focus?.(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "close" }, caughtError); }
         onClose?.();
     }
 
@@ -645,7 +676,7 @@ export function openCharacterExportDialog({ document, library, selectedIds, onCo
     document.body.appendChild(overlay);
     document.addEventListener('keydown', onKeydown, true);
     refresh();
-    try { (radios[state.mode] || cancelBtn).focus(); } catch { /* 不可聚焦环境（如无头 DOM）忽略 */ }
+    try { (radios[state.mode] || cancelBtn).focus(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "openCharacterExportDialog" }, caughtError); }
 
     return {
         element: overlay,

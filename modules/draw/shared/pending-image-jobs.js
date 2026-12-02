@@ -3,6 +3,7 @@ import {
     trackPageJobLease,
     untrackPageJobLease,
 } from './page-farewell.js';
+import { DRAW_SLOT_COPY } from './image-record.js';
 
 // 后台生图任务的交付日志。
 //
@@ -95,6 +96,27 @@ export class PendingImageJobConflictError extends Error {
     }
 }
 
+export class PendingImageSlotBusyError extends Error {
+    constructor(slotId) {
+        super(DRAW_SLOT_COPY.slotBusy);
+        this.code = 'PENDING_IMAGE_SLOT_BUSY';
+        this.slotId = slotId;
+    }
+}
+
+export function isPendingImageJobItem(item) {
+    return !item.discarded && !item.deliveryCommitted;
+}
+
+export function isPendingDrawRunSubmission(record, { owner, messageId, messageDate = null, swipeIndex }) {
+    if (!record?.submission || record.submission.owner !== owner
+        || record.delivery.swipeIndex !== swipeIndex
+        || record.state !== PendingJobState.ADOPTING && !record.items.some(isPendingImageJobItem)) return false;
+    return messageDate !== null && record.submission.messageDate !== null
+        ? record.submission.messageDate === messageDate
+        : record.delivery.messageId === String(messageId);
+}
+
 let dbOpening = null;
 
 function openPendingJobsDB() {
@@ -165,14 +187,20 @@ function normalizeItem(source) {
         index,
         slotId,
         imgId,
+        ...(source.placement ? { placement: structuredClone(source.placement) } : {}),
         ...(source.discarded === true ? { discarded: true } : {}),
+        ...(source.deliveryCommitted === true ? { deliveryCommitted: true } : {}),
         previewMetadata: {
+            presetId: String(metadata.presetId || metadata.providerMetadata?.presetId || ''),
             tags: normalizeText(metadata.tags),
             title: normalizeText(metadata.title),
             positive: normalizeText(metadata.positive),
             characterPrompts: metadata.characterPrompts ?? null,
+            continuityChars: Array.isArray(metadata.continuityChars) ? structuredClone(metadata.continuityChars) : null,
             negativePrompt: metadata.negativePrompt ?? null,
+            postPrompt: metadata.postPrompt ?? null,
             vibeNames: normalizeText(metadata.vibeNames),
+            orientation: metadata.orientation ?? null,
             providerMetadata,
         },
     };
@@ -244,8 +272,9 @@ export function normalizePendingImageJob(source) {
     const leaseId = normalizeText(source?.leaseId).trim();
     if (!jobId || !provider || !leaseId) return null;
     const items = (Array.isArray(source?.items) ? source.items : []).map(normalizeItem).filter(Boolean);
-    if (items.length === 0) return null;
     const state = PENDING_JOB_STATES.has(source?.state) ? source.state : '';
+    const submission = source?.submission;
+    if (items.length === 0 && !(state === PendingJobState.ADOPTING && submission?.marker && submission?.owner)) return null;
     const delivery = normalizeDelivery(source?.delivery);
     if (!state || !delivery) return null;
     const originRunId = normalizeText(source?.originRunId).trim();
@@ -267,6 +296,7 @@ export function normalizePendingImageJob(source) {
         leaseId,
         originRunId,
         originRunAckReady,
+        ...(submission ? { submission: structuredClone(submission) } : {}),
         cancelRequested: source?.cancelRequested === true,
         ...(originRunId ? {
             chatTarget,
@@ -306,8 +336,26 @@ async function addPendingImageJob(record, state, { conflictIsNull = false } = {}
                 if (conflictIsNull) return setOutput(null);
                 return fail(new PendingImageJobConflictError(normalized.jobId));
             }
-            const add = store.add(normalized);
-            add.onsuccess = () => setOutput(normalized);
+            // Admission and insertion share one transaction: two pages must
+            // not purchase distinct jobs for the same uncommitted slot.
+            const records = store.getAll();
+            records.onsuccess = () => {
+                const slots = new Set(normalized.items.filter(isPendingImageJobItem).map(item => item.slotId));
+                for (const raw of records.result) {
+                    const prior = normalizePendingImageJob(raw);
+                    if (normalized.submission && isPendingDrawRunSubmission(prior, {
+                        owner: normalized.submission.owner, messageDate: normalized.submission.messageDate,
+                        messageId: normalized.delivery.messageId, swipeIndex: normalized.delivery.swipeIndex,
+                    })) {
+                        return fail(new PendingImageJobConflictError(prior.jobId));
+                    }
+                    const conflict = prior?.items
+                        .find(item => isPendingImageJobItem(item) && slots.has(item.slotId));
+                    if (conflict) return fail(new PendingImageSlotBusyError(conflict.slotId));
+                }
+                const add = store.add(normalized);
+                add.onsuccess = () => setOutput(normalized);
+            };
         };
     });
     if (added) trackPageJobLease(added.jobId, added.leaseId);
@@ -322,6 +370,15 @@ export async function recordPendingImageJob(record) {
 // 返回 null 表示另一页面已经先取得所有权，调用方不得覆盖或接管它。
 export async function createAdoptingPendingImageJob(record) {
     return addPendingImageJob(record, PendingJobState.ADOPTING, { conflictIsNull: true });
+}
+
+// The same journal starts before Planner submission and later owns its child.
+// Only recovery identity is stored, never prompts or credentials. It is removed
+// with normal delivery/ACK, or when submission is definitively rejected.
+export async function bindPendingDrawRunItems(jobId, leaseId, items) {
+    return patchPendingImageJob(jobId, leaseId, record => ({ ...record, items: items.map(normalizeItem) }), {
+        requireState: PendingJobState.ADOPTING,
+    });
 }
 
 // 接管一条租约已过期的记录，换发新 leaseId。返回 null 表示不该接管：记录已消失，
@@ -445,6 +502,16 @@ export async function discardPendingImageSlot(slotId) {
     });
 }
 
+// Monotonic delivery receipt, not progress. It survives cache clearing/reload
+// while siblings run and dies with the journal. Only the lease owner may write
+// it, after all image/selection effects and before releasing the backend copy.
+export async function commitPendingImageJobItem(jobId, leaseId, index) {
+    return patchPendingImageJob(jobId, leaseId, record => ({
+        ...record, items: record.items.map(item => item.index === index
+            ? { ...item, deliveryCommitted: true } : item),
+    }), { requireItemIndex: index });
+}
+
 // 状态迁移与删除都只有租约持有者有权执行，因此一律要求 leaseId：
 // 让易主后的旧流程写不进任何东西，是这套所有权模型唯一有意义的落点。
 
@@ -453,31 +520,23 @@ export async function markPendingImageJobCancelling(jobId, leaseId) {
     return setPendingImageJobState(jobId, leaseId, PendingJobState.CANCELLING);
 }
 
-// 用户取消是独立于当前接管租约的持久事实：按钮所在页面不一定是正在交付图片的
-// lease owner。事务会在最新记录上追加取消意图；现有 owner 随后的状态写入仍会通过
-// setPendingImageJobState 保留 cancelling，恢复器也能在页面退出后继续补发取消。
-export async function requestPendingImageJobCancellation(jobId) {
-    const key = normalizeText(jobId).trim();
-    if (!key) throw new TypeError('后台生图取消缺少 jobId');
-    return runTransaction('readwrite', (store, setOutput, fail) => {
-        const request = store.get(key);
+// An acknowledged cancellation is independent of the delivery lease. Commit
+// its exact jobs AND already-adopted children in one transaction before the
+// cancellation journal can forget it. Never create missing delivery records.
+export async function acknowledgePendingImageJobCancellations({ jobIds, runIds }) {
+    const jobs = new Set(jobIds), runs = new Set(runIds);
+    return runTransaction('readwrite', (store, setOutput) => {
+        const request = store.getAll();
         request.onsuccess = () => {
-            const record = normalizePendingImageJob(request.result);
-            if (!record) return setOutput(null);
-            if (![PendingJobState.ADOPTING, PendingJobState.ACTIVE, PendingJobState.CANCELLING]
-                .includes(record.state)) {
-                return setOutput(null);
+            for (const raw of request.result) {
+                const record = normalizePendingImageJob(raw);
+                if (!record || !(jobs.has(record.jobId) || runs.has(record.originRunId))) continue;
+                if (![PendingJobState.PREPARING, PendingJobState.ADOPTING, PendingJobState.ACTIVE, PendingJobState.CANCELLING]
+                    .includes(record.state)) continue;
+                store.put({ ...record, cancelRequested: true,
+                    state: record.state === PendingJobState.ACTIVE ? PendingJobState.CANCELLING : record.state });
             }
-            const updated = normalizePendingImageJob({
-                ...record,
-                cancelRequested: true,
-                state: record.state === PendingJobState.ACTIVE
-                    ? PendingJobState.CANCELLING
-                    : record.state,
-            });
-            if (!updated) return fail(new Error(`后台生图任务 ${key} 无法记录取消意图`));
-            store.put(updated);
-            setOutput(updated);
+            setOutput(true);
         };
     });
 }
@@ -578,6 +637,7 @@ async function patchPendingImageJob(jobId, leaseId, update, {
     requireAdoptionPhase = '',
     requireOriginRunId = '',
     requireOriginRunAckReady = false,
+    requireItemIndex,
 } = {}) {
     const key = normalizeText(jobId).trim();
     try {
@@ -600,6 +660,9 @@ async function patchPendingImageJob(jobId, leaseId, update, {
                 }
                 if (requireOriginRunAckReady && record.originRunAckReady !== true) {
                     return fail(new PendingImageJobLostError(key, 'Draw Run ACK gate 尚未打开'));
+                }
+                if (requireItemIndex !== undefined && !record.items.some(item => item.index === requireItemIndex)) {
+                    return fail(new RangeError('PENDING_IMAGE_ITEM_NOT_FOUND'));
                 }
                 const updated = normalizePendingImageJob(update(record));
                 if (!updated) return fail(new Error(`后台生图恢复记录 ${key} 更新后无效`));
@@ -664,7 +727,7 @@ export async function getPendingImageJobSlots() {
     const records = await listPendingImageJobs();
     for (const record of records) {
         for (const item of record.items) {
-            if (item.discarded) continue;
+            if (!isPendingImageJobItem(item)) continue;
             slots.set(item.slotId, {
                 jobId: record.jobId,
                 imgId: item.imgId,
@@ -677,3 +740,32 @@ export async function getPendingImageJobSlots() {
     }
     return slots;
 }
+
+// ─── main 版兼容导出：把请求取消意图写入本地 job 记录（旧版 Draw Run 取消流程仍调用）。
+export async function requestPendingImageJobCancellation(jobId) {
+    const key = normalizeText(jobId).trim();
+    if (!key) throw new TypeError('后台生图取消缺少 jobId');
+    return runTransaction('readwrite', (store, setOutput, fail) => {
+        const request = store.get(key);
+        request.onsuccess = () => {
+            const record = normalizePendingImageJob(request.result);
+            if (!record) return setOutput(null);
+            if (![PendingJobState.ADOPTING, PendingJobState.ACTIVE, PendingJobState.CANCELLING]
+                .includes(record.state)) {
+                return setOutput(null);
+            }
+            const updated = normalizePendingImageJob({
+                ...record,
+                cancelRequested: true,
+                state: record.state === PendingJobState.ACTIVE
+                    ? PendingJobState.CANCELLING
+                    : record.state,
+            });
+            if (!updated) return fail(new Error(`后台生图任务 ${key} 无法记录取消意图`));
+            store.put(updated);
+            setOutput(updated);
+        };
+    });
+}
+
+// POST 得到确认后调用：此后后端查不到这个 jobId 就确实等于任务已消失。

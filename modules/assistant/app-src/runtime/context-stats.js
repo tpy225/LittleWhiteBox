@@ -1,3 +1,4 @@
+import { currentHistorySummary } from '../state/compaction-history.js';
 import { buildTokenCounterPayload, estimateTokenCount, estimateConversationTokens } from '../../../agent-core/runtime/context-tokens.js';
 
 const textEncoder = new TextEncoder();
@@ -84,6 +85,10 @@ function logContextStats(reason, {
     console.info('[Assistant][ContextStats][TopEntries]', payloadSummary.topEntries);
 }
 
+export function formatContextCount(tokens) {
+    return `${Math.max(0, Math.round((Number(tokens) || 0) / 1000))}k`;
+}
+
 export function createContextStatsController(deps) {
     const {
         state,
@@ -91,7 +96,18 @@ export function createContextStatsController(deps) {
         getToolDefinitions,
         TOOL_DEFINITIONS,
         MAX_CONTEXT_TOKENS,
+        SUMMARY_TRIGGER_TOKENS,
     } = deps;
+
+    // Estimated input one request can carry: the reply shares the window with it.
+    function requestInputLimit(providerConfig = getActiveProviderConfig()) {
+        const reply = Number(providerConfig?.maxTokens) || 0;
+        return Math.floor(MAX_CONTEXT_TOKENS - reply);
+    }
+
+    function compactionThreshold() {
+        return Math.min(SUMMARY_TRIGGER_TOKENS, requestInputLimit());
+    }
 
     function resolveToolDefinitions(tools = null) {
         if (Array.isArray(tools)) return tools;
@@ -101,10 +117,6 @@ export function createContextStatsController(deps) {
         return TOOL_DEFINITIONS;
     }
 
-    function formatContextCount(tokens) {
-        return `${Math.max(0, Math.round((Number(tokens) || 0) / 1000))}k`;
-    }
-
     function buildContextMeterLabel(stats = state.contextStats) {
         return `${formatContextCount(stats.usedTokens)}/${formatContextCount(stats.budgetTokens)}`;
     }
@@ -112,7 +124,7 @@ export function createContextStatsController(deps) {
     function updateContextStats(messages = [], tools = null) {
         const providerConfig = getActiveProviderConfig();
         const resolvedTools = resolveToolDefinitions(tools);
-        const summaryActive = !!state.historySummary;
+        const summaryActive = !!currentHistorySummary(state);
         const estimatedTokens = estimateConversationTokens({ messages, tools: resolvedTools, providerConfig });
 
         state.contextStats = {
@@ -133,6 +145,8 @@ export function createContextStatsController(deps) {
 
     return {
         buildContextMeterLabel,
+        compactionThreshold,
+        requestInputLimit,
         updateContextStats,
     };
 }

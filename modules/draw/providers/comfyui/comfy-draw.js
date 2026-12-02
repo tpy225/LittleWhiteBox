@@ -1,3 +1,6 @@
+import { validateDrawInput } from '../../shared/public-api.js';
+import { runPublicImageJob } from '../../shared/public-image-job.js';
+import { MediaApiError } from '../../../../shared/media-api.js';
 import {
     getCardPreview,
     storePreview,
@@ -4726,3 +4729,53 @@ export function cleanupComfyDraw() {
 }
 
 export { classifyError, findLastAIMessageId, fetchComfyModels, fetchComfySamplers };
+
+// ═══ 对外公共生图适配器（供 plugin-entry 的 createDrawPublicApi 使用，随上游 3.2.x 引入）
+export const comfyPublicGeneration = {
+    presetsKey: 'presets', selectedKey: 'selectedPresetId',
+    snapshot() {
+        return settingsLoaded && settingsCache ? structuredClone(settingsCache)
+            : ComfyDrawStorage.getStrict(SERVER_FILE_KEY, null).then(saved => normalizeSettings(saved || {}));
+    },
+    generate(request, settings, { signal, onProgress }) {
+        validateDrawInput(request, getEffectiveParams(settings), { workflow: true, seed: true });
+        if (!settings.host) throw new MediaApiError('not_configured');
+        // The host's generic proxy shares its Authorization header with the upstream service.
+        // Public collections require direct access or the existing server transport that separates credentials.
+        if (!settings.useImageBackendJobs && !isDirectConnection(settings)) {
+            throw new MediaApiError('not_configured', { field: 'connectionMode' });
+        }
+        if (!['simple', 'custom'].includes(settings.workflowMode)) throw new MediaApiError('invalid_request', { field: 'workflowMode' });
+        if (settings.workflowMode === 'custom' && !settings.customWorkflow?.json) throw new MediaApiError('not_configured', { field: 'customWorkflow' });
+        if (settings.workflowMode === 'custom') {
+            if (request.overrideSize !== undefined && request.overrideSize !== 'default'
+                && (!settings.customWorkflow.nodeWidth || !settings.customWorkflow.nodeHeight)) throw new MediaApiError('unsupported_field', { field: 'overrideSize' });
+            const mappings = { width: 'nodeWidth', height: 'nodeHeight', positivePrefix: 'nodePositive', negativePrefix: 'nodeNegative' };
+            for (const field of Object.keys(request.params || {})) {
+                if (!mappings[field] || !settings.customWorkflow[mappings[field]]) throw new MediaApiError('unsupported_field', { field: `params.${field}` });
+            }
+            if (request.seed !== undefined && !settings.customWorkflow.nodeSeed) throw new MediaApiError('unsupported_field', { field: 'seed' });
+            if (request.negativePrompt !== undefined && !settings.customWorkflow.nodeNegative) throw new MediaApiError('unsupported_field', { field: 'negativePrompt' });
+        }
+        const params = getEffectiveParams(settings, request.params || {});
+        const characters = request.characterPrompts || [];
+        if (settings.workflowMode === 'simple' && !params.model) throw new MediaApiError('not_configured', { field: 'params.model' });
+        let prepared;
+        try { prepared = buildComfyImageRequest({
+            prompt: joinTags(request.positivePrefix ?? params.positivePrefix, request.prompt, ...characters.map(item => item.prompt)),
+            negativePrompt: request.negativePrompt ?? joinTags(params.negativePrefix, ...characters.map(item => item.uc)),
+            params, recipe: settings, seed: request.seed ?? createComfySeed(), strict: true,
+        }); } catch { throw new MediaApiError('invalid_request'); }
+        return comfyImageRequestQueue.enqueue(() => settings.useImageBackendJobs
+            ? runPublicImageJob(comfyBackendJobsClient, {
+                provider: 'comfyui', context: { url: settings.host, auth: settings.auth },
+                delay: { min: COMFY_REQUEST_DELAY_MS, max: COMFY_REQUEST_DELAY_MS },
+                items: [{ request: { ...prepared, resultMode: 'all' }, timeout: settings.timeout }],
+            }, { signal, onProgress })
+            : requestComfyImage({ prepared, generationConfig: { ...settings, publicCollection: true }, signal }), {
+            signal, scope: 'public',
+            onQueued: data => onProgress?.({ state: 'queued', ...data }),
+            onStart: () => onProgress?.({ state: 'generating' }),
+        });
+    },
+};

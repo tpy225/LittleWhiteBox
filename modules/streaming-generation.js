@@ -13,12 +13,16 @@ import { xbLog, CacheRegistry } from "../core/debug-core.js";
 import { getTrustedOrigin } from "../core/iframe-messaging.js";
 import { replaceXbGetVarInString, replaceXbGetVarYamlInString } from "./variables/var-commands.js";
 import { throwIfSignalAborted } from '../shared/common/abort-utils.js';
+import { observeBackgroundTask } from '../shared/common/async-errors.js';
+import { tryParseJson } from '../shared/common/json-candidate.js';
+
 
 const EVT_DONE = 'xiaobaix_streaming_completed';
 
 const PROXY_SUPPORTED = new Set([
     chat_completion_sources.OPENAI, chat_completion_sources.CLAUDE,
     chat_completion_sources.MAKERSUITE,
+    chat_completion_sources.VERTEXAI,
     chat_completion_sources.DEEPSEEK,
 ]);
 
@@ -44,9 +48,9 @@ class StreamingGeneration {
 
     init() {
         if (this.isInitialized) return;
-        try { localStorage.removeItem('xbgen:lastToggleSnap'); } catch {}
+        try { localStorage.removeItem('xbgen:lastToggleSnap'); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "init" }, caughtError); }
         this.registerCommands();
-        try { xbLog.info('streamingGeneration', 'init'); } catch {}
+        try { xbLog.info('streamingGeneration', 'init'); } catch (error) { console.warn({ source: import.meta.url, operation: 'init' }, error); }
         this.isInitialized = true;
     }
 
@@ -81,7 +85,7 @@ class StreamingGeneration {
         const keepCount = Math.max(10, this.MAX_SESSIONS - 10);
         const sorted = [...this.sessions.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt);
         sorted.slice(0, Math.max(0, sorted.length - keepCount)).forEach(([sid, s]) => {
-            try { s.abortController?.abort(); } catch {}
+            try { s.abortController?.abort(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "_cleanupOldestSessions" }, caughtError); }
             this.sessions.delete(sid);
         });
     }
@@ -113,10 +117,10 @@ class StreamingGeneration {
                     try { frames[i].postMessage(msg, targetOrigin); } catch { fail++; }
                 }
                 if (fail) {
-                    try { xbLog.warn('streamingGeneration', `postToFrames fail=${fail} total=${frames.length} type=${name}`); } catch {}
+                    try { xbLog.warn('streamingGeneration', `postToFrames fail=${fail} total=${frames.length} type=${name}`); } catch (error) { console.warn({ source: import.meta.url, operation: 'postToFrames' }, error); }
                 }
             }
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "postToFrames" }, caughtError); }
     }
 
     resolveCurrentApiAndModel(apiOptions = {}) {
@@ -127,6 +131,7 @@ class StreamingGeneration {
             [chat_completion_sources.OPENAI]: 'openai',
             [chat_completion_sources.CLAUDE]: 'claude',
             [chat_completion_sources.MAKERSUITE]: 'gemini',
+            [chat_completion_sources.VERTEXAI]: 'vertexai',
             [chat_completion_sources.COHERE]: 'cohere',
             [chat_completion_sources.DEEPSEEK]: 'deepseek',
             [chat_completion_sources.CUSTOM]: 'custom',
@@ -156,6 +161,8 @@ class StreamingGeneration {
                 claude: chat_completion_sources.CLAUDE,
                 gemini: chat_completion_sources.MAKERSUITE,
                 google: chat_completion_sources.MAKERSUITE,
+                vertexai: chat_completion_sources.VERTEXAI,
+                vertex: chat_completion_sources.VERTEXAI,
                 cohere: chat_completion_sources.COHERE,
                 deepseek: chat_completion_sources.DEEPSEEK,
                 custom: chat_completion_sources.CUSTOM,
@@ -163,15 +170,16 @@ class StreamingGeneration {
             
             if (!source) {
                 console.error('[xbgen:callAPI] 不支持的 api:', opts.api);
-                try { xbLog.error('streamingGeneration', `unsupported api: ${opts.api}`, null); } catch {}
+                try { xbLog.error('streamingGeneration', `unsupported api: ${opts.api}`, null); } catch (error) { console.warn({ source: import.meta.url, operation: 'callAPI' }, error); }
             }
             if (!source) throw new Error(`不支持的 api: ${opts.api}`);
             
             const model = String(opts.model || '').trim();
+            const isGoogleSource = source === chat_completion_sources.MAKERSUITE || source === chat_completion_sources.VERTEXAI;
             const msgCount = Array.isArray(messages) ? messages.length : null;
             
             if (!model) {
-                try { xbLog.error('streamingGeneration', 'missing model', null); } catch {}
+                try { xbLog.error('streamingGeneration', 'missing model', null); } catch (error) { console.warn({ source: import.meta.url, operation: 'callAPI' }, error); }
             }
             if (!model) throw new Error('未检测到当前模型，请在聊天面板选择模型或在插件设置中为分析显式指定模型。');
             
@@ -179,7 +187,7 @@ class StreamingGeneration {
                 if (xbLog.isEnabled?.()) {
                     xbLog.info('streamingGeneration', `callAPI stream=${!!stream} api=${String(opts.api || '')} model=${model} messages=${msgCount ?? '-'}`);
                 }
-            } catch {}
+            } catch (caughtError) { console.warn({ source: import.meta.url, operation: "callAPI" }, caughtError); }
             
             const num = (v) => {
                 const n = Number(v);
@@ -195,17 +203,16 @@ class StreamingGeneration {
             const tUI = num(oai_settings?.temp_openai);
             const ppUI = num(oai_settings?.pres_pen_openai);
             const fpUI = num(oai_settings?.freq_pen_openai);
-            const tpUI_OpenAI = num(oai_settings?.top_p_openai ?? oai_settings?.top_p);
+            const tpUI = num(oai_settings?.top_p_openai);
+            const tkUI = num(oai_settings?.top_k_openai);
             const mtUI_OpenAI = num(oai_settings?.openai_max_tokens ?? oai_settings?.max_tokens);
-            const tpUI_Gemini = num(oai_settings?.makersuite_top_p ?? oai_settings?.top_p);
-            const tkUI_Gemini = num(oai_settings?.makersuite_top_k ?? oai_settings?.top_k);
             const mtUI_Gemini = num(oai_settings?.makersuite_max_tokens ?? oai_settings?.max_output_tokens ?? oai_settings?.openai_max_tokens ?? oai_settings?.max_tokens);
             const effectiveTemperature = isUnset('temperature') ? undefined : (tUser ?? tUI);
             const effectivePresence = isUnset('presence_penalty') ? undefined : (ppUser ?? ppUI);
             const effectiveFrequency = isUnset('frequency_penalty') ? undefined : (fpUser ?? fpUI);
-            const effectiveTopP = isUnset('top_p') ? undefined : (tpUser ?? (source === chat_completion_sources.MAKERSUITE ? tpUI_Gemini : tpUI_OpenAI));
-            const effectiveTopK = isUnset('top_k') ? undefined : (tkUser ?? (source === chat_completion_sources.MAKERSUITE ? tkUI_Gemini : undefined));
-            const effectiveMaxT = isUnset('max_tokens') ? undefined : (mtUser ?? (source === chat_completion_sources.MAKERSUITE ? (mtUI_Gemini ?? mtUI_OpenAI) : mtUI_OpenAI) ?? 4000);            
+            const effectiveTopP = isUnset('top_p') ? undefined : (tpUser ?? tpUI);
+            const effectiveTopK = isUnset('top_k') ? undefined : (tkUser ?? (isGoogleSource ? tkUI : undefined));
+            const effectiveMaxT = isUnset('max_tokens') ? undefined : (mtUser ?? (isGoogleSource ? (mtUI_Gemini ?? mtUI_OpenAI) : mtUI_OpenAI) ?? 4000);
             
             const body = {
                 messages, model, stream,
@@ -229,21 +236,21 @@ class StreamingGeneration {
 
             // Claude 专用：top_k
             if (source === chat_completion_sources.CLAUDE) {
-                body.top_k = Number(oai_settings?.top_k_openai) || undefined;
+                body.top_k = tkUI || undefined;
             }
             
-            if (source === chat_completion_sources.MAKERSUITE) {
+            if (isGoogleSource) {
                 if (effectiveTopK !== undefined) body.top_k = effectiveTopK;
                 body.max_output_tokens = effectiveMaxT;
             }
+            if (source === chat_completion_sources.VERTEXAI) {
+                body.vertexai_auth_mode = oai_settings?.vertexai_auth_mode;
+                body.vertexai_region = oai_settings?.vertexai_region;
+                body.vertexai_express_project_id = oai_settings?.vertexai_express_project_id;
+            }
             const useNet = !!opts.enableNet;
-            if (source === chat_completion_sources.MAKERSUITE && useNet) {
-                body.tools = Array.isArray(body.tools) ? body.tools : [];
-                if (!body.tools.some(t => t && t.google_search_retrieval)) {
-                    body.tools.push({ google_search_retrieval: {} });
-                }
+            if (isGoogleSource && useNet) {
                 body.enable_web_search = true;
-                body.makersuite_use_google_search = true;
             }
             let reverseProxy = String(opts.apiurl || oai_settings?.reverse_proxy || '').trim();
             let proxyPassword = String(oai_settings?.proxy_password || '').trim();
@@ -286,8 +293,7 @@ class StreamingGeneration {
                     const safeApiUrl = String(cmdApiUrl || reverseProxy || oai_settings?.custom_url || '').trim();
                     const status = this._extractHttpStatus(err);
                     const isRateLimit = status === 429;
-                    try {
-                        xbLog.error('streamingGeneration', 'sendRequest failed', {
+                    try { xbLog.error('streamingGeneration', 'sendRequest failed', {
                             message: err?.message || String(err),
                             name: err?.name,
                             status,
@@ -297,8 +303,7 @@ class StreamingGeneration {
                             model,
                             msgCount,
                             apiurl: safeApiUrl,
-                        });
-                    } catch {}
+                        }); } catch (error) { console.warn({ source: import.meta.url, operation: 'callAPI' }, error); }
                     console.error('[xbgen:callAPI] sendRequest failed:', err);
                     if (status) {
                         console.error(`[xbgen:callAPI] HTTP status=${status} stream=${!!streamMode} api=${String(opts.api || '')} model=${model}`);
@@ -373,7 +378,7 @@ class StreamingGeneration {
                         console.error('[xbgen:stream] err.name:', err?.name);
                         console.error('[xbgen:stream] err.message:', err?.message);
                         if (err?.name === 'AbortError') return;
-                        try { xbLog.error('streamingGeneration', 'Stream error', err); } catch {}
+                        try { xbLog.error('streamingGeneration', 'Stream error', err); } catch (error) { console.warn({ source: import.meta.url, operation: 'callAPI' }, error); }
                         throw err;
                     }
                 })();
@@ -413,7 +418,7 @@ class StreamingGeneration {
         const shouldAdoptMutations = this._needsPromptPostProcess(chatArray);
         try {
             await eventSource?.emit?.(event_types.CHAT_COMPLETION_PROMPT_READY, { chat: snapshot, dryRun: false });
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "_emitPromptReady" }, caughtError); }
         return shouldAdoptMutations && Array.isArray(snapshot) ? snapshot : chatArray;
     }
 
@@ -435,10 +440,10 @@ class StreamingGeneration {
     _cloneChat(chatArray) {
         try {
             if (typeof structuredClone === 'function') return structuredClone(chatArray);
-        } catch {}
+        } catch (caughtError) { console.debug({ source: import.meta.url, operation: "_cloneChat" }, caughtError); }
         try {
             return JSON.parse(JSON.stringify(chatArray));
-        } catch {}
+        } catch (caughtError) { console.debug({ source: import.meta.url, operation: "_cloneChat" }, caughtError); }
         try {
             return Array.isArray(chatArray)
                 ? chatArray.map(m => (m && typeof m === 'object' ? { ...m } : m))
@@ -448,13 +453,13 @@ class StreamingGeneration {
         }
     }
 
-    async processGeneration(generateData, prompt, sessionId, stream = true) {
+    async processGeneration(generateData, prompt, sessionId, stream = true, onDelta) {
         const session = this._ensureSession(sessionId, prompt);
         const abortController = new AbortController();
         session.abortController = abortController;
 
         try {
-            try { xbLog.info('streamingGeneration', `processGeneration start sid=${session.id} stream=${!!stream} promptLen=${String(prompt || '').length}`); } catch {}
+            try { xbLog.info('streamingGeneration', `processGeneration start sid=${session.id} stream=${!!stream} promptLen=${String(prompt || '').length}`); } catch (error) { console.warn({ source: import.meta.url, operation: 'processGeneration' }, error); }
             this.isStreaming = true;
             this.activeCount++;
             session.isStreaming = true;
@@ -468,23 +473,26 @@ class StreamingGeneration {
                     if (abortController.signal.aborted) {
                         break;
                     }
+                    const previous = session.text;
                     this.updateTempReply(chunk, session.id);
+                    onDelta?.(session.text.startsWith(previous) ? session.text.slice(previous.length) : session.text, session.text);
                 }
             } else {
                 const result = await this.callAPI(generateData, abortController.signal, false);
                 this.updateTempReply(result, session.id);
+                onDelta?.(session.text, session.text);
             }
 
             const payload = { finalText: session.text, originalPrompt: prompt, sessionId: session.id };
-            try { eventSource?.emit?.(EVT_DONE, payload); } catch { }
+            try { observeBackgroundTask(eventSource?.emit?.(EVT_DONE, payload), { source: import.meta.url, operation: 'processGeneration' }); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "processGeneration" }, caughtError); }
             this.postToFrames(EVT_DONE, payload);
-            try { window?.postMessage?.({ type: EVT_DONE, payload, from: 'xiaobaix' }, getTrustedOrigin()); } catch { }
+            try { window?.postMessage?.({ type: EVT_DONE, payload, from: 'xiaobaix' }, getTrustedOrigin()); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "processGeneration" }, caughtError); }
 
-            try { xbLog.info('streamingGeneration', `processGeneration done sid=${session.id} outLen=${String(session.text || '').length}`); } catch {}
+            try { xbLog.info('streamingGeneration', `processGeneration done sid=${session.id} outLen=${String(session.text || '').length}`); } catch (error) { console.warn({ source: import.meta.url, operation: 'processGeneration' }, error); }
             return String(session.text || '');
         } catch (err) {
             if (err?.name === 'AbortError') {
-                try { xbLog.warn('streamingGeneration', `processGeneration aborted sid=${session.id}`); } catch {}
+                try { xbLog.warn('streamingGeneration', `processGeneration aborted sid=${session.id}`); } catch (error) { console.warn({ source: import.meta.url, operation: 'processGeneration' }, error); }
                 return String(session.text || '');
             }
 
@@ -498,7 +506,7 @@ class StreamingGeneration {
 
             console.error('[StreamingGeneration] Generation error:', err);
             console.error('[StreamingGeneration] error.error =', err?.error);
-            try { xbLog.error('streamingGeneration', `processGeneration error sid=${session.id}`, err); } catch {}
+            try { xbLog.error('streamingGeneration', `processGeneration error sid=${session.id}`, err); } catch (error) { console.warn({ source: import.meta.url, operation: 'processGeneration' }, error); }
 
             let errorMessage = '生成失败';
 
@@ -543,7 +551,7 @@ class StreamingGeneration {
             session.isStreaming = false;
             this.activeCount = Math.max(0, this.activeCount - 1);
             this.isStreaming = this.activeCount > 0;
-            try { session.abortController = null; } catch { }
+            try { session.abortController = null; } catch (caughtError) { console.warn({ source: import.meta.url, operation: "processGeneration" }, caughtError); }
         }
     }
 
@@ -555,8 +563,9 @@ class StreamingGeneration {
         const input = String(param || '').trim();
         if (!input) return [];
 
+        const candidate = tryParseJson(input);
         try {
-            const parsed = JSON.parse(input);
+            const parsed = candidate.ok ? candidate.value : null;
             if (Array.isArray(parsed)) {
                 const normRole = (r) => {
                     const x = String(r || '').trim().toLowerCase();
@@ -573,8 +582,8 @@ class StreamingGeneration {
                     return result;
                 }
             }
-        } catch {
-
+        } catch (error) {
+            console.warn({ source: import.meta.url, operation: '_parseCompositeParam' }, error);
         }
 
         const parts = [];
@@ -738,7 +747,7 @@ class StreamingGeneration {
                     const uid = it?.uid || it?.id || it?.entry?.uid || it?.entry?.id;
                     if (uid) activatedUids.add(uid);
                 }
-            } catch {}
+            } catch (caughtError) { console.warn({ source: import.meta.url, operation: "wiListener" }, caughtError); }
         };
         eventSource.on(event_types.WORLD_INFO_ACTIVATED, wiListener);
         try {
@@ -768,7 +777,7 @@ class StreamingGeneration {
                 const text = pieces.join('\n\n').replace(/\n{3,}/g, '\n\n').trim();
                 if (text) return text;
             }
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "_captureWorldInfoText" }, caughtError); }
         let src = [];
         const cd = capturedData;
         if (Array.isArray(cd)) {
@@ -897,7 +906,7 @@ class StreamingGeneration {
         try {
             out = replaceXbGetVarInString(out);
             out = replaceXbGetVarYamlInString(out);
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "expandInline" }, caughtError); }
         const snap = this._getLastMessagesSnapshot();
         const lastDict = {
             '{{lastmessage}}': snap.lastMessage,
@@ -946,9 +955,8 @@ class StreamingGeneration {
                     try {
                         const cmd = getCmdForRoot(root);
                         const result = await window.STscript(cmd);
-                        let parsed = result;
-                        try { parsed = JSON.parse(result); } catch {}
-                        cache.set(root, parsed);
+                        const candidate = tryParseJson(result);
+                        cache.set(root, candidate.ok ? candidate.value : result);
                     } catch {
                         cache.set(root, '');
                     }
@@ -972,7 +980,7 @@ class StreamingGeneration {
               return txt;
           };
           out = await expandVarMacros(out);
-        try { out = substituteParams(out); } catch {}
+        try { out = substituteParams(out); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "expandInline" }, caughtError); }
         return out;
     }
 
@@ -984,7 +992,7 @@ class StreamingGeneration {
 
     // Programmatic callers receive the actual completion, including failures;
     // slash commands retain their streaming-ID / nonstreaming-text contract.
-    async startRawGeneration(args, prompt, { signal } = {}) {
+    async startRawGeneration(args, prompt, { signal, onDelta } = {}) {
         throwIfSignalAborted(signal);
         const hasScaffolding = Boolean(String(
             args?.top || args?.top64 ||
@@ -1021,7 +1029,7 @@ class StreamingGeneration {
                     parsedStop = Array.isArray(j) ? j : (typeof j === 'string' ? [j] : undefined);
                 }
             }
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "startRawGeneration" }, caughtError); }
         const nonstream = String(args?.nonstream || '').toLowerCase() === 'true';
         const task = completion => {
             // Streaming commands return before completion. Observe/report their
@@ -1140,7 +1148,7 @@ class StreamingGeneration {
                     if (typeof prompt === 'string') prompt = prompt.replace(wiRegex, wiTrim);
                 }
             }
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "startRawGeneration" }, caughtError); }
         const addonSetStr = String(args?.addon || '').trim();
         const shouldUsePM = addonSetStr.length > 0;
         if (!shouldUsePM) {
@@ -1149,15 +1157,15 @@ class StreamingGeneration {
                 .concat(prompt && prompt.trim().length ? [{ role, content: prompt.trim() }] : [])
                 .concat(bottomMsgs.filter(m => typeof m?.content === 'string' && m.content.trim().length));
             
-            try { if (lock) deactivateSendButtons(); } catch {}
+            try { if (lock) deactivateSendButtons(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "startRawGeneration" }, caughtError); }
             try {
                 const preparedMessages = await this._emitPromptReady(messages);
                 throwIfSignalAborted(signal);
                 const common = { messages: preparedMessages, apiOptions, stop: parsedStop };
-                return task(this.processGeneration(common, prompt || '', sessionId, !nonstream)
-                    .finally(() => { try { if (lock) activateSendButtons(); } catch {} }));
+                return task(this.processGeneration(common, prompt || '', sessionId, !nonstream, onDelta)
+                    .finally(() => { try { if (lock) activateSendButtons(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "startRawGeneration" }, caughtError); } }));
             } catch (error) {
-                try { if (lock) activateSendButtons(); } catch {}
+                try { if (lock) activateSendButtons(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "startRawGeneration" }, caughtError); }
                 throw error;
             }
         }
@@ -1180,7 +1188,7 @@ class StreamingGeneration {
                         chatBackup = chat.slice();
                         chat.length = 0;
                         chat.push({ name: name1 || 'User', is_user: true, is_system: false, mes: '[hist]', send_date: new Date().toISOString() });
-                    } catch {}
+                    } catch (caughtError) { console.warn({ source: import.meta.url, operation: "buildAddonFinalMessages" }, caughtError); }
                 }
                 try {
                     await context.generate('normal', {
@@ -1252,16 +1260,16 @@ class StreamingGeneration {
             return finalMessages;
         };
         return task((async () => {
-            try { if (lock) deactivateSendButtons(); } catch {}
+            try { if (lock) deactivateSendButtons(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "startRawGeneration" }, caughtError); }
             try {
                 const finalMessages = await buildAddonFinalMessages();
                 throwIfSignalAborted(signal);
                 const preparedMessages = await this._emitPromptReady(finalMessages);
                 throwIfSignalAborted(signal);
                 const common = { messages: preparedMessages, apiOptions, stop: parsedStop };
-                return await this.processGeneration(common, prompt || '', sessionId, !nonstream);
+                return await this.processGeneration(common, prompt || '', sessionId, !nonstream, onDelta);
             } finally {
-                try { if (lock) activateSendButtons(); } catch {}
+                try { if (lock) activateSendButtons(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "startRawGeneration" }, caughtError); }
             }
         })());
     }
@@ -1368,7 +1376,7 @@ class StreamingGeneration {
             return dataWithOptions;
         };
         if (nonstream) {
-            try { if (lock) deactivateSendButtons(); } catch {}
+            try { if (lock) deactivateSendButtons(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "xbgenCommand" }, caughtError); }
             try {
                 const dataWithOptions = await buildGenDataWithOptions();
                 const chatMsgs = Array.isArray(dataWithOptions?.prompt) ? dataWithOptions.prompt
@@ -1380,12 +1388,12 @@ class StreamingGeneration {
                 const finalText = await this.processGeneration(preparedData, prompt, sessionId, false);
                 return String(finalText ?? '');
             } finally {
-                try { if (lock) activateSendButtons(); } catch {}
+                try { if (lock) activateSendButtons(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "xbgenCommand" }, caughtError); }
             }
         }
-        (async () => {
+        observeBackgroundTask((async () => {
             try {
-                try { if (lock) deactivateSendButtons(); } catch {}
+                try { if (lock) deactivateSendButtons(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "xbgenCommand" }, caughtError); }
                 const dataWithOptions = await buildGenDataWithOptions();
                 const chatMsgs = Array.isArray(dataWithOptions?.prompt) ? dataWithOptions.prompt
                     : (Array.isArray(dataWithOptions?.messages) ? dataWithOptions.messages : []);
@@ -1394,12 +1402,12 @@ class StreamingGeneration {
                     ? { ...dataWithOptions, prompt: preparedChatMsgs }
                     : { ...dataWithOptions, messages: preparedChatMsgs };
                 const finalText = await this.processGeneration(preparedData, prompt, sessionId, true);
-                try { if (args && args._scope) args._scope.pipe = String(finalText ?? ''); } catch {}
-            } catch {}
+                try { if (args && args._scope) args._scope.pipe = String(finalText ?? ''); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "xbgenCommand" }, caughtError); }
+            } catch (caughtError) { console.warn({ source: import.meta.url, operation: "xbgenCommand" }, caughtError); }
             finally {
-                try { if (lock) activateSendButtons(); } catch {}
+                try { if (lock) activateSendButtons(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "xbgenCommand" }, caughtError); }
             }
-        })();
+        })(), { source: import.meta.url, operation: "xbgenCommand" });
         return String(sessionId);
     }
 
@@ -1509,7 +1517,7 @@ CacheRegistry.register('streamingGeneration', {
         }
     },
     clear: () => {
-        try { streamingGeneration.cleanup(); } catch {}
+        try { streamingGeneration.cleanup(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "clear" }, caughtError); }
     },
     getDetail: () => {
         try {
@@ -1530,7 +1538,7 @@ CacheRegistry.register('streamingGeneration', {
 export function initStreamingGeneration() {
     const w = window;
     if ((w)?.isXiaobaixEnabled === false) return;
-    try { xbLog.info('streamingGeneration', 'initStreamingGeneration'); } catch {}
+    try { xbLog.info('streamingGeneration', 'initStreamingGeneration'); } catch (error) { console.warn({ source: import.meta.url, operation: 'initStreamingGeneration' }, error); }
     streamingGeneration.init();
     (w)?.registerModuleCleanup?.('streamingGeneration', () => streamingGeneration.cleanup());
 }

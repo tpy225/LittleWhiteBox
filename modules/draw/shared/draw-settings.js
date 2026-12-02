@@ -1,10 +1,20 @@
+import { drawNotify } from './draw-toast.js';
 // 共享画图设置与 NovelAI Provider 设置共用现行 settings 根对象；此模块只拥有通用字段。
+import { normalizeGroupPresetState } from './character-group-presets.js';
+import { normalizeCharacterLibrary } from './character-library.js';
+import { normalizePlannerRetry } from './planner-retry.js';
+import { API_PRESET_COPY } from './api-presets-copy.js';
+import { DEFAULT_MESSAGE_FILTER_RULES, normalizeMessageFilterRules } from './message-filter-rules.js';
+import { holdNovelReferenceFiles, queueNovelReferenceCleanup, resumeNovelReferenceCleanup } from '../providers/novelai/character-reference-lifecycle.js';
+import { hasPendingNovelReferenceWork } from '../providers/novelai/character-reference-backend.js';
+
 const SERVER_FILE_KEY = 'settings';
 export const DEFAULT_SHARED_GALLERY_CACHE_DAYS = 3;
 
-// 图片标题显示模式：none 不显示 / overlay 图顶幼细悬浮条（默认）/ collapse 可点击折叠
+// 图片标题显示模式：none 不显示 / overlay 图顶幼细悬浮条 / collapse 可点击折叠。
+// 二改默认改为 none：默认界面保持干净，想看的用户手动开启。
 export const IMAGE_TITLE_MODES = Object.freeze(['none', 'overlay', 'collapse']);
-export const DEFAULT_IMAGE_TITLE_MODE = 'overlay';
+export const DEFAULT_IMAGE_TITLE_MODE = 'none';
 
 export function normalizeImageTitleMode(value, fallback = DEFAULT_IMAGE_TITLE_MODE) {
     const mode = String(value || '').trim();
@@ -15,29 +25,22 @@ const DEFAULT_SHARED_DRAW_SETTINGS = {
     cacheDays: DEFAULT_SHARED_GALLERY_CACHE_DAYS,
     useWorldInfo: false,
     timeout: 120000,
-    // 回复中的绘图标签是否自动排队生图；关闭后改为楼层内手动点「生成」
-    autoGenerateImages: true,
     imageTitleMode: DEFAULT_IMAGE_TITLE_MODE,
-    // 要求出图数（全局，不跟随预设）；0 = 不指定
-    maxImages: 2,
-    // 彩蛋图：在正文张数之外额外规划一张轻松向的赠图（不计入正文张数）
-    easterEggEnabled: false,
-    // 彩蛋图专用画师串预设 id；空 = 跟随正文当前预设
-    easterEggParamsPresetId: null,
+    plannerMaxRetries: 3,
     characterTags: [],
     characterGroups: [],
     characterGroupPresets: [],
     characterGroupPresetApplied: null,
-    plannerMaxRetries: 3,
     danbooruLocalDB: false,
+    // NovelAI 回复中的绘图标签是否自动排队生图；关闭后改为楼层内手动点「生成」
+    autoGenerateImages: true,
     messageFilterRules: [],
-    worldbooks: { enabled: false, uploadedBooks: [], keywordFilterMode: 'auto' },
-    // 生成後自動轉存為 JPEG 以節省快取/伺服器空間（PNG→JPEG 約縮 80-90%）
     saveAsJpeg: false,
-    jpegQuality: 0.8,
-    // 自動保存新生成的圖片到酒館（效果同手動點「保存」）；autoSaveImagesSince 記錄開啟時刻，之前的舊圖不自動保存
     autoSaveImages: false,
+    // 开启“自动保存新生成的图片”的时刻；只有此后生成的图片才会自动保存，旧缓存不处理。
     autoSaveImagesSince: 0,
+    saveImagesByFolder: false,
+    worldbooks: { enabled: false, uploadedBooks: [], keywordFilterMode: 'auto' },
     updatedAt: 0,
 };
 
@@ -50,22 +53,25 @@ const NOVEL_DRAW_PROVIDER_SETTING_KEYS = new Set([
     'useImageBackendJobs',
     'insecureTLS',
     'apiPresets',
-    'selectedApiPresetId',
+    'activeApiPresetId',
     'selectedParamsPresetId',
     'paramsPresets',
+    'vibeLibrary',
     'requestDelay',
     'autoLearnCharacters',
     'autoLearnMode',
+    'autoLearnGroupId',
+    'continuityEnabled',
+    'continuityMaxFloors',
+    'continuityMaxEntries',
     'overrideSize',
+    'overrideMaxImages',
     'showFloorButton',
     'showFloatingButton',
     'advancedMode',
     'promptPresets',
     'selectedPromptPresetId',
     '_promptTemplateVersion',
-    '_proPresetVersion',
-    'continuityEnabled',
-    'vibeLibrary',
 ]);
 
 let settingsCache = null;
@@ -85,15 +91,6 @@ function cloneSettingsObject(obj) {
     return JSON.parse(JSON.stringify(obj));
 }
 
-function normalizeNamedTagList(list = []) {
-    return (Array.isArray(list) ? list : [])
-        .map(item => ({
-            name: String(item?.name || '').trim(),
-            tags: String(item?.tags || '').trim(),
-        }))
-        .filter(item => item.name || item.tags);
-}
-
 export function normalizeSharedCacheDays(value, fallback = DEFAULT_SHARED_GALLERY_CACHE_DAYS) {
     const number = Number(value);
     if (!Number.isFinite(number)) return fallback;
@@ -106,39 +103,16 @@ export function normalizeSharedDrawSettings(saved = {}) {
         && !Array.isArray(source.worldbooks)
         ? source.worldbooks
         : {};
-    const messageFilterRules = (Array.isArray(source.messageFilterRules) ? source.messageFilterRules : [])
-        .filter(rule => rule && typeof rule === 'object')
-        .map(rule => ({ start: String(rule.start || ''), end: String(rule.end || '') }));
-    const characterTags = (Array.isArray(source.characterTags) ? source.characterTags : [])
-        .filter(char => char && typeof char === 'object')
-        .map(char => ({
-            id: String(char.id || `char-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`),
-            enabled: char.enabled !== false,
-            name: String(char.name || ''),
-            aliases: (Array.isArray(char.aliases) ? char.aliases : [])
-                .map(alias => String(alias || '').trim())
-                .filter(Boolean),
-            type: String(char.type || 'girl'),
-            appearance: String(char.appearance || char.tags || ''),
-            negativeTags: String(char.negativeTags || ''),
-            danbooruTag: String(char.danbooruTag || ''),
-            outfits: normalizeNamedTagList(char.outfits || char.costumes || char.clothes || []),
-            dynamicStates: normalizeNamedTagList(char.dynamicStates || []),
-            ...(char.groupId ? { groupId: String(char.groupId) } : {}),
-        }));
-    const characterGroups = (Array.isArray(source.characterGroups) ? source.characterGroups : [])
-        .filter(group => group && typeof group === 'object')
-        .map(group => ({
-            id: String(group.id || `group-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`),
-            name: String(group.name || '未命名分组'),
-            enabled: group.enabled !== false,
-        }));
-    const characterGroupPresets = (Array.isArray(source.characterGroupPresets) ? source.characterGroupPresets : [])
-        .filter(preset => preset && typeof preset === 'object');
-    const plannerMaxRetriesRaw = Number(source.plannerMaxRetries);
-    const plannerMaxRetries = Number.isFinite(plannerMaxRetriesRaw) && plannerMaxRetriesRaw >= 0
-        ? Math.min(10, Math.floor(plannerMaxRetriesRaw))
-        : DEFAULT_SHARED_DRAW_SETTINGS.plannerMaxRetries;
+    const messageFilterRules = normalizeMessageFilterRules(source.messageFilterRules);
+    const characterLibrary = normalizeCharacterLibrary({
+        characters: source.characterTags,
+        groups: source.characterGroups,
+    });
+    // 预设里指向已删除分组的键在这里清理；applied 记录指向不存在的预设时置空。
+    const groupPresetState = normalizeGroupPresetState({
+        presets: source.characterGroupPresets,
+        applied: source.characterGroupPresetApplied,
+    }, { groupIds: characterLibrary.groups.map(group => group.id) });
     const timeout = Number(source.timeout);
 
     return {
@@ -147,34 +121,24 @@ export function normalizeSharedDrawSettings(saved = {}) {
         timeout: Number.isFinite(timeout) && timeout > 0
             ? Math.min(600000, Math.max(10000, Math.floor(timeout)))
             : DEFAULT_SHARED_DRAW_SETTINGS.timeout,
-        autoGenerateImages: source.autoGenerateImages !== false,
-        imageTitleMode: normalizeImageTitleMode(source.imageTitleMode),
-        // maxImages 允许 0（= 不指定数量，LLM 写多少是多少），不能走 `|| 默认值` 否则 0 会被吞回默认
-        maxImages: Number.isFinite(Number(source.maxImages))
-            ? Math.max(0, Math.min(20, Math.floor(Number(source.maxImages))))
-            : DEFAULT_SHARED_DRAW_SETTINGS.maxImages,
-        easterEggEnabled: source.easterEggEnabled === true,
-        easterEggParamsPresetId: source.easterEggParamsPresetId == null
-            ? null
-            : String(source.easterEggParamsPresetId),
-        characterTags,
-        characterGroups,
-        characterGroupPresets,
-        characterGroupPresetApplied: source.characterGroupPresetApplied || null,
-        plannerMaxRetries,
+        plannerMaxRetries: normalizePlannerRetry({ maxRetries: source.plannerMaxRetries }).maxRetries,
+        characterTags: characterLibrary.characters,
+        characterGroups: characterLibrary.groups,
+        characterGroupPresets: groupPresetState.presets,
+        characterGroupPresetApplied: groupPresetState.applied,
         danbooruLocalDB: source.danbooruLocalDB === true,
+        autoGenerateImages: source.autoGenerateImages !== false,
         messageFilterRules,
+        imageTitleMode: normalizeImageTitleMode(source.imageTitleMode),
+        saveAsJpeg: source.saveAsJpeg === true,
+        autoSaveImages: source.autoSaveImages === true,
+        autoSaveImagesSince: Number.isFinite(Number(source.autoSaveImagesSince)) ? Math.max(0, Math.floor(Number(source.autoSaveImagesSince))) : 0,
+        saveImagesByFolder: source.saveImagesByFolder === true,
         worldbooks: {
             enabled: rawWorldbooks.enabled === true,
             uploadedBooks: Array.isArray(rawWorldbooks.uploadedBooks) ? rawWorldbooks.uploadedBooks : [],
             keywordFilterMode: rawWorldbooks.keywordFilterMode === 'all_active' ? 'all_active' : 'auto',
         },
-        saveAsJpeg: source.saveAsJpeg === true,
-        jpegQuality: Math.max(0.1, Math.min(1, Number(source.jpegQuality) || DEFAULT_SHARED_DRAW_SETTINGS.jpegQuality)),
-        autoSaveImages: source.autoSaveImages === true,
-        autoSaveImagesSince: Number.isFinite(Number(source.autoSaveImagesSince))
-            ? Math.max(0, Math.floor(Number(source.autoSaveImagesSince)))
-            : 0,
         updatedAt: Number(source.updatedAt) || 0,
     };
 }
@@ -211,11 +175,14 @@ export async function loadSharedDrawSettings() {
         console.error('[DrawSettings] 加载共享画图设置失败:', error);
         settingsCache = null;
         settingsLoaded = false;
-        if (window.toastr) toastr.error('无法读取共享画图配置，已禁止保存，请稍后重试');
+        drawNotify.error('无法读取共享画图配置，已禁止保存，请稍后重试');
         throw error;
     }
 
     settingsLoaded = true;
+    if (typeof localStorage !== 'undefined') {
+        startNovelReferenceCleanup().catch(error => console.warn('[DrawSettings] 无法恢复角色参考图清理', error));
+    }
     return settingsCache;
 }
 
@@ -226,40 +193,101 @@ export function getSharedDrawSettings() {
     return settingsCache;
 }
 
+export function getSharedMessageFilterRules() {
+    const rules = getSharedDrawSettings().messageFilterRules;
+    return rules.length ? rules : DEFAULT_MESSAGE_FILTER_RULES;
+}
+
+// 同一存储文件的跨所有者更新也只上传一次，存储确认后才发布共享运行时视图。
+export async function updateDrawSettingsRootPersistent(mutator, { silent = true } = {}) {
+    if (!settingsLoaded || !settingsCache) {
+        throw Object.assign(new Error(API_PRESET_COPY.notLoaded), { code: 'DRAW_SETTINGS_NOT_LOADED' });
+    }
+    const storage = await getStorage();
+    let committed;
+    const ok = await storage.updateAndSave(async (storageRoot) => {
+        committed = await mutator(storageRoot[SERVER_FILE_KEY] || {});
+        storageRoot[SERVER_FILE_KEY] = committed;
+    }, { silent });
+    if (ok === false) return null;
+    settingsCache = normalizeSharedDrawSettings(committed);
+    return committed;
+}
+
+async function startNovelReferenceCleanup() {
+    const [{ getRequestHeaders }, { getCurrentUserHandle }] = await Promise.all([
+        import('../../../../../../../script.js'),
+        import('../../../../../../user.js'),
+    ]);
+    const storage = await getStorage();
+    resumeNovelReferenceCleanup({
+        getOwner: getCurrentUserHandle,
+        getHeaders: getRequestHeaders,
+        hasPendingWork: () => hasPendingNovelReferenceWork(getRequestHeaders),
+        async readBindings() {
+            const response = await fetch(`/user/files/${storage.filename}`, {
+                cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(5000), headers: getRequestHeaders(),
+            });
+            if (response.status === 404) return new Set();
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const saved = (await response.json())?.[SERVER_FILE_KEY];
+            if (!saved || !Array.isArray(saved.characterTags)) throw new Error('无法确认角色图库绑定');
+            return new Set(saved.characterTags.map(character => character.novelReferenceFile));
+        },
+    });
+}
+
 export async function updateSharedDrawSettingsPersistent(mutator, okText = '已保存', options = {}) {
-    const { notify = false, silent = true } = options;
+    const { notify = false, silent = true, editNovelReference = false } = options;
     if (!settingsLoaded || !settingsCache) {
         console.error('[DrawSettings] 配置尚未成功加载，拒绝保存');
-        if (window.toastr) toastr.error('共享画图配置尚未成功加载，已禁止保存');
+        drawNotify.error('共享画图配置尚未成功加载，已禁止保存');
         return false;
     }
-    const previous = cloneSettingsObject(settingsCache);
-
+    let releaseReferences;
     try {
-        const storage = await getStorage();
-        const ok = await storage.updateAndSave(async (storageRoot) => {
-            const saved = storageRoot[SERVER_FILE_KEY];
-            const current = normalizeSharedDrawSettings(saved || settingsCache);
+        const committed = await updateDrawSettingsRootPersistent(async (saved) => {
+            const current = normalizeSharedDrawSettings(saved);
             const draft = cloneSettingsObject(current);
             if (typeof mutator === 'function') {
                 await mutator(draft);
             }
+            const oldById = new Map(current.characterTags.map(character => [character.id, character.novelReferenceFile]));
+            if (!editNovelReference) {
+                // Other drawing settings pages also save the whole shared library.
+                for (const character of draft.characterTags) {
+                    if (!oldById.has(character.id)) continue;
+                    const file = oldById.get(character.id);
+                    if (file) character.novelReferenceFile = file;
+                    else delete character.novelReferenceFile;
+                }
+            }
             const next = normalizeSharedDrawSettings(draft);
+            const retained = new Set(next.characterTags.map(character => character.novelReferenceFile));
+            const original = new Set([...oldById.values()].filter(Boolean));
+            const retired = [...original].filter(file => !retained.has(file));
+            const restored = [...retained].filter(file => file && !original.has(file));
+            if (retired.length || restored.length) {
+                const { getCurrentUserHandle } = await import('../../../../../../user.js');
+                const owner = getCurrentUserHandle();
+                releaseReferences = holdNovelReferenceFiles(owner, [...retired, ...restored]);
+                // Record before the write, including requests whose outcome becomes uncertain.
+                queueNovelReferenceCleanup(owner, retired);
+            }
             next.updatedAt = Date.now();
-            settingsCache = next;
-            storageRoot[SERVER_FILE_KEY] = mergeSharedDrawSettingsIntoStorageRoot(saved, next);
+            return mergeSharedDrawSettingsIntoStorageRoot(saved, next);
         }, { silent });
-        if (ok !== false) {
-            if (notify && window.toastr) toastr.success(okText);
+        if (committed) {
+            if (notify) drawNotify.success(okText);
             return true;
         }
-        if (notify && window.toastr) toastr.error('保存失败');
-        settingsCache = previous;
+        if (notify) drawNotify.error('保存失败');
         return false;
     } catch (error) {
         console.error('[DrawSettings] 保存共享画图设置失败:', error);
-        settingsCache = previous;
-        if (notify && window.toastr) toastr.error(`保存失败：${error?.message || '网络异常'}`);
+        if (notify) drawNotify.error(`保存失败：${error?.message || '网络异常'}`);
         return false;
+    } finally {
+        releaseReferences?.();
     }
 }

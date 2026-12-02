@@ -1,3 +1,4 @@
+import { getTextApiRepository } from '../../text-api/repository.js';
 import { extension_settings } from "../../../../../../extensions.js";
 import { EXT_ID } from "../../../core/constants.js";
 import { xbLog } from "../../../core/debug-core.js";
@@ -6,10 +7,10 @@ import { SUMMARY_CONFIG_LOCAL_STORAGE_KEY, writeSummaryConfigLocalCache } from '
 import { CHARACTER_ALIAS_OUTPUT_TEMPLATE } from './character-aliases.js';
 import { EVENT_MEMORY_ROLES } from "./events.js";
 import { DEFAULT_SUMMARY_DELAY_FLOORS, normalizeSummaryDelayFloors } from './summary-delay.js';
+import { normalizeRecallTimeoutSec, normalizeRerankTimeoutSec, normalizeQueryEmbeddingTimeoutSec } from './recall-settings.js';
 import { DEFAULT_MEMORY_MAINTENANCE_ENABLED } from '../maintenance/settings.js';
 import {
-    SUMMARY_ALIAS_RULES, SUMMARY_ARC_RULES, SUMMARY_EVENT_STYLE_RULES, SUMMARY_FACT_TRACKING_RULES,
-    SUMMARY_FACT_UPDATE_RULES, SUMMARY_MEMORY_ROLE_RULES, SUMMARY_PLAIN_STYLE_RULES, SUMMARY_RELATION_TREND_RULES,
+    SUMMARY_ALIAS_RULES, SUMMARY_FACT_UPDATE_RULES, buildSummaryAssistantDocPrompt,
 } from './generation-rules.js';
 
 const MODULE_ID = "summaryConfig";
@@ -27,16 +28,13 @@ export const DEFAULT_SUMMARY_SYSTEM_PROMPT = `Story Analyst: This task involves 
 [Read the settings for this task]
 <task_settings>
 Incremental_Summary_Requirements:
-  - Incremental_Only: 只提取新对话中的新增要素，绝不重复已有总结
+  - Incremental_Only: 对照已有总结处理新对话，各字段的更新方式见输出要求
   - Output_Language: 所有自由文本总结字段使用本批新对话的主要语言；混合语言时跟随主要叙事语言，并保留原文人名、专名和引语。JSON 键、事件 memoryRole、关键词 weight、关系 trend 及其他协议固定值保持规定值，不翻译
-  - Event_Granularity: 记录有叙事价值的事件，而非剧情梗概
-  - Memory_Album_Style: 形成有细节、有温度、有记忆点的回忆册
-  - Retrieval_Readiness: event.summary 必须面向未来召回，不得写成泛化剧情概括
   - Event_Memory_Role: Identify what each event leaves for later context, using the Memory Role definitions below.
   - Causal_Chain: causedBy links an event to its direct causes or explicit motives. Reference syntax is defined in Event References below.
   - Character_Dynamics: 识别新角色，追踪关系趋势
   - Arc_Tracking: 更新角色弧光轨迹与成长进度
-  - Fact_Tracking: 维护 SPO 三元组知识图谱。追踪生死、物品归属、位置、关系、稳定辨识性身体特征等硬性事实。采用 KV 覆盖模型（s+p 为键）。
+  - Fact_Tracking: 记录已确认的事实及其变化，写法见输出要求中的 factUpdates 规则。
 </task_settings>
 ---
 Story Analyst:
@@ -74,7 +72,6 @@ interaction_mode:
 execution_context:
   summary_active: true
   incremental_only: true
-  memory_album_style: true
   fact_tracking: true
 \`\`\`
 ---
@@ -91,21 +88,9 @@ export const DEFAULT_MEMORY_PROMPT_TEMPLATE = `以上是还留在眼前的对话
 {$剧情记忆}
 这些记忆是真实的，请自然地记住它们，并结合当前剧情理解事件距今多久。`;
 
-export const DEFAULT_SUMMARY_ASSISTANT_DOC_PROMPT = `
-Summary Specialist:
-Acknowledged. Now reviewing the incremental summarization specifications:
-
-${SUMMARY_MEMORY_ROLE_RULES}
-
-${SUMMARY_EVENT_STYLE_RULES}
-
-${SUMMARY_RELATION_TREND_RULES}
-
-${SUMMARY_ARC_RULES}
-
-${SUMMARY_FACT_TRACKING_RULES}
-
-Ready to process incremental summary requests with strict deduplication.`;
+export function getSummaryAssistantDocPrompt(config = getSummaryPanelConfig()) {
+    return buildSummaryAssistantDocPrompt(config.prompts?.summaryStyle);
+}
 
 export const DEFAULT_SUMMARY_ASSISTANT_ASK_SUMMARY_PROMPT = `
 Summary Specialist:
@@ -135,8 +120,9 @@ ACKNOWLEDGED. Beginning structured JSON generation:
 
 export const DEFAULT_SUMMARY_USER_JSON_FORMAT_PROMPT = `
 ## Output Rule
-Generate a single valid JSON object with INCREMENTAL updates only.
+Generate a single valid JSON object. Add new events and update changed records as described below.
 events is an array, including [] when this batch has no new events. Other update arrays may be omitted when unchanged.
+整份输出3000字以内。
 
 ## Event References
 The application assigns permanent event IDs in events array order when saving.
@@ -147,19 +133,25 @@ Each reference points to a different event, never the event containing it.
 Each summary ends with one source marker (#X-Y), or (#X) for one floor. X and Y are floor numbers from the supplied new dialogue, with X <= Y.
 
 ## Mindful Approach
-Before generating, observe the USER and analyze carefully:
-- What NEW plot turns, relationship changes, or fact changes happened in this round?
-- Where is the boundary between existing events and the new content?
-- Which concrete details are worth preserving for future recall?
-- What NEW events occurred (not in existing summary)?
-- What NEW characters appeared for the first time?
-- What relationship CHANGES happened?
-- What arc PROGRESS was made?
-- What facts changed? (status/position/ownership/relationships/stable distinctive physical traits)
+生成前，对照新对话和已有总结，确认：
+- 哪些事件已经记过，哪些是本次新发生的？
+- 新事件中，哪些人物、地点、物件、动作和原话值得留下？
+- 哪些角色首次出现，哪些已有角色发生了变化？
+- 哪些事实或人物关系有了新的情况？
 
-${SUMMARY_FACT_UPDATE_RULES}
+## keywords：全局剧情标签
+keywords 用于面板展示，也会作为已有总结提供给下一次生成总结的模型。
+综合已有总结和新对话，给出 3～8 个标签，每个 2～5 字，表达贯穿剧情的主题、冲突、关系或核心设定。
+有调整时输出完整一组标签，它会替换旧的一组，所以不是只补新词。没有调整时省略 keywords。
+weight 表示标签在整个剧情中的分量，填“核心”“重要”或“一般”。
+
+## events.title：事件标题
+标题会和时间一起显示在卡片正文前，并随记忆提供给后续角色扮演。
+可以用地点加事件名做标题，例如“黑鹭酒馆·拍欠条”；没有明确地点时只写事件名。
 
 ${SUMMARY_ALIAS_RULES}
+
+${SUMMARY_FACT_UPDATE_RULES}
 
 ## Output Format
 \`\`\`json
@@ -170,13 +162,13 @@ ${SUMMARY_ALIAS_RULES}
     "fact_changes": "识别到的事实变化概述"
   },
   "keywords": [
-    {"text": "综合历史+新内容的全剧情关键词(5-10个)", "weight": "核心|重要|一般"}
+    {"text": "剧情标签", "weight": "核心|重要|一般"}
   ],
   "events": [
     {
-      "title": "地点·事件标题",
-      "timeLabel": "事件发生时间（如：6月12日、搬入新家的第二晚）",
-      "summary": "回忆卡片。优先写成1句；信息确实过多时可写2句。必须保留正式人名、原文称呼/昵称、地点、物件、具体动作和可召回钩子，末尾标注楼层(#X-Y)",
+      "title": "事件标题",
+      "timeLabel": "事件发生时间，写法见 Event Summary Style",
+      "summary": "事件回忆卡片，写法见 Event Summary Style；来源楼层标记见 Event References",
       "participants": ["参与角色名，不要使用人称代词或别名，只用正式人名"],
       "memoryRole": "${EVENT_MEMORY_ROLES.join('|')}",
       "causedBy": []
@@ -195,15 +187,7 @@ ${SUMMARY_ALIAS_RULES}
   ]
 }
 \`\`\`
-
-## CRITICAL NOTES
-- 仅输出【增量】内容，已有事件绝不重复
-- summary 按 doc 中的“Event Summary Style”执行，不要写成泛化概括
-- keywords 是全局关键词，综合已有+新增
-- factUpdates 可为空数组
-- characterAliasUpdates 是可选字段；没有可靠的同一人依据时不要输出这个 key
-- 合法JSON，字符串值内部避免英文双引号
-${SUMMARY_PLAIN_STYLE_RULES}
+字符串值内部的引号用中文引号“”。
 </meta_protocol>`;
 
 export const DEFAULT_SUMMARY_ASSISTANT_CHECK_PROMPT = `Content review initiated...
@@ -225,13 +209,13 @@ All checks passed. Beginning incremental extraction...
 {
   "mindful_prelude":`;
 
-export const DEFAULT_SUMMARY_USER_CONFIRM_PROMPT = `怎么截断了！重新完整生成，只输出JSON，不要任何其他内容，3000字以内
+export const DEFAULT_SUMMARY_USER_CONFIRM_PROMPT = `怎么截断了！重新完整生成，只输出JSON，不要任何其他内容
 </Chat_History>`;
 
 export const DEFAULT_SUMMARY_USER_GENERATE_PROMPT = '下面重新生成完整JSON。';
-export const BUILTIN_SUMMARY_PROMPTS = Object.freeze({
+export const getSummaryPrompts = (config = getSummaryPanelConfig()) => ({
     summarySystemPrompt: DEFAULT_SUMMARY_SYSTEM_PROMPT,
-    summaryAssistantDocPrompt: DEFAULT_SUMMARY_ASSISTANT_DOC_PROMPT,
+    summaryAssistantDocPrompt: getSummaryAssistantDocPrompt(config),
     summaryAssistantAskSummaryPrompt: DEFAULT_SUMMARY_ASSISTANT_ASK_SUMMARY_PROMPT,
     summaryAssistantAskContentPrompt: DEFAULT_SUMMARY_ASSISTANT_ASK_CONTENT_PROMPT,
     summaryMetaProtocolStartPrompt: DEFAULT_SUMMARY_META_PROTOCOL_START_PROMPT,
@@ -324,6 +308,7 @@ function normalizeVectorConfig(rawVector = null) {
         enabled: !!rawVector?.enabled,
         engine: "online",
         l0Concurrency: Math.max(1, Math.min(50, Number(rawVector?.l0Concurrency) || 10)),
+        recallTimeoutSec: normalizeRecallTimeoutSec(rawVector?.recallTimeoutSec),
         l0Api: normalizeOpenAiCompatApiConfig(rawVector?.l0Api, {
             provider: sharedProvider,
             url: sharedUrl,
@@ -331,35 +316,39 @@ function normalizeVectorConfig(rawVector = null) {
             model: DEFAULT_L0_MODEL,
             supportedProviders: ["siliconflow", "openrouter", "custom"],
         }),
-        embeddingApi: normalizeOpenAiCompatApiConfig(rawVector?.embeddingApi, {
-            provider: DEFAULT_VECTOR_PROVIDER,
-            url: DEFAULT_L0_URL,
-            key: sharedKey,
-            model: DEFAULT_EMBEDDING_MODEL,
-            supportedProviders: ["siliconflow", "custom"],
-        }),
-        rerankApi: normalizeOpenAiCompatApiConfig(rawVector?.rerankApi, {
-            provider: DEFAULT_VECTOR_PROVIDER,
-            url: DEFAULT_L0_URL,
-            key: sharedKey,
-            model: DEFAULT_RERANK_MODEL,
-            supportedProviders: ["siliconflow", "custom"],
-        }),
+        embeddingApi: {
+            ...normalizeOpenAiCompatApiConfig(rawVector?.embeddingApi, {
+                provider: DEFAULT_VECTOR_PROVIDER,
+                url: DEFAULT_L0_URL,
+                key: sharedKey,
+                model: DEFAULT_EMBEDDING_MODEL,
+                supportedProviders: ["siliconflow", "custom"],
+            }),
+            timeoutSec: normalizeQueryEmbeddingTimeoutSec(rawVector?.embeddingApi?.timeoutSec),
+        },
+        rerankApi: {
+            ...normalizeOpenAiCompatApiConfig(rawVector?.rerankApi, {
+                provider: DEFAULT_VECTOR_PROVIDER,
+                url: DEFAULT_L0_URL,
+                key: sharedKey,
+                model: DEFAULT_RERANK_MODEL,
+                supportedProviders: ["siliconflow", "custom"],
+            }),
+            timeoutSec: normalizeRerankTimeoutSec(rawVector?.rerankApi?.timeoutSec),
+        },
     };
 }
 
 function createDefaultSummaryPanelConfig() {
     const defaults = {
         memoryMaintenanceEnabled: DEFAULT_MEMORY_MAINTENANCE_ENABLED,
-        api: { provider: "st", url: "", key: "", model: "", modelCache: [] },
-        gen: { temperature: null, top_p: null, top_k: null, presence_penalty: null, frequency_penalty: null },
         trigger: {
             enabled: false,
+            notifyOnComplete: false,
             interval: 20,
             delayFloors: DEFAULT_SUMMARY_DELAY_FLOORS,
             timing: "before_user",
             role: "system",
-            useStream: true,
             maxPerRun: 100,
             wrapperHead: "",
             wrapperTail: "",
@@ -373,6 +362,7 @@ function createDefaultSummaryPanelConfig() {
         textFilterRules: [...DEFAULT_FILTER_RULES],
         prompts: {
             memoryTemplate: DEFAULT_MEMORY_PROMPT_TEMPLATE,
+            summaryStyle: '',
         },
         vector: normalizeVectorConfig(),
     };
@@ -393,15 +383,10 @@ function assertSummaryConfigPersisted(expected, actual) {
     if (actual.memoryMaintenanceEnabled !== expected.memoryMaintenanceEnabled) {
         throw new Error('memory_maintenance_setting_not_saved');
     }
-
-    const expectedApi = expected?.api || {};
-    const actualApi = actual?.api || {};
-    const fields = ["provider", "url", "key", "model"];
-    for (const field of fields) {
-        if (String(actualApi[field] ?? "") !== String(expectedApi[field] ?? "")) {
-            throw new Error(`保存校验失败：API ${field} 未写入服务器`);
-        }
+    if (actual.prompts.summaryStyle !== expected.prompts.summaryStyle) {
+        throw new Error('写作要求未保存，请重试');
     }
+
 }
 
 function normalizeSummaryPanelConfig(rawConfig = null) {
@@ -428,21 +413,17 @@ function normalizeSummaryPanelConfig(rawConfig = null) {
 
     const result = {
         memoryMaintenanceEnabled: rawConfig.memoryMaintenanceEnabled === true,
-        api: { ...defaults.api, ...(rawConfig.api || {}) },
-        gen: { ...defaults.gen, ...(rawConfig.gen || {}) },
         trigger: { ...defaults.trigger, ...(rawConfig.trigger || {}) },
         ui: { ...defaults.ui, ...(rawConfig.ui || {}) },
         textFilterRules,
         prompts: {
             memoryTemplate: String(rawPrompts.memoryTemplate || defaults.prompts.memoryTemplate || "").trim()
                 || DEFAULT_MEMORY_PROMPT_TEMPLATE,
+            summaryStyle: String(rawPrompts.summaryStyle || '').trim(),
         },
         vector: normalizeVectorConfig(rawConfig.vector || null),
     };
 
-    if (String(result.api.provider || "").toLowerCase() === "custom") {
-        result.api.provider = "openai";
-    }
 
     if (result.trigger.timing === "manual") {
         result.trigger.timing = defaults.trigger.timing;
@@ -450,7 +431,8 @@ function normalizeSummaryPanelConfig(rawConfig = null) {
     } else if (!VALID_TRIGGER_TIMINGS.has(result.trigger.timing)) {
         result.trigger.timing = defaults.trigger.timing;
     }
-    if (result.trigger.useStream === undefined) result.trigger.useStream = true;
+    delete result.trigger.useStream;
+    result.trigger.notifyOnComplete = rawConfig?.trigger?.notifyOnComplete === true;
     result.trigger.delayFloors = normalizeSummaryDelayFloors(result.trigger.delayFloors);
     result.ui.hideSummarized = !!result.ui.hideSummarized;
     result.ui.keepVisibleCount = clampKeepVisibleCount(result.ui.keepVisibleCount);
@@ -459,7 +441,7 @@ function normalizeSummaryPanelConfig(rawConfig = null) {
     return result;
 }
 
-function setSummaryPanelConfigCache(config, { persistLocal = true } = {}) {
+function setSummaryPanelConfigCache(config, { persistLocal = false } = {}) {
     const normalized = normalizeSummaryPanelConfig(config);
     summaryPanelConfigCache = normalized;
     if (persistLocal) {
@@ -489,7 +471,10 @@ export function getSummaryPanelConfig() {
 export function saveSummaryPanelConfig(config) {
     try {
         const normalized = setSummaryPanelConfigCache(config);
-        CommonSettingStorage.set(SUMMARY_CONFIG_KEY, normalized).catch((e) => {
+        getTextApiRepository().then(repository => repository.load()).then(async () => {
+            await CommonSettingStorage.set(SUMMARY_CONFIG_KEY, normalized);
+            writeSummaryConfigLocalCache(normalized, (message, errorName) => xbLog.warn(MODULE_ID, message, errorName));
+        }).catch((e) => {
             xbLog.error(MODULE_ID, "保存面板配置失败", e);
         });
         return normalized;
@@ -516,7 +501,10 @@ export function saveVectorConfig(vectorCfg) {
         const parsed = ensureSummaryPanelConfigCache();
         parsed.vector = normalizeVectorConfig(vectorCfg || null);
         setSummaryPanelConfigCache(parsed);
-        CommonSettingStorage.set(SUMMARY_CONFIG_KEY, parsed).catch((e) => {
+        getTextApiRepository().then(repository => repository.load()).then(async () => {
+            await CommonSettingStorage.set(SUMMARY_CONFIG_KEY, parsed);
+            writeSummaryConfigLocalCache(parsed, (message, errorName) => xbLog.warn(MODULE_ID, message, errorName));
+        }).catch((e) => {
             xbLog.error(MODULE_ID, "保存向量配置失败", e);
         });
         return cloneConfig(parsed.vector);
@@ -527,13 +515,14 @@ export function saveVectorConfig(vectorCfg) {
 }
 
 export async function saveSummaryPanelConfigVerified(config) {
+    await (await getTextApiRepository()).load();
     const normalized = normalizeSummaryPanelConfig(config);
     await CommonSettingStorage.setAndSave(SUMMARY_CONFIG_KEY, normalized, { silent: false });
     CommonSettingStorage.clearCache();
     const savedConfig = await CommonSettingStorage.getStrict(SUMMARY_CONFIG_KEY, null);
     const savedNormalized = normalizeSummaryPanelConfig(savedConfig);
     assertSummaryConfigPersisted(normalized, savedNormalized);
-    setSummaryPanelConfigCache(savedNormalized);
+    setSummaryPanelConfigCache(savedNormalized, { persistLocal: true });
     return cloneConfig(savedNormalized);
 }
 

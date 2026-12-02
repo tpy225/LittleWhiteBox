@@ -7,6 +7,8 @@ const AUTO_DONE_KEYS = Object.freeze({
     novelai: 'xb_novel_auto_done',
     'sd-webui': 'xb_sd_auto_done',
     comfyui: 'xb_comfy_auto_done',
+    gemini: 'xb_gemini_auto_done',
+    openai: 'xb_openai_auto_done',
 });
 
 function requireMessage(message) {
@@ -74,6 +76,7 @@ export function createDrawRunMarker({
     provider,
     sourceHash,
     targetHash,
+    sourceLength,
     createdAt = Date.now(),
     cancelRequestedAt,
     automatic,
@@ -98,6 +101,7 @@ export function createDrawRunMarker({
         provider: normalizedProvider,
         sourceHash: normalizedHash,
         targetHash: normalizedTargetHash,
+        ...(Number.isSafeInteger(sourceLength) && sourceLength >= 0 ? { sourceLength } : {}),
         createdAt: Math.floor(timestamp),
         ...(cancellationTime > 0 ? { cancelRequestedAt: Math.floor(cancellationTime) } : {}),
         ...(automatic === true ? { automatic: true } : {}),

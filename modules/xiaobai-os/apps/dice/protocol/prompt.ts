@@ -1,6 +1,6 @@
-import { ACTION_CHECK_DC_RANGES, type ActionCheckDifficulty } from '../domain/action-check.js';
+import { ACTION_CHECK_DC_RANGES, ACTION_CHECK_REQUEST_FIELDS, type ActionCheckDifficulty } from '../domain/action-check.js';
 import { MAX_ACTION_CHECKS, referencedActionChecks, isCheckContinuationPoint, type ActionCheckRecord } from '../domain/check-records.js';
-import { ACTION_CHECK_EXAMPLE, ACTION_CHECK_FIELDS } from './request.js';
+import { ACTION_CHECK_EXAMPLE } from './request.js';
 import { ACTION_CHECK_CLOSE, ACTION_CHECK_OPEN } from './markup.js';
 import type { ActionCheckFrequency, ActionCheckRule } from '../types.js';
 import { COC7_DOMAIN, COC7_RESULT_GUIDANCE, coc7RequestContract } from './coc7-contract.js';
@@ -25,8 +25,10 @@ const INTIMACY_CHECK_SCOPE = 'Whether intimacy happens or continues, and each ch
 
 export function projectActionCheckResults(records: readonly ActionCheckRecord[]) {
     return records.map(record => record.rule === 'coc7' ? { rule: record.rule, ...record.request, result: record.result,
+        ...(record.context ? { context: record.context } : {}),
         ...(record.resolution ? { resolution: record.resolution } : {}) }
-        : { rule: record.rule, ...record.request, roll: record.roll, dc: record.dc, outcome: record.outcome });
+        : { rule: record.rule, ...record.request, roll: record.roll, dc: record.dc, outcome: record.outcome,
+            ...(record.context ? { context: record.context } : {}) });
 }
 
 function escapePromptMacros(json: string): string {
@@ -56,9 +58,12 @@ export function buildActionCheckRules(frequency: ActionCheckFrequency, rule: Act
         + 'Requesting a check pauses the current chat message before the outcome; it does not finish the message.\n'
         + 'Stop after the request and omit end-of-message formats such as status panels at this pause.\n'
         + (rule === 'coc7' ? coc7RequestContract() : 'Fields: nonempty strings; omit unused optional fields.\n'
-        + Object.entries(ACTION_CHECK_FIELDS).map(([name, spec]) => `${name} (${spec.required ? 'required' : 'optional'}, max ${spec.maxLength} chars): ${spec.description}`).join('\n')
-        + '\ndifficulty (required): '
-        + Object.entries(ACTION_CHECK_DC_RANGES).map(([name, { min, max }]) => `${name} (DC ${min === max ? min : `${min}–${max}`}, ${D20_DIFFICULTY_GUIDANCE[name as ActionCheckDifficulty]})`).join('; ') + '.\n'
+        + Object.entries(ACTION_CHECK_REQUEST_FIELDS).map(([name, spec]) => `${name} (${spec.required ? 'required' : 'optional'}${spec.type === 'string' ? `, max ${spec.maxLength} chars` : ''}): ${spec.description}`
+            + (spec.type === 'enum' ? ' ' + spec.values.map(value => {
+                const difficulty = value as ActionCheckDifficulty;
+                const { min, max } = ACTION_CHECK_DC_RANGES[difficulty];
+                return `${value} (DC ${min === max ? min : `${min}–${max}`}, ${D20_DIFFICULTY_GUIDANCE[difficulty]})`;
+            }).join('; ') + '.' : '')).join('\n') + '\n'
         + `Example:\n${ACTION_CHECK_EXAMPLE}\n`);
     return `<dice_context>\n${domain + contract}</dice_context>`;
 }
@@ -97,7 +102,8 @@ export function buildActionCheckContinuation(body: string, records: readonly Act
         'Failure leaves the objective unachieved; the scene continues from there.',
         'Critical success achieves the objective with a modest extra benefit tied to it.',
         'Critical failure leaves the objective unachieved and adds a setback arising from the attempt itself.',
-        'Scale any extra benefit or setback to the stakes.',
+        'The success and failure fields describe alternative consequences; narrate only the one selected by the recorded verdict. Optional context is background, not another outcome.',
+        'Scale any extra benefit or setback to that consequence and the attempt.',
         'Skip new-message opening formats: opening markers (such as <-begin-response->), introductory phrases (such as “好的，这是你需求的最终输出：”), and written reasoning blocks (such as <think> or <thinking>).',
         'Use normal end-of-response formatting, such as status panels, when finishing the reply, not when pausing for another check.',
         ...(availability ? [availability] : []),

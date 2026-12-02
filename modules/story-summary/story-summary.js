@@ -1,3 +1,6 @@
+import { handleTextApiRequest } from '../text-api/host.js';
+import { captureMemoryPlacement, createMemoryInjection } from './generate/injection-placement.js';
+import { requestFloors, getMemoryToolProjection } from './generate/placement-host.js';
 // ═══════════════════════════════════════════════════════════════════════════
 // Story Summary - 主入口
 //
@@ -9,35 +12,41 @@
 // ═══════════════════════════════════════════════════════════════════════════
 
 import { getContext } from "../../../../../extensions.js";
+import { loadSharedAgentSettings, saveSharedAgentSettings } from '../agent-core/settings-repository.js';
+import { pullModelsForProvider } from '../agent-core/model-list.js';
 import {
     event_types,
     extension_prompts,
     extension_prompt_types,
     extension_prompt_roles,
-    getRequestHeaders,
+    getExtensionPromptMaxDepth,
     chat_metadata,
 } from "../../../../../../script.js";
 import { EXT_ID, extensionFolderPath } from "../../core/constants.js";
+import { getSafeViewportStyles, observeViewport } from '../../shared/common/viewport.js';
 import { xbLog, CacheRegistry } from "../../core/debug-core.js";
-import { formatErrorDetails } from '../../core/error-details.js';
 import { createModuleEvents } from "../../core/event-manager.js";
 import { postToIframe, isTrustedMessage } from "../../core/iframe-messaging.js";
 import { createMessageButtonOwnership } from "../../core/message-button-ownership.js";
 import { STORY_SUMMARY_TOGGLE_EVENT } from './runtime-events.js';
+import { isXiaobaiMasterEnabled } from './runtime-gate.js';
 import { initChatDeletionLifecycle } from './chat-deletion-lifecycle.js';
 import { createMemoryMaintenanceHost } from './maintenance/host.js';
+import { createSummaryDiagnostics } from './summary-diagnostics.js';
+import { MEMORY_CHAT_MESSAGES } from './maintenance/chat-contract.js';
 import { SUMMARY_FEEDBACK_COPY } from './feedback-copy.js';
+import { SUMMARY_TRANSFER_COPY } from './transfer-copy.js';
+import { summaryFailureReason } from './summary-failure.js';
 import {
     clearEmbeddingFailureNotice,
     clearRecallFailureNotice,
     createRecallRetryNotice,
     notifyRecallFailure,
     notifySummaryStartupFailure,
-    notifyUnconfirmedMemory,
+    shouldNotifyMemoryFailure,
     runClearWithFeedback,
 } from './user-feedback.js';
-import { initAfterAiGate, notifyAfterAiHint, registerAfterAiHandler } from "../../core/after-ai-gate.js";
-import { getDefaultApiPrefix, resolveApiBaseUrl } from "../../shared/common/openai-url-utils.js";
+import { initAfterAiGate, notifyAfterAiHint, registerAfterAiHandler, waitForAfterAiReady } from "../../core/after-ai-gate.js";
 import {
     commitIfSignalActive,
     createAbortError,
@@ -49,14 +58,10 @@ import {
     registerGenerateInterceptor,
     unregisterGenerateInterceptor,
 } from "../../shared/common/generate-interceptor.js";
-import {
-    fetchHostOpenAICompatibleModels,
-    setHostChatCompletionsRequestHeadersProvider,
-} from "../../shared/host-llm/chat-completions/client.js";
 
 // config/store
 import {
-    BUILTIN_SUMMARY_PROMPTS,
+    getSummaryPrompts,
     getSettings,
     getSummaryPanelConfig,
     getVectorConfig,
@@ -79,6 +84,7 @@ import {
     clearSummaryData,
     getRollbackOnceTargetEndMesId,
     isSummaryConsumable,
+    isSummarySourceValid,
     getPublishedSummaryStore,
     extractRelationshipsFromFacts,
 } from "./data/store.js";
@@ -97,7 +103,7 @@ import { formatStorySummaryL2Events } from "./prompt-events.js";
 import { projectStoryCharacters } from "./prompt-characters.js";
 import { getAutoSummaryPlan } from './generate/summary-trigger.js';
 import { buildEventVectorText, selectMissingEventVectorPairs } from './vector/pipeline/event-vector-input.js';
-import { createHideStateController } from './hide-state.js';
+import { createHideStateController, countOwnedHidden, HIDE_OWNERSHIP_CLAIMED_KEY } from './hide-state.js';
 
 // prompt text builder
 import {
@@ -109,22 +115,24 @@ import {
     getRecallPrefetchStartAction,
 } from "./generate/recall-prefetch.js";
 import { selectBestStoryMemoryResult } from "./generate/story-memory-result.js";
-import { createRecallReuse, recallConfigKey } from './generate/recall-reuse.js';
+import { createRecallReuse, recallConfigKey, getRecallConfigChange } from './generate/recall-reuse.js';
 import { createRecallDiagnostics, formatRecallDiagnostics, formatRecallReuseDiagnostics, recordRecallFallback } from './recall-diagnostics.js';
-import { RECALL_TIMEOUT_MS, RECALL_TIMEOUT_REASONS, recallFailureNotice, recallCancellationNotice } from './generate/recall-failure.js';
+import { RECALL_TIMEOUT_REASONS, recallFailureNotice, recallCancellationNotice } from './generate/recall-failure.js';
 import { runRequiredRecall } from './generate/required-recall.js';
 import { isGenerating } from '../../shared/common/sillytavern-generation-state.js';
 
 // summary generation
 import { runSummaryGeneration } from "./generate/generator.js";
-import { createSummaryGenerationCancelledError } from "./generate/llm.js";
+import { createSummaryGenerationCancelledError, isSummaryGenerationCancelledError } from "./generate/llm.js";
 
 // vector service
-import { embed, getEngineFingerprint } from "./vector/utils/embedder.js";
+import { getEngineFingerprint } from "./vector/utils/embedder.js";
+import { embedForStorage, acknowledgeStoredEmbeddings, retryStoredEmbeddings, forgetStoredEmbeddings } from './vector/runtime/embedding-receipts.js';
 import { testL0Service } from "./vector/llm/llm-service.js";
 import { testRerankService } from "./vector/llm/reranker.js";
-import { isRetryableEmbeddingFailure } from "./vector/llm/embedding-failure.js";
 import { buildVectorIntegrityIssues } from "./vector/integrity-policy.js";
+import { planVectorRecovery, mergeVectorRecoveryFailures, classifyVectorRecoveryFailure } from './vector/integrity-recovery.js';
+import { validateCurrentSources } from './vector/storage/current-source-validation.js';
 import { createEmbeddingConnection } from './vector/embedding-connection.js';
 import { createServiceTests } from './vector/service-tests.js';
 
@@ -208,8 +216,17 @@ import {
 import { invalidateLexicalIndex, warmupIndex, addEventDocuments, addChunkDocuments, clearChunkDocuments, removeEventDocuments, removeDocumentsByFloor, removeDocumentsFromFloor, replaceEventDocuments } from "./vector/retrieval/lexical-index.js";
 import { trackVectorActivity } from './vector/runtime/vector-activity.js';
 import { checkVectorCacheConsistency, recordVectorCacheDiagnostic } from './vector/storage/package/service.js';
+import { orphanVectorIds } from './vector/utils/vector-source.js';
 import { createMessageSourceTracker } from './data/message-sources.js';
+import { getChatIdentity } from './data/chat-identity.js';
+import { applySummarySectionEdit } from './data/section-edits.js';
+import { applyGraphChoices, getArchiveCharacters } from './data/relation-graph.js';
+import { sameMemory } from './maintenance/domain.js';
 import { retainSourceChange, synchronizeSourceCaches } from './data/source-sync.js';
+import { observeAsyncCallback, observeBackgroundTask } from '../../shared/common/async-errors.js';
+
+const handleFrameMessageEvent = observeAsyncCallback(handleFrameMessage, { source: import.meta.url, operation: "handleFrameMessage" });
+
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 常量
@@ -227,8 +244,13 @@ const serviceTests = createServiceTests({
     probes: { l0: testL0Service, rerank: testRerankService },
     onStatus: (target, state) => postToFrame({ type: 'VECTOR_ONLINE_STATUS', target, ...state }),
 });
+const summaryDiagnostics = createSummaryDiagnostics();
 const memoryMaintenance = createMemoryMaintenanceHost({
-    canRun: () => isStorySummaryConsumableForCurrentChat() && !messageSources.inspect(getContext()),
+    hasGraphPeople: store => !!store.removedGraphPeople?.length || getArchiveCharacters(buildFramePayload(store)).length > 0,
+    saveGraphChoices: (identity, changes, signal) => saveRelationGraph(identity, changes, null, signal),
+    prepareInput: ensureHideOwnership,
+    readSummaryDiagnostics: args => summaryDiagnostics.read(getChatIdentity(getContext()), args),
+    isEnabled: () => isStorySummaryEnabledForCurrentChat(),
     invalidateRecall: () => {
         recallReuse.invalidate();
     },
@@ -239,24 +261,26 @@ const memoryMaintenance = createMemoryMaintenanceHost({
         refreshEntityLexiconAndWarmup();
         postToFrame({ type: 'SUMMARY_FULL_DATA', payload: buildFramePayload(getSummaryStore()) });
     },
-    changed: () => {
-        reportUnconfirmedMemory();
-        void sendMemoryMaintenanceResults();
+    chatChanged: payload => postToFrame({ type: MEMORY_CHAT_MESSAGES.state, payload }),
+    changed: payload => {
+        if (payload?.stateOnly) postToFrame({ type: 'MEMORY_MAINTENANCE_RESULTS', payload });
+        else observeBackgroundTask(sendMemoryMaintenanceResults(), { source: import.meta.url, operation: 'changed' });
     },
 });
 
-function reportUnconfirmedMemory() {
-    return notifyUnconfirmedMemory(getMemoryCommitState(), chat_metadata.extensions?.[EXT_ID]);
-}
-
 async function sendMemoryMaintenanceResults(offset = 0) {
     const chatId = getContext()?.chatId;
+    const identity = memoryMaintenance.chat.identity;
     try {
         const payload = await memoryMaintenance.results(offset);
-        if (getContext()?.chatId === chatId) postToFrame({ type: 'MEMORY_MAINTENANCE_RESULTS', payload: { ...payload, offset } });
+        if (memoryMaintenance.chat.identity === identity) {
+            const failures = vectorRecoveryFailure?.chatId === chatId ? vectorRecoveryFailure.failures : [];
+            if (failures.length && !payload.index?.failure) payload.index = { status: 'pending', failure: classifyVectorRecoveryFailure(failures[0].result) };
+            postToFrame({ type: 'MEMORY_MAINTENANCE_RESULTS', payload: { ...payload, offset } });
+        }
     } catch (error) {
         xbLog.error(MODULE_ID, 'memory_maintenance_results_failed', error);
-        if (getContext()?.chatId === chatId) postToFrame({ type: 'MEMORY_MAINTENANCE_RESULTS', payload: {
+        if (memoryMaintenance.chat.identity === identity) postToFrame({ type: 'MEMORY_MAINTENANCE_RESULTS', payload: {
             chatId, items: [], next: null, state: { status: 'failed', code: 'load_failed' },
         } });
     }
@@ -264,10 +288,9 @@ async function sendMemoryMaintenanceResults(offset = 0) {
 const messageButtonOwnership = createMessageButtonOwnership();
 let saveChatSummaryState = context => context.saveMetadata();
 const iframePath = `${extensionFolderPath}/modules/story-summary/story-summary.html`;
-const VALID_SECTIONS = ["keywords", "events", "characters", "arcs", "facts"];
+const VALID_SECTIONS = ["keywords", "events", "arcs", "facts"];
 const MESSAGE_EVENT = "message";
-const SUMMARY_MODEL_FETCH_PROVIDERS = new Set(["openai"]);
-const SUMMARY_MODEL_FETCH_TIMEOUT_MS = 5000;
+const AUTO_SUMMARY_MAX_ATTEMPTS = 3;
 let chatSummaryStateChanging = false;
 let activeSummaryExecution = null;
 
@@ -278,22 +301,19 @@ function getStorySummaryEnablement() {
     const chatEnabled = hasChat
         ? getChatStorySummaryEnabled(chat_metadata, EXT_ID)
         : true;
-    const effectiveEnabled = hasChat && resolveStorySummaryEnabled(globalEnabled, chatEnabled);
+    const effectiveEnabled = isXiaobaiMasterEnabled() && hasChat && resolveStorySummaryEnabled(globalEnabled, chatEnabled);
     return { context, hasChat, globalEnabled, chatEnabled, effectiveEnabled };
 }
 
 export function getStorySummaryChatState() {
     const { context, hasChat, globalEnabled, chatEnabled, effectiveEnabled } = getStorySummaryEnablement();
-    const chat = context?.chat;
-    const consumable = effectiveEnabled
-        && isSummaryConsumable(getSummaryStore(), Array.isArray(chat) ? chat.length : 0);
     return {
         hasChat,
         chatId: context?.chatId || null,
+        chatIdentity: getChatIdentity(context),
         globalEnabled,
         chatEnabled,
         effectiveEnabled,
-        consumable,
         changing: chatSummaryStateChanging,
     };
 }
@@ -337,6 +357,7 @@ export async function setStorySummaryEnabledForCurrentChat(enabled) {
 
     // The host saves the entire metadata, including any pending memory draft.
     assertMemoryWritable(targetChatId);
+    const wasManagingVisibility = !!events && isStorySummaryEnabledForCurrentChat();
     chatSummaryStateChanging = true;
     setChatStorySummaryEnabled(targetMetadata, EXT_ID, nextEnabled);
     if (!nextEnabled) {
@@ -348,7 +369,7 @@ export async function setStorySummaryEnabledForCurrentChat(enabled) {
 
     try {
         notifyStorySummaryChatState();
-        if (!nextEnabled) clearHideState({ persist: false });
+        if (!nextEnabled && wasManagingVisibility) observeBackgroundTask(hideState.clear({ persist: false }), { source: import.meta.url, operation: 'setStorySummaryEnabledForCurrentChat' });
         await saveChatSummaryState(context);
 
         if (getContext()?.chatId === targetChatId && events) {
@@ -389,42 +410,6 @@ function compactRecallRuntimeStatsForLog(statsList = getRecallRuntimeStats()) {
     }).join(" | ");
 }
 
-async function fetchSummaryModelsForUi(payload = {}) {
-    const provider = String(payload?.provider || "").trim().toLowerCase() === "custom"
-        ? "openai"
-        : String(payload?.provider || "").trim().toLowerCase();
-    const baseUrl = String(payload?.url || "").trim();
-    const apiKey = String(payload?.apiKey || "").trim();
-
-    if (!SUMMARY_MODEL_FETCH_PROVIDERS.has(provider)) {
-        throw new Error("当前渠道不支持自动拉取模型");
-    }
-    if (!baseUrl) {
-        throw new Error("请先填写 API URL");
-    }
-    if (!apiKey) {
-        throw new Error("请先填写 API KEY");
-    }
-
-    const controller = new AbortController();
-    const timeoutMs = Math.max(1000, Number(payload?.timeoutMs) || SUMMARY_MODEL_FETCH_TIMEOUT_MS);
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-        setHostChatCompletionsRequestHeadersProvider(() => getRequestHeaders());
-        return await fetchHostOpenAICompatibleModels({
-            baseUrl: resolveApiBaseUrl(baseUrl, getDefaultApiPrefix(provider)),
-            apiKey,
-        }, { signal: controller.signal });
-    } catch (error) {
-        if (error?.name === "AbortError") {
-            throw new Error(`请求超时（>${Math.floor(timeoutMs / 1000)}s）`);
-        }
-        throw error;
-    } finally {
-        clearTimeout(timeoutId);
-    }
-}
-
 function logRecallRuntimeCheckpoint(label, extra = "") {
     const suffix = extra ? ` ${extra}` : "";
     xbLog.info(MODULE_ID, `[RecallRuntime] ${label}${suffix} stats=${compactRecallRuntimeStatsForLog()}`);
@@ -458,7 +443,8 @@ let frameReady = false;
 let currentMesId = null;
 let pendingFrameMessages = [];
 let lastRecallLogText = "";
-let lastSummaryStatus = { type: 'SUMMARY_STATUS', statusText: '' };
+let summaryStatusSequence = 0;
+let lastSummaryStatus = { type: 'SUMMARY_STATUS', statusText: '', statusId: summaryStatusSequence };
 /** @type {ReturnType<typeof createModuleEvents>|null} */
 let events = null;
 let afterAiGateDispose = null;
@@ -504,11 +490,15 @@ const vectorMaintenanceScheduler = createVectorMaintenanceScheduler({
     getContext,
     isStale: isChatStale,
     getQuietWaitMs: getBackgroundQuietWaitMs,
+    waitForReady: waitForAfterAiReady,
     run: maybeRunDelayedVectorMaintenance,
 });
 let vectorIntegrityTimer = null;
 // 完整性检查连续失败时的退避间隔（纯内存态，切聊天/停用/卸载即清零）。
 let vectorIntegrityRetryDelayMs = 0;
+// Last recovery outcome for this loaded chat; panel reads must not erase the
+// actionable failure or start another paid attempt. Cleared on lifecycle reset.
+let vectorRecoveryFailure = null;
 const pendingVectorMaintenanceByChat = new Map();
 const autoSummaryTimers = new Map();
 const LEXICAL_WARMUP_DEBOUNCE_MS = 3000;
@@ -575,12 +565,12 @@ function deferVectorIntegrityUntilMaintenance(chatId) {
     return true;
 }
 
-function finishVectorMaintenance(chatId, { forceIntegrityCheck = false, allowEventRepair = true, allowChunkRepair = true } = {}) {
+function finishVectorMaintenance(chatId, { forceIntegrityCheck = false, ...recoveryOptions } = {}) {
     const entry = pendingVectorMaintenanceByChat.get(chatId);
     const shouldCheckIntegrity = forceIntegrityCheck || entry?.reasons?.has('integrity-check');
     clearVectorMaintenance(chatId);
     if (shouldCheckIntegrity && !isChatStale(chatId)) {
-        scheduleVectorIntegrityCheck(2000, { allowEventRepair, allowChunkRepair });
+        scheduleVectorIntegrityCheck(2000, recoveryOptions);
     }
 }
 
@@ -599,10 +589,10 @@ function retryVectorMaintenanceAfterCancel(chatId) {
  * 后立即恢复完整性检查，让缺失告警和其他层修复继续运行。下一条 AI 消息或用户手动操作
  * 会重新触发一次维护，而不会在 API 配置错误时无限占用队列。
  */
-function stopVectorMaintenanceAfterFailure(chatId, { allowEventRepair = true, allowChunkRepair = true } = {}) {
+function stopVectorMaintenanceAfterFailure(chatId, recoveryOptions = {}) {
     if (!isBackgroundWorkLive(chatId)) return;
     clearVectorMaintenance(chatId);
-    scheduleVectorIntegrityCheck(0, { allowEventRepair, allowChunkRepair });
+    scheduleVectorIntegrityCheck(0, recoveryOptions);
 }
 
 let backupDeleteSupported = true;
@@ -610,7 +600,6 @@ let backupDeleteUnsupportedReason = '';
 let backupManagerCleanup = null;
 
 const EXT_PROMPT_KEY = "LittleWhiteBox_StorySummary";
-const MIN_INJECTION_DEPTH = 2;
 
 function formatSafeFailure(code, httpStatus = null) {
     const safeCode = String(code || 'unknown').replace(/[^a-z0-9_:-]/gi, '').slice(0, 80) || 'unknown';
@@ -625,22 +614,6 @@ function getL0FailureAdvice(code) {
         return '请先配置 L0 API Key，再点击“生成/补齐”继续；已完成楼层不会重复生成。';
     }
     return '请检查 L0 API、模型和网络后，再点击“生成/补齐”继续；已完成楼层不会重复生成。';
-}
-
-function getVectorFailureAdvice(code) {
-    if (code === 'fingerprint_mismatch') {
-        return '向量配置已经变化，请点击“完整重建”重新生成全部向量。';
-    }
-    if (code === 'embedding_config_missing') {
-        return '请先配置 Embedding API Key，再点击“补齐缺漏”继续。';
-    }
-    if (code === 'embedding_url_invalid') {
-        return '请检查 Embedding API URL，应为完整的 http:// 或 https:// 地址。';
-    }
-    if (['chunk_read_failed', 'state_vector_read_failed', 'state_vector_write_failed', 'chunk_write_failed', 'vector_write_failed', 'metadata_write_failed'].includes(code)) {
-        return '请确认浏览器存储可用且空间充足，刷新页面后再点击“补齐缺漏”继续。';
-    }
-    return '请检查 Embedding API、Key、额度和网络后，再点击“补齐缺漏”继续。';
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -698,11 +671,14 @@ function isSummaryGenerating() {
     return guard.isRunning('summary');
 }
 
-function beginSummaryExecution() {
+function beginSummaryExecution(automatic = false) {
     const { chatId } = getContext();
     if (!chatId) return null;
+    const identity = getChatIdentity(getContext());
     const execution = {
         chatId,
+        identity,
+        diagnosticRun: summaryDiagnostics.startRun(identity, automatic),
         controller: new AbortController(),
     };
     activeSummaryExecution = execution;
@@ -718,25 +694,43 @@ function cancelActiveSummaryExecution() {
     return true;
 }
 
-function finishSummaryExecution(execution) {
+function finishSummaryExecution(execution, release) {
     if (activeSummaryExecution === execution) {
         activeSummaryExecution = null;
     }
+    release();
+    notifySummaryState();
+    notifyStorySummaryChatState();
 }
 
 function isSummaryExecutionActive(execution) {
     return !!execution
         && !execution.controller.signal.aborted
         && activeSummaryExecution === execution
-        && getContext()?.chatId === execution.chatId;
+        && getChatIdentity(getContext()) === execution.identity;
 }
 
 function postSummaryExecution(execution, payload) {
     // A stopped run may still report its final status, but never into another chat/run.
-    if (activeSummaryExecution === execution && getContext()?.chatId === execution.chatId) {
-        if (payload.type === 'SUMMARY_ERROR') reportUnconfirmedMemory();
+    if (activeSummaryExecution === execution && getChatIdentity(getContext()) === execution.identity) {
         postToFrame(payload);
     }
+}
+
+function reportSummaryExecutionFailure(execution, error, { automatic = false, attempts = 1, stale = false } = {}) {
+    if (activeSummaryExecution !== execution || getChatIdentity(getContext()) !== execution.identity) return;
+    // A provider deadline may also be named AbortError; it is still a failure.
+    if (isSummaryGenerationCancelledError(error) || execution.controller.signal.aborted) {
+        postSummaryExecution(execution, { type: 'SUMMARY_STATUS', statusText: SUMMARY_FEEDBACK_COPY.summaryStopped });
+        return;
+    }
+    xbLog.error(MODULE_ID, SUMMARY_FEEDBACK_COPY.summaryFailed, error);
+    const uncertain = getMemoryCommitState() === 'unconfirmed' || error?.uncertain === true;
+    const message = SUMMARY_FEEDBACK_COPY.summaryRunEnded({
+        automatic, attempts, uncertain, stale, reason: summaryFailureReason(error),
+    });
+    postSummaryExecution(execution, { type: 'SUMMARY_ERROR', message, uncertain });
+    return message;
 }
 
 function assertSummaryExecutionActive(execution) {
@@ -745,8 +739,40 @@ function assertSummaryExecutionActive(execution) {
     }
 }
 
+async function prepareSummaryExecution(execution) {
+    await ensureCurrentSources(execution.controller.signal);
+    assertSummaryExecutionActive(execution);
+    // Confirmation can publish a saved result without another generation. Sync
+    // its visible projection here, including the no-new-content retry path.
+    await waitForSummaryPreparation(() => applyHideState(), execution.controller.signal);
+    assertSummaryExecutionActive(execution);
+    const store = getPublishedSummaryStore();
+    replaceEventDocuments(store?.json?.events || [], execution.chatId);
+    refreshEntityLexiconAndWarmup();
+    sendFrameFullData(store, getContext().chat?.length || 0);
+    await updateFrameStatsAfterSummary(store, execution);
+}
+
+async function runSummaryAttempt(execution, mesId, config, callbacks) {
+    const id = summaryDiagnostics.begin(execution.diagnosticRun);
+    try {
+        await prepareSummaryExecution(execution);
+        const result = await runSummaryGeneration(mesId, config, {
+            ...callbacks,
+            onProgress: progress => summaryDiagnostics.progress(id, progress),
+        }, { signal: execution.controller.signal, targetChatId: execution.chatId });
+        summaryDiagnostics.finish(id, result);
+        return result;
+    } catch (error) {
+        summaryDiagnostics.finish(id, { success: false, error,
+            cancelled: execution.controller.signal.aborted || isSummaryGenerationCancelledError(error) });
+        throw error;
+    }
+}
+
 function notifySummaryState() {
-    postToFrame({ type: "GENERATION_STATE", isGenerating: guard.isRunning('summary') });
+    postToFrame({ type: "GENERATION_STATE", isGenerating: guard.isRunning('summary')
+        && activeSummaryExecution?.identity === getChatIdentity(getContext()) });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -757,7 +783,10 @@ function postToFrame(payload) {
     if (payload?.type === "RECALL_LOG") {
         lastRecallLogText = String(payload.text || "");
     }
-    if (payload?.type === 'SUMMARY_STATUS' || payload?.type === 'SUMMARY_ERROR') lastSummaryStatus = payload;
+    if (payload?.type === 'SUMMARY_STATUS' || payload?.type === 'SUMMARY_ERROR') {
+        if (payload !== lastSummaryStatus) payload = { ...payload, statusId: ++summaryStatusSequence };
+        lastSummaryStatus = payload;
+    }
 
     const iframe = document.getElementById("xiaobaix-story-summary-iframe");
     if (!iframe?.contentWindow) return;
@@ -774,7 +803,7 @@ function flushPendingFrameMessages() {
     if (!iframe?.contentWindow) return;
     pendingFrameMessages.forEach((p) => postToIframe(iframe, p, "LittleWhiteBox"));
     pendingFrameMessages = [];
-    sendAnchorStatsToFrame();
+    observeBackgroundTask(sendAnchorStatsToFrame(), { source: import.meta.url, operation: "flushPendingFrameMessages" });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -859,6 +888,7 @@ async function handleAnchorGenerateNow(targetChatId, writeSession) {
                 commit: writeSession.commit,
                 shouldCancel: isCancelled,
                 retryFailedFloors: true,
+                persistence: 'confirmed',
             },
         );
         if (isCancelled() || result.cancelled) return;
@@ -871,7 +901,8 @@ async function handleAnchorGenerateNow(targetChatId, writeSession) {
     } catch (error) {
         if (error?.name === 'AbortError' || isCancelled()) return;
         xbLog.error(MODULE_ID, '记忆锚点生成失败', error);
-        await executeSlashCommand('/echo severity=error 记忆锚点生成失败：internal_error');
+        if (!shouldNotifyMemoryFailure(error)) return;
+        toastr.error(memorySaveError(error, 'anchors'), SUMMARY_FEEDBACK_COPY.title);
     } finally {
         await sendAnchorStatsToFrame();
     }
@@ -903,6 +934,7 @@ async function handleAnchorGenerate() {
     } finally {
         release();
         postToFrame({ type: "ANCHOR_GEN_PROGRESS", current: -1, total: 0 });
+        if (!isChatStale(targetChatId)) await refreshVectorIntegrity();
     }
 }
 
@@ -913,7 +945,7 @@ async function handleAnchorClear() {
     await runClearWithFeedback({
         kind: 'anchors',
         isCurrent: () => getContext()?.chatId === targetChatId,
-        reportUnconfirmed: reportUnconfirmedMemory,
+        getMemoryState: getMemoryCommitState,
         clear: () => runVectorWriteTask(
             { chatId: targetChatId, kind: 'clear-anchors', scope: VECTOR_WRITE_SCOPES.IO },
             async () => {
@@ -992,50 +1024,17 @@ async function generateVectorsNow(vectorCfg, targetChatId, writeSession) {
         });
         if (isCancelled()) return;
 
-        // Helper to embed with retry
-        const embedWithRetry = (texts, phase, currentBatchIdx, totalItems) => trackVectorActivity({
+        const receiptChatId = getChatIdentity(getContext());
+        const embedBatch = (texts, phase, currentBatchIdx, totalItems) => trackVectorActivity({
             chatId, phase: `rebuild-${phase.toLowerCase()}`, api: vectorCfg.embeddingApi,
             unit: phase === 'L0' ? 'atoms' : phase === 'L1' ? 'chunks' : 'events',
         }, async activity => {
+            if (isCancelled() || !isTargetActive()) return null;
             const batchUnits = phase === 'L0' ? texts.length / 2 : texts.length;
-            activity.update({ total: totalItems, completed: currentBatchIdx });
-            for (let attempt = 1; attempt <= 3; attempt++) {
-                if (isCancelled() || !isTargetActive()) return null;
-                try {
-                    activity.update({ state: 'embedding', activeUnits: batchUnits });
-                    const vectors = await embed(texts, vectorCfg, { signal: operationSignal });
-                    if (
-                        !Array.isArray(vectors)
-                        || vectors.length < texts.length
-                        || vectors.slice(0, texts.length).some(vector => !vector?.length)
-                    ) {
-                        throw new Error(`Embedding 响应数量不匹配: expect>=${texts.length}, got=${vectors?.length || 0}`);
-                    }
-                    activity.update({ completed: currentBatchIdx + batchUnits, activeUnits: 0 });
-                    return vectors;
-                } catch (e) {
-                    if (e?.name === "AbortError" || isCancelled() || !isTargetActive()) return null;
-                    xbLog.error(MODULE_ID, `${phase} 向量化单次失败`, e);
-                    if (attempt === 3 || !isRetryableEmbeddingFailure(e)) throw e;
-
-                    // 等待 60 秒重试
-                    activity.update({ state: 'retry-wait', activeUnits: 0 });
-                    const waitSec = 60;
-                    for (let s = waitSec; s > 0; s--) {
-                        if (isCancelled() || !isTargetActive()) return null;
-                        postToFrame({
-                            type: "VECTOR_GEN_PROGRESS",
-                            phase,
-                            current: currentBatchIdx,
-                            total: totalItems,
-                            message: `触发限流，${s}s 后重试...`
-                        });
-                        await new Promise(r => setTimeout(r, 1000));
-                    }
-                    postToFrame({ type: "VECTOR_GEN_PROGRESS", phase, current: currentBatchIdx, total: totalItems, message: "正在重试..." });
-                }
-            }
-            return null;
+            activity.update({ total: totalItems, completed: currentBatchIdx, state: 'embedding', activeUnits: batchUnits });
+            const vectors = await embedForStorage(texts, vectorCfg, { chatId: receiptChatId, signal: operationSignal });
+            activity.update({ completed: currentBatchIdx + batchUnits, activeUnits: 0 });
+            return vectors;
         });
 
         if (!atoms.length) {
@@ -1051,7 +1050,7 @@ async function generateVectorsNow(vectorCfg, targetChatId, writeSession) {
                 const semTexts = batch.map(a => a.semantic);
                 const rTexts = batch.map(a => buildRAggregateText(a));
 
-                const vectors = await embedWithRetry(semTexts.concat(rTexts), "L0", l0Completed, atoms.length);
+                const vectors = await embedBatch(semTexts.concat(rTexts), "L0", l0Completed, atoms.length);
                 if (!vectors) break; // cancelled
                 if (isCancelled() || !isTargetActive()) return;
 
@@ -1072,6 +1071,7 @@ async function generateVectorsNow(vectorCfg, targetChatId, writeSession) {
                 }));
                 if (isCancelled()) return;
                 await writeSession.commit(() => saveStateVectors(chatId, items, fingerprint));
+                acknowledgeStoredEmbeddings(semTexts.concat(rTexts), vectorCfg, { chatId: receiptChatId });
                 l0Completed += batch.length;
                 postToFrame({ type: "VECTOR_GEN_PROGRESS", phase: "L0", current: l0Completed, total: atoms.length });
             }
@@ -1110,7 +1110,7 @@ async function generateVectorsNow(vectorCfg, targetChatId, writeSession) {
                 const batch = allChunks.slice(i, i + batchSize);
                 const texts = batch.map(c => c.text);
 
-                const vectors = await embedWithRetry(texts, "L1", l1Completed, allChunks.length);
+                const vectors = await embedBatch(texts, "L1", l1Completed, allChunks.length);
                 if (!vectors) break; // cancelled
                 if (isCancelled() || !isTargetActive()) return;
 
@@ -1121,6 +1121,7 @@ async function generateVectorsNow(vectorCfg, targetChatId, writeSession) {
                 }));
                 if (isCancelled()) return;
                 await writeSession.commit(() => saveChunkVectors(chatId, items, fingerprint));
+                acknowledgeStoredEmbeddings(texts, vectorCfg, { chatId: receiptChatId });
                 l1Vectors = l1Vectors.concat(items);
                 l1Completed += batch.length;
                 postToFrame({ type: "VECTOR_GEN_PROGRESS", phase: "L1", current: l1Completed, total: allChunks.length });
@@ -1145,7 +1146,7 @@ async function generateVectorsNow(vectorCfg, targetChatId, writeSession) {
                 const batch = l2Pairs.slice(i, i + batchSize);
                 const texts = batch.map(p => p.text);
 
-                const vectors = await embedWithRetry(texts, "L2", l2Completed, l2Pairs.length);
+                const vectors = await embedBatch(texts, "L2", l2Completed, l2Pairs.length);
                 if (!vectors) break; // cancelled
                 if (isCancelled() || !isTargetActive()) return;
 
@@ -1156,6 +1157,7 @@ async function generateVectorsNow(vectorCfg, targetChatId, writeSession) {
                 }));
                 if (isCancelled()) return;
                 await writeSession.commit(() => saveEventVectorsToDb(chatId, items, fingerprint));
+                acknowledgeStoredEmbeddings(texts, vectorCfg, { chatId: receiptChatId });
                 l2Completed += batch.length;
                 postToFrame({ type: "VECTOR_GEN_PROGRESS", phase: "L2", current: l2Completed, total: l2Pairs.length });
             }
@@ -1176,76 +1178,104 @@ async function generateVectorsNow(vectorCfg, targetChatId, writeSession) {
     }
 }
 
-async function repairVectorsNow(vectorCfg, targetChatId, writeSession) {
-    const isCancelled = () => getContext()?.chatId !== targetChatId || !isVectorWriteSessionCurrent(writeSession);
-    if (isCancelled() || !vectorCfg?.enabled) return;
+async function repairVectorLayers(vectorCfg, targetChatId, writeSession, { layers = ['L1', 'L0', 'L2'], onProgress = null, onStage = null, shouldCancel = () => false, retryFailed = false } = {}) {
+    const identity = getChatIdentity(getContext());
+    const isCancelled = () => shouldCancel() || getContext()?.chatId !== targetChatId
+        || getChatIdentity(getContext()) !== identity || !isVectorWriteSessionCurrent(writeSession);
+    const failures = [];
+    const attempted = [];
+    let repaired = 0;
+    if (isCancelled() || !vectorCfg?.enabled) return { success: false, cancelled: true, repaired, failures };
     const meta = await getMeta(targetChatId);
-    if (isCancelled()) return;
-    const fingerprint = getEngineFingerprint(vectorCfg);
-    if (meta.fingerprint && meta.fingerprint !== fingerprint) {
-        await executeSlashCommand(`/echo severity=warning ${getVectorFailureAdvice('fingerprint_mismatch')}`);
-        return;
+    if (isCancelled()) return { success: false, cancelled: true, repaired, failures };
+    if (meta.fingerprint && meta.fingerprint !== getEngineFingerprint(vectorCfg)) {
+        return { success: false, repaired, failures: [{ phase: 'all', result: { code: 'fingerprint_mismatch' } }] };
     }
     const chat = [...(getContext()?.chat || [])];
-    if (!chat.length) return;
-    const progress = phase => (current, total) => postToFrame({
-        type: 'VECTOR_GEN_PROGRESS', phase, current, total,
-        message: total ? `${phase}：${current}/${total}` : `${phase} 无缺漏`,
-    });
+    if (!chat.length) return { success: false, cancelled: true, repaired, failures };
+    try {
+        validateCurrentSources({ chat, atoms: getStateAtoms(), events: getSummaryStore()?.json?.events || [] });
+    } catch (error) {
+        if (error.code !== 'source_invalid') throw error;
+        return { success: false, repaired, failures: [{ phase: 'all', result: { code: error.code, error } }] };
+    }
+    const progress = phase => (current, total) => onProgress?.(phase, current, total);
     const stages = [
         ['L1', () => repairMissingChunks({
             chatId: targetChatId, chat, vectorConfig: vectorCfg, signal: writeSession.signal,
             commit: writeSession.commit,
-            shouldCancel: isCancelled, onProgress: progress('L1'),
+            shouldCancel: isCancelled, onProgress: progress('L1'), retryFailed,
         })],
         ['L0', () => vectorizeMissingStateAtoms(targetChatId, progress('L0'), {
             vectorConfig: vectorCfg, signal: writeSession.signal, shouldCancel: isCancelled,
-            commit: writeSession.commit,
+            commit: writeSession.commit, retryFailed,
         })],
-        ['L2', () => repairMissingEventVectorsNow(targetChatId, writeSession, progress('L2'))],
+        ['L2', () => repairMissingEventVectorsNow(targetChatId, writeSession, progress('L2'), { retryFailed })],
     ];
-    const failures = [];
-    let repaired = 0;
     for (const [phase, run] of stages) {
-        if (isCancelled()) return;
-        postToFrame({ type: 'VECTOR_GEN_PROGRESS', phase, current: 0, total: 0, message: `检查 ${phase} 缺漏...` });
+        if (!layers.includes(phase)) continue;
+        if (isCancelled()) return { success: false, cancelled: true, repaired, failures };
+        attempted.push(phase);
+        onStage?.(phase);
         let result;
         try {
             result = await run();
         } catch (error) {
-            if (isCancelled()) return;
+            if (isCancelled()) return { success: false, cancelled: true, repaired, failures };
             xbLog.warn(MODULE_ID, `${phase} 向量补齐失败`, error);
-            result = {
-                success: false,
-                code: String(error?.code || 'repair_failed'),
-                ...(Number.isInteger(Number(error?.httpStatus)) ? { httpStatus: Number(error.httpStatus) } : {}),
-            };
+            result = { success: false, code: 'vector_repair_failed', error };
         }
-        const count = Number(result.repaired ?? result.vectorized ?? 0);
-        repaired += count;
+        repaired += Number(result.repaired ?? result.vectorized ?? 0);
         if (phase === 'L1' && !isChatStale(targetChatId) && result.chunks?.length) {
             addChunkDocuments(result.chunks, targetChatId);
             scheduleLexicalWarmup();
         }
-        if (isCancelled() || result.cancelled) return;
-        if (!result.success) failures.push(`${phase}（${formatSafeFailure(result.code, result.httpStatus)}）`);
+        if (isCancelled() || result.cancelled) return { success: false, cancelled: true, repaired, failures };
+        if (!result.success) {
+            failures.push({ phase, result });
+            break;
+        }
     }
-    if (failures.length) {
-        await executeSlashCommand(`/echo severity=warning 已补齐 ${repaired} 条向量；${failures.join('、')} 未完成，请检查 API 或存储后再点“补齐缺漏”。`);
-    } else {
-        await executeSlashCommand(`/echo severity=info ${repaired ? `已补齐 ${repaired} 条向量` : '已有材料的向量已完整'}`);
-    }
+    return { success: !failures.length, repaired, failures, attempted };
+}
+
+async function reportVectorRepairResult(targetChatId, result) {
+    if (result.cancelled || isChatStale(targetChatId)) return result;
+    const previous = vectorRecoveryFailure?.chatId === targetChatId ? vectorRecoveryFailure.failures : [];
+    const failures = result.failures.some(failure => failure.phase === 'all') ? result.failures
+        : mergeVectorRecoveryFailures(previous, result.attempted || [], result.failures);
+    vectorRecoveryFailure = failures.length ? { chatId: targetChatId, failures } : null;
+    const messages = result.failures
+        .filter(({ result }) => shouldNotifyMemoryFailure(result.error ?? result))
+        .map(({ result }) => SUMMARY_FEEDBACK_COPY.vectorIntegrity.manualFailure(classifyVectorRecoveryFailure(result)));
+    if (messages.length) await executeSlashCommand(`/echo severity=warning ${[...new Set(messages)].join('；')}`);
+    return result;
+}
+
+async function repairVectorsNow(vectorCfg, targetChatId, writeSession) {
+    const result = await repairVectorLayers(vectorCfg, targetChatId, writeSession, {
+        retryFailed: true,
+        onStage: phase => postToFrame({ type: 'VECTOR_GEN_PROGRESS', phase, current: 0, total: 0, message: `检查 ${phase} 缺漏...` }),
+        onProgress: (phase, current, total) => postToFrame({
+            type: 'VECTOR_GEN_PROGRESS', phase, current, total,
+            message: total ? `${phase}：${current}/${total}` : `${phase} 无缺漏`,
+        }),
+    });
+    return reportVectorRepairResult(targetChatId, result);
 }
 
 async function handleGenerateVectors(mode = 'rebuild') {
-    if (guard.isAnyRunning('anchor', 'vector')) {
-        postToFrame({ type: 'VECTOR_GEN_PROGRESS', current: -1, total: 0 });
-        await executeSlashCommand('/echo severity=info 向量或锚点任务正在运行，请稍后再试');
+    const targetChatId = getContext()?.chatId || '';
+    const identity = getChatIdentity(getContext());
+    const isCurrent = () => getChatIdentity(getContext()) === identity;
+    if (!targetChatId) return;
+    if (guard.isAnyRunning('summary', 'anchor', 'vector')) {
+        await executeSlashCommand(`/echo severity=info ${SUMMARY_FEEDBACK_COPY.vectorIntegrity.busy}`);
+        if (mode === 'repair' && isCurrent()) await sendMemoryMaintenanceResults();
         return;
     }
     const release = guard.acquire('vector');
     if (!release) return;
-    const targetChatId = getContext()?.chatId || '';
     try {
         const ready = ensureCurrentSources(null, { requireSummary: false });
         return await runVectorGenerationTask(
@@ -1256,32 +1286,50 @@ async function handleGenerateVectors(mode = 'rebuild') {
                 operationId: VECTOR_GENERATION_OPERATION,
                 ready,
             },
-            (writeSession) => {
+            async (writeSession) => {
+                if (!isCurrent() || !isVectorWriteSessionCurrent(writeSession)) return;
                 const currentConfig = getVectorConfig();
-                if (!currentConfig?.enabled) return;
-                return mode === 'repair'
-                    ? repairVectorsNow(currentConfig, targetChatId, writeSession)
-                    : generateVectorsNow(currentConfig, targetChatId, writeSession);
+                if (!currentConfig?.enabled) {
+                    await executeSlashCommand(`/echo severity=warning ${SUMMARY_FEEDBACK_COPY.vectorIntegrity.disabled}`);
+                    return;
+                }
+                // Retry authorization is consumed by each selected batch, not by
+                // clearing the whole chat before validation or queue admission.
+                if (mode === 'repair') return repairVectorsNow(currentConfig, targetChatId, writeSession);
+                validateCurrentSources({ chat: [...(getContext()?.chat || [])], atoms: getStateAtoms(), events: getSummaryStore()?.json?.events || [] });
+                retryStoredEmbeddings(identity);
+                return generateVectorsNow(currentConfig, targetChatId, writeSession);
             },
         );
     } catch (error) {
+        if (!isCurrent() || error?.name === 'AbortError') return;
         xbLog.error(MODULE_ID, '向量任务失败', error);
-        await executeSlashCommand('/echo severity=error 向量任务未完成，请检查 API 或存储后重试');
+        return await reportVectorRepairResult(targetChatId, {
+            success: false, failures: [{ phase: 'all', result: { code: error.code || 'vector_preparation_failed', error } }],
+        });
     } finally {
         release();
-        postToFrame({ type: 'VECTOR_GEN_PROGRESS', current: -1, total: 0 });
-        await sendVectorStatsToFrame();
+        if (isCurrent()) {
+            postToFrame({ type: 'VECTOR_GEN_PROGRESS', current: -1, total: 0 });
+            try { await sendVectorStatsToFrame(); }
+            catch (error) {
+                xbLog.warn(MODULE_ID, SUMMARY_FEEDBACK_COPY.statsRefreshFailed, error);
+                if (isCurrent()) publishVectorIntegrity('unavailable');
+            }
+            if (mode === 'repair' && isCurrent()) await sendMemoryMaintenanceResults();
+        }
     }
 }
 
 async function handleClearVectors() {
     const targetChatId = getContext()?.chatId || '';
+    const receiptChatId = getChatIdentity(getContext());
     if (!targetChatId) return;
 
     await runClearWithFeedback({
         kind: 'vectors',
         isCurrent: () => getContext()?.chatId === targetChatId,
-        reportUnconfirmed: reportUnconfirmedMemory,
+        getMemoryState: getMemoryCommitState,
         clear: () => runVectorWriteTask(
             { chatId: targetChatId, kind: 'clear-vectors', scope: VECTOR_WRITE_SCOPES.IO },
             async () => {
@@ -1293,6 +1341,7 @@ async function handleClearVectors() {
                     await clearStateVectors(targetChatId);
                     // Reset boundary and fingerprint together for the next incremental build.
                     await updateMeta(targetChatId, { lastChunkFloor: -1, fingerprint: null });
+                    forgetStoredEmbeddings(receiptChatId);
                 });
                 return true;
             },
@@ -1336,7 +1385,7 @@ async function maybeRunDelayedVectorMaintenance(scheduledChatId = null) {
     let stats;
     let l0VectorStatus;
     try {
-        await ensureCurrentSources(null, { requireSummary: false });
+        await ensureCurrentSources(null, { requireSummary: false, recover: false });
         stats = await getAnchorStats();
         l0VectorStatus = await getL0VectorBuildStatus(chatId);
     } catch (e) {
@@ -1346,7 +1395,7 @@ async function maybeRunDelayedVectorMaintenance(scheduledChatId = null) {
         return;
     }
     const hasL0LlmWork = stats.pending > 0;
-    const hasL0VectorWork = l0VectorStatus.success && l0VectorStatus.missing > 0;
+    const hasL0VectorWork = l0VectorStatus.success && (l0VectorStatus.missing > 0 || l0VectorStatus.obsoleteCount > 0);
     // L1/L2 must inspect actual records even when L0 and floor progress look
     // complete. The repair stages themselves make no API call without a gap.
 
@@ -1362,6 +1411,7 @@ async function maybeRunDelayedVectorMaintenance(scheduledChatId = null) {
 
     let eventRepairAttempted = false;
     let chunkRepairAttempted = false;
+    let stateRepairAttempted = false;
     try {
         const floorsText = pendingEntry?.floors?.size ? [...pendingEntry.floors].sort((a, b) => a - b).join(',') : '-';
         xbLog.info(MODULE_ID, SUMMARY_FEEDBACK_COPY.vectorMaintenance.started({ chatId, floorsText, l0Pending: stats.pending, l0VectorMissing: l0VectorStatus.missing || 0 }));
@@ -1408,6 +1458,7 @@ async function maybeRunDelayedVectorMaintenance(scheduledChatId = null) {
                     cancelled: false,
                 };
             }
+            validateCurrentSources({ chat: chatSnapshot, atoms: getStateAtoms(), events: getSummaryStore()?.json?.events || [] });
             const preparation = await runVectorMaintenance({
                 buildChunks: async () => {
                     chunkRepairAttempted = true;
@@ -1437,6 +1488,7 @@ async function maybeRunDelayedVectorMaintenance(scheduledChatId = null) {
                     const preferredFloors = pendingEntry?.floors ? [...pendingEntry.floors] : [];
                     return await incrementalExtractAtoms(chatId, chatSnapshot, null, {
                         maxFloors: 20,
+                        persistence: 'host',
                         preferredFloors,
                         signal: writeSession.signal,
                         commit: writeSession.commit,
@@ -1450,7 +1502,9 @@ async function maybeRunDelayedVectorMaintenance(scheduledChatId = null) {
                     if (!hasL0VectorWork && Number(l0Result?.built || 0) <= 0) {
                         return { success: true, status: 'up_to_date', vectorized: 0 };
                     }
+                    stateRepairAttempted = true;
                     return await vectorizeMissingStateAtoms(chatId, null, {
+                        persistence: 'host',
                         vectorConfig: vectorCfg,
                         signal: writeSession.signal,
                         commit: writeSession.commit,
@@ -1491,15 +1545,22 @@ async function maybeRunDelayedVectorMaintenance(scheduledChatId = null) {
         const l0Failed = Number(l0Result?.llmFailed ?? l0Result?.failed ?? 0);
         const l0VectorFailed = Boolean(l0VectorResult && !l0VectorResult.success);
         const l2Failed = eventResult?.success === false;
+        const failures = [['L1', chunkResult], ['L0', l0VectorResult], ['L2', eventResult]]
+            .filter(([, result]) => result?.success === false).map(([phase, result]) => ({ phase, result }));
+        if (!isChatStale(chatId)) {
+            const attempted = [['L1', chunkRepairAttempted], ['L0', stateRepairAttempted], ['L2', eventRepairAttempted]]
+                .filter(([, attempted]) => attempted).map(([phase]) => phase);
+            const merged = mergeVectorRecoveryFailures(vectorRecoveryFailure?.chatId === chatId ? vectorRecoveryFailure.failures : [], attempted, failures);
+            vectorRecoveryFailure = merged.length ? { chatId, failures: merged } : null;
+        }
         if (chunkResult.success === false || l2Failed || l0Failed > 0 || l0VectorFailed) {
             xbLog.warn(MODULE_ID, SUMMARY_FEEDBACK_COPY.vectorMaintenance.incomplete({ chunkResult, eventResult, l0Failed, l0VectorResult }));
         }
-        if (chunkResult.success === false || l0Failed > 0 || l0VectorFailed) {
+        if (chunkResult.success === false || l2Failed || l0Failed > 0 || l0VectorFailed) {
             // 真取消已在上面的 cancelled 分支返回，走到这里就是实打实的失败。
             // LLM 失败楼层与缺失 StateVector 都保留为可推导数据；本轮停止，避免后台循环扰民。
-            // L1/L2 were already attempted in this round. The immediate integrity
-            // follow-up is read-only; the next chat turn retries normally.
-            stopVectorMaintenanceAfterFailure(chatId, { allowEventRepair: false, allowChunkRepair: false });
+            // No later layer or inspection may turn this failure into another paid attempt.
+            stopVectorMaintenanceAfterFailure(chatId, { allowEventRepair: false, allowChunkRepair: false, allowStateRepair: false });
             return;
         }
         if (Number(l0Status?.incomplete || 0) > 0) {
@@ -1507,17 +1568,12 @@ async function maybeRunDelayedVectorMaintenance(scheduledChatId = null) {
                 scheduleAutoL0Backfill(AUTO_L0_BACKFILL_DELAY_MS, chatId);
                 xbLog.info(MODULE_ID, `延迟向量维护完成一批，剩余 L0 楼层=${l0Status.incomplete}`);
             } else {
-                stopVectorMaintenanceAfterFailure(chatId, { allowEventRepair: false, allowChunkRepair: false });
+                stopVectorMaintenanceAfterFailure(chatId, { allowEventRepair: false, allowChunkRepair: false, allowStateRepair: false });
                 xbLog.warn(MODULE_ID, `L0 仍有 ${l0Status.incomplete} 个终态失败楼层，已停止自动重试`);
             }
             return;
         }
-        // An L2 failure must not suppress the existing L0 continuation above.
-        if (l2Failed) {
-            stopVectorMaintenanceAfterFailure(chatId, { allowEventRepair: false, allowChunkRepair: false });
-            return;
-        }
-        finishVectorMaintenance(chatId, { allowEventRepair: false, allowChunkRepair: false });
+        finishVectorMaintenance(chatId, { allowEventRepair: false, allowChunkRepair: false, allowStateRepair: false });
 
         xbLog.info(MODULE_ID, SUMMARY_FEEDBACK_COPY.vectorMaintenance.completed({ l0: l0Result?.built || 0, l1: (chunkResult.built || 0) + (chunkResult.repaired || 0), l2: eventResult?.repaired || 0 }));
     } catch (e) {
@@ -1526,7 +1582,7 @@ async function maybeRunDelayedVectorMaintenance(scheduledChatId = null) {
             return;
         }
         xbLog.error(MODULE_ID, "延迟向量维护失败", e);
-        stopVectorMaintenanceAfterFailure(chatId, { allowEventRepair: !eventRepairAttempted, allowChunkRepair: !chunkRepairAttempted });
+        stopVectorMaintenanceAfterFailure(chatId, { allowEventRepair: false, allowChunkRepair: false, allowStateRepair: false });
     } finally {
         release();
         if (!isChatStale(chatId)) {
@@ -1587,16 +1643,23 @@ async function finishVectorConfigTransition(previousConfig, nextConfig, reason, 
     return true;
 }
 
+function invalidateRecallForConfigChange(change, reason) {
+    if (change === 'reuse-only') {
+        // A new deadline applies to future requests, not this generation's prompt or work.
+        recallReuse.invalidate();
+    } else if (change) {
+        serviceTests.cancel();
+        cancelRecallAndClearPrompt(reason);
+    }
+}
+
 async function changePanelConfig(reason, applyChange, vectorChanged = true) {
     return changeSummaryConfig({
         chatId: getContext()?.chatId || '',
         reason: `summary-config:${reason}`,
         vectorChanged,
         applyChange,
-        invalidateRecall: () => {
-            serviceTests.cancel();
-            cancelRecallAndClearPrompt('vector-config-changed');
-        },
+        invalidateRecall: change => invalidateRecallForConfigChange(change, 'vector-config-changed'),
         afterVectorChange: (previous, next, session) => finishVectorConfigTransition(previous, next, reason, session),
     });
 }
@@ -1658,6 +1721,7 @@ async function autoVectorizeMissingEventsInner(store, execution, writeSession, a
     if (!vectorCfg?.enabled) return;
 
     const chatId = execution.chatId;
+    const receiptChatId = getChatIdentity(getContext());
     const events = store?.json?.events || [];
     const fingerprint = getEngineFingerprint(vectorCfg);
     const meta = await getMeta(chatId);
@@ -1679,7 +1743,7 @@ async function autoVectorizeMissingEventsInner(store, execution, writeSession, a
             const texts = batch.map((p) => p.text);
             activity.update({ activeUnits: batch.length });
 
-            const vectors = await embed(texts, vectorCfg, { signal });
+            const vectors = await embedForStorage(texts, vectorCfg, { chatId: receiptChatId, signal });
             assertSummaryExecutionActive(execution);
             if (!isVectorWriteSessionCurrent(writeSession)) return;
             const items = batch.map((p, idx) => ({
@@ -1690,6 +1754,7 @@ async function autoVectorizeMissingEventsInner(store, execution, writeSession, a
 
             if (!isVectorWriteSessionCurrent(writeSession)) return;
             await writeSession.commit(() => saveEventVectorsToDb(chatId, items, fingerprint));
+            acknowledgeStoredEmbeddings(texts, vectorCfg, { chatId: receiptChatId });
             activity.update({ completed: Math.min(i + batch.length, pairs.length), activeUnits: 0 });
             assertSummaryExecutionActive(execution);
         }
@@ -1717,19 +1782,20 @@ async function autoVectorizeMissingEvents(store, execution) {
     );
 }
 
-async function repairMissingEventVectorsNow(targetChatId, writeSession, onProgress = null) {
+async function repairMissingEventVectorsNow(targetChatId, writeSession, onProgress = null, options = {}) {
     return trackVectorActivity({ chatId: targetChatId, phase: 'l2-vector-repair', api: getVectorConfig()?.embeddingApi, unit: 'events' },
-        activity => repairMissingEventVectorsInner(targetChatId, writeSession, onProgress, activity));
+        activity => repairMissingEventVectorsInner(targetChatId, writeSession, onProgress, activity, options));
 }
 
-async function repairMissingEventVectorsInner(targetChatId, writeSession, onProgress, activity) {
+async function repairMissingEventVectorsInner(targetChatId, writeSession, onProgress, activity, { retryFailed = false } = {}) {
     let repaired = 0;
+    let failureCode = 'event_vector_read_failed';
+    const receiptChatId = getChatIdentity(getContext());
     try {
         const vectorCfg = getVectorConfig();
         if (!vectorCfg?.enabled) return { success: false, repaired: 0, code: 'disabled' };
 
         const events = structuredClone(getSummaryStore()?.json?.events || []);
-        if (!events.length) return { success: true, repaired: 0 };
 
         const fingerprint = getEngineFingerprint(vectorCfg);
         const meta = await getMeta(targetChatId);
@@ -1740,7 +1806,15 @@ async function repairMissingEventVectorsInner(targetChatId, writeSession, onProg
             return { success: false, repaired: 0, code: 'fingerprint_mismatch' };
         }
 
-        const pairs = await collectMissingEventVectorPairs(targetChatId, events, fingerprint);
+        const descriptors = await getEventVectorDescriptors(targetChatId);
+        if (!isVectorWriteSessionCurrent(writeSession)) return { success: false, cancelled: true, repaired };
+        const obsoleteIds = orphanVectorIds(descriptors, new Set(events.map(event => event.id)), 'eventId');
+        failureCode = 'event_vector_write_failed';
+        if (obsoleteIds.length) await writeSession.commit(async () => {
+            const currentIds = new Set((getSummaryStore()?.json?.events || []).map(event => event.id));
+            await deleteEventVectorsByIds(targetChatId, obsoleteIds.filter(id => !currentIds.has(id)));
+        });
+        const pairs = selectMissingEventVectorPairs(events, descriptors, fingerprint);
         activity.update({ total: pairs.length, state: 'embedding' });
         onProgress?.(0, pairs.length);
         if (!pairs.length) return { success: true, repaired: 0 };
@@ -1748,9 +1822,11 @@ async function repairMissingEventVectorsInner(targetChatId, writeSession, onProg
         for (let i = 0; i < pairs.length; i += 20) {
             const batch = pairs.slice(i, i + 20);
             activity.update({ activeUnits: batch.length });
-            const vectors = await embed(batch.map(pair => pair.text), vectorCfg, { signal: writeSession.signal });
+            failureCode = 'repair_failed';
+            const vectors = await embedForStorage(batch.map(pair => pair.text), vectorCfg, { chatId: receiptChatId, signal: writeSession.signal, retryFailed });
             if (
                 getContext()?.chatId !== targetChatId
+                || getChatIdentity(getContext()) !== receiptChatId
                 || !isStorySummaryEnabledForCurrentChat()
                 || !isVectorWriteSessionCurrent(writeSession)
             ) return { success: false, repaired, code: 'vector_config_changed' };
@@ -1766,8 +1842,18 @@ async function repairMissingEventVectorsInner(targetChatId, writeSession, onProg
                 if (!isVectorWriteSessionCurrent(writeSession)) {
                     return { success: false, repaired, code: 'vector_config_changed' };
                 }
-                await writeSession.commit(() => saveEventVectorsToDb(targetChatId, items, fingerprint));
-                repaired += items.length;
+                failureCode = 'event_vector_write_failed';
+                const savedCount = await writeSession.commit(async () => {
+                    if (getChatIdentity(getContext()) !== receiptChatId) throw createAbortError();
+                    const current = new Map((getSummaryStore()?.json?.events || []).map(event => [event.id, buildEventVectorText(event)]));
+                    const validItems = items.filter(item => inputDigest('event', current.get(item.eventId) || '') === item.sourceHash);
+                    if (validItems.length) {
+                        await saveEventVectorsToDb(targetChatId, validItems, fingerprint);
+                        acknowledgeStoredEmbeddings(validItems.map(item => current.get(item.eventId)), vectorCfg, { chatId: receiptChatId });
+                    }
+                    return validItems.length;
+                });
+                repaired += savedCount;
                 onProgress?.(repaired, pairs.length);
             }
             activity.update({ completed: Math.min(i + batch.length, pairs.length), activeUnits: 0 });
@@ -1775,7 +1861,6 @@ async function repairMissingEventVectorsInner(targetChatId, writeSession, onProg
 
         if (repaired > 0) {
             xbLog.info(MODULE_ID, `L2 自动补齐完成: ${repaired} 个事件`);
-            await sendVectorStatsToFrame();
         }
         return { success: true, repaired };
     } catch (error) {
@@ -1783,31 +1868,8 @@ async function repairMissingEventVectorsInner(targetChatId, writeSession, onProg
             return { success: false, cancelled: true, repaired, code: 'vector_config_changed' };
         }
         xbLog.warn(MODULE_ID, 'L2 自动补齐失败', error);
-        return { success: false, repaired, code: 'repair_failed', error };
-    }
-}
-
-async function repairMissingEventVectorsForCurrentChat() {
-    const release = guard.acquire('vector');
-    if (!release) return { success: false, repaired: 0, code: 'busy' };
-
-    const targetChatId = getContext()?.chatId || null;
-    try {
-        if (!targetChatId) return { success: false, repaired: 0, code: 'disabled' };
-        const result = await runVectorGenerationTask(
-            {
-                chatId: targetChatId,
-                kind: 'event-vector-repair',
-                scope: VECTOR_WRITE_SCOPES.EMBEDDING,
-            },
-            (writeSession) => repairMissingEventVectorsNow(targetChatId, writeSession),
-        );
-        return result || { success: false, repaired: 0, code: 'vector_config_changed' };
-    } catch (error) {
-        xbLog.warn(MODULE_ID, 'L2 自动补齐失败', error);
-        return { success: false, repaired: 0, code: 'repair_failed', error };
-    } finally {
-        release();
+        return { success: false, repaired, code: failureCode, error,
+            ...(Number.isInteger(Number(error?.httpStatus)) ? { httpStatus: Number(error.httpStatus) } : {}) };
     }
 }
 
@@ -1842,6 +1904,7 @@ function cancelPendingEventEditSync() {
 }
 
 async function syncEventVectorsOnEditWrite(changedIds, syncToken, targetChatId, writeSession) {
+    const receiptChatId = getChatIdentity(getContext());
     try {
         const vectorCfg = getVectorConfig();
         const { chatId } = getContext();
@@ -1868,6 +1931,12 @@ async function syncEventVectorsOnEditWrite(changedIds, syncToken, targetChatId, 
 
         if (pairs.length > 0) {
             const fingerprint = getEngineFingerprint(vectorCfg);
+            const meta = await getMeta(chatId);
+            if (!isVectorWriteSessionCurrent(writeSession) || getChatIdentity(getContext()) !== receiptChatId) return;
+            if (meta.fingerprint && meta.fingerprint !== fingerprint) {
+                scheduleVectorIntegrityCheck(0, { allowEventRepair: false, allowChunkRepair: false, allowStateRepair: false });
+                return;
+            }
             const batchSize = 20;
 
             for (let i = 0; i < pairs.length; i += batchSize) {
@@ -1878,7 +1947,7 @@ async function syncEventVectorsOnEditWrite(changedIds, syncToken, targetChatId, 
                 ) return;
                 const batch = pairs.slice(i, i + batchSize);
                 try {
-                    const vectors = await embed(batch.map((p) => p.text), vectorCfg, { signal: writeSession.signal });
+                    const vectors = await embedForStorage(batch.map((p) => p.text), vectorCfg, { chatId: receiptChatId, signal: writeSession.signal });
                     if (
                         !Array.isArray(vectors)
                         || vectors.length < batch.length
@@ -1889,6 +1958,7 @@ async function syncEventVectorsOnEditWrite(changedIds, syncToken, targetChatId, 
                     if (
                         syncToken !== eventEditSyncToken
                         || isChatStale(chatId)
+                        || getChatIdentity(getContext()) !== receiptChatId
                         || !isVectorWriteSessionCurrent(writeSession)
                     ) return;
                     const currentEventTexts = new Map((getSummaryStore()?.json?.events || [])
@@ -1900,7 +1970,15 @@ async function syncEventVectorsOnEditWrite(changedIds, syncToken, targetChatId, 
                         .map(item => ({ eventId: item.pair.id, vector: item.vector, sourceHash: inputDigest('event', item.pair.text) }));
                     if (items.length > 0) {
                         if (!isVectorWriteSessionCurrent(writeSession)) return;
-                        await writeSession.commit(() => saveEventVectorsToDb(chatId, items, fingerprint));
+                        await writeSession.commit(async () => {
+                            if (getChatIdentity(getContext()) !== receiptChatId) throw createAbortError();
+                            const current = new Map((getSummaryStore()?.json?.events || []).map(event => [event.id, buildEventVectorText(event)]));
+                            const validItems = items.filter(item => inputDigest('event', current.get(item.eventId) || '') === item.sourceHash);
+                            if (validItems.length) {
+                                await saveEventVectorsToDb(chatId, validItems, fingerprint);
+                                acknowledgeStoredEmbeddings(validItems.map(item => current.get(item.eventId)), vectorCfg, { chatId: receiptChatId });
+                            }
+                        });
                     }
                     if (items.length !== batch.length) scheduleVectorIntegrityCheck(0);
                 } catch (error) {
@@ -1956,31 +2034,16 @@ async function syncEventVectorsOnEditNow(changedIds, syncToken, targetChatId) {
 // 向量完整性检测与派生数据自动修复
 // ═══════════════════════════════════════════════════════════════════════════
 
-async function repairMissingChunksForCurrentChat(targetChatId) {
+async function repairVectorCacheForCurrentChat(targetChatId, layers) {
     const release = guard.acquire('vector');
     if (!release) return { cancelled: true };
     try {
         const result = await runVectorGenerationTask(
-            { chatId: targetChatId, kind: 'chunk-vector-repair', scope: VECTOR_WRITE_SCOPES.EMBEDDING },
-            async writeSession => {
-                const isCancelled = () => !isBackgroundWorkLive(targetChatId)
-                    || isHostGenerating() || !isVectorWriteSessionCurrent(writeSession);
-                if (isCancelled()) return { cancelled: true };
-                const repaired = await repairMissingChunks({
-                    chatId: targetChatId, chat: [...getContext().chat], vectorConfig: getVectorConfig(),
-                    signal: writeSession.signal, shouldCancel: isCancelled,
-                    commit: writeSession.commit,
-                });
-                if (!isChatStale(targetChatId)) {
-                    if (repaired.chunks?.length) {
-                        addChunkDocuments(repaired.chunks, targetChatId);
-                        scheduleLexicalWarmup();
-                    }
-                    await sendVectorStatsToFrame();
-                }
-                if (repaired.error) xbLog.warn(MODULE_ID, SUMMARY_FEEDBACK_COPY.vectorMaintenance.l1Failed, repaired.error);
-                return repaired;
-            },
+            { chatId: targetChatId, kind: 'cache-vector-repair', scope: VECTOR_WRITE_SCOPES.EMBEDDING },
+            writeSession => repairVectorLayers(getVectorConfig(), targetChatId, writeSession, {
+                layers,
+                shouldCancel: () => !isBackgroundWorkLive(targetChatId) || isHostGenerating(),
+            }),
         );
         return result || { cancelled: true };
     } finally {
@@ -1989,6 +2052,7 @@ async function repairMissingChunksForCurrentChat(targetChatId) {
 }
 
 let integrityReadVersion = 0;
+let integrityLifecycleVersion = 0;
 function publishVectorIntegrity(status, issues = []) {
     const copy = SUMMARY_FEEDBACK_COPY.vectorIntegrity;
     postToFrame({ type: 'VECTOR_INTEGRITY', status,
@@ -2007,7 +2071,9 @@ async function refreshVectorIntegrity() {
     }
 }
 
-async function checkVectorIntegrity({ allowEventRepair = true, allowChunkRepair = true, readOnly = false, requestCurrent = () => true } = {}) {
+async function checkVectorIntegrity(options = {}) {
+    const { allowEventRepair = true, allowChunkRepair = true, allowStateRepair = true,
+        readOnly = false, requestCurrent = () => true } = options;
     if (!requestCurrent()) return;
     const vectorCfg = getVectorConfig();
     const { chat, chatId } = getContext();
@@ -2015,11 +2081,15 @@ async function checkVectorIntegrity({ allowEventRepair = true, allowChunkRepair 
         publishVectorIntegrity('idle');
         return;
     }
+    const lifecycleVersion = integrityLifecycleVersion;
+    const isRequestCurrent = () => requestCurrent() && lifecycleVersion === integrityLifecycleVersion
+        && isBackgroundWorkLive(chatId);
+    if (!isRequestCurrent()) return;
     const reschedule = () => {
-        if (!requestCurrent() || getContext()?.chatId !== chatId) return;
+        if (!isRequestCurrent() || getContext()?.chatId !== chatId) return;
         publishVectorIntegrity('pending');
         if (!readOnly && isBackgroundWorkLive(chatId)) {
-            scheduleVectorIntegrityCheck(BACKGROUND_VISIBLE_GRACE_MS, { allowEventRepair, allowChunkRepair });
+            scheduleVectorIntegrityCheck(BACKGROUND_VISIBLE_GRACE_MS, options);
         }
     };
     if (guard.isAnyRunning('summary', 'vector', 'anchor')) {
@@ -2027,8 +2097,9 @@ async function checkVectorIntegrity({ allowEventRepair = true, allowChunkRepair 
         return;
     }
     if (!readOnly) {
-        await ensureCurrentSources(null, { requireSummary: false });
-        if (getContext()?.chatId !== chatId) return;
+        if (getMemoryCommitState() === 'unconfirmed') { reschedule(); return; }
+        await ensureCurrentSources(null, { requireSummary: false, recover: false });
+        if (!isRequestCurrent() || getContext()?.chatId !== chatId) return;
     }
     if (readOnly ? pendingVectorMaintenanceByChat.has(chatId) : deferVectorIntegrityUntilMaintenance(chatId)) {
         publishVectorIntegrity('pending');
@@ -2041,11 +2112,12 @@ async function checkVectorIntegrity({ allowEventRepair = true, allowChunkRepair 
         return;
     }
 
-    const isCurrent = () => requestCurrent() && getContext()?.chatId === chatId
+    const isCurrent = () => isRequestCurrent() && getContext()?.chatId === chatId
         && isMaintenanceSnapshotCurrent(snapshot);
     publishVectorIntegrity('checking');
     const store = getSummaryStore();
     const anchorStats = await getAnchorStats();
+    if (!isCurrent()) { reschedule(); return; }
     const sourceEvents = (store?.json?.events || []).map(event => ({
         id: event?.id,
         title: event?.title,
@@ -2074,15 +2146,13 @@ async function checkVectorIntegrity({ allowEventRepair = true, allowChunkRepair 
         reschedule();
         return;
     }
-    if (allowEventRepair && missingEventPairs.length > 0) {
-        await repairMissingEventVectorsForCurrentChat();
-        if (getContext()?.chatId !== chatId) return;
-        await checkVectorIntegrity({ allowEventRepair: false, allowChunkRepair });
-        return;
+    if (!l0VectorStatus.success && !l0VectorStatus.fingerprintMismatch) {
+        if (l0VectorStatus.stale || l0VectorStatus.code === 'disabled') { reschedule(); return; }
+        throw l0VectorStatus.error || new Error(l0VectorStatus.code || 'state_vector_read_failed');
     }
 
-    // Diagnostics must not gate the existing L2 repair path above. Only this
-    // additional read-only scan waits for generation to be idle.
+    // Scan before selecting repairs: invalid memory sources must never be sent
+    // back to embedding, and every selected layer gets at most one attempt.
     const cacheCheck = await checkVectorCacheConsistency({
         targetChatId: chatId,
         isCurrent: () => !isHostGenerating() && isBackgroundWorkLive(chatId) && isCurrent(),
@@ -2091,27 +2161,50 @@ async function checkVectorIntegrity({ allowEventRepair = true, allowChunkRepair 
         reschedule();
         return;
     }
-    if (allowChunkRepair && !fingerprintMismatch && cacheCheck.status === 'incomplete') {
-        const result = await repairMissingChunksForCurrentChat(chatId);
-        if (getContext()?.chatId !== chatId) return;
+    if (!isCurrent()) { reschedule(); return; }
+    const previousFailures = vectorRecoveryFailure?.chatId === chatId ? vectorRecoveryFailure.failures : [];
+    const layers = planVectorRecovery({ readOnly, fingerprintMismatch, cacheCheck, l0Status: l0VectorStatus,
+        metadataFailure: previousFailures.some(failure => failure.result.code === 'metadata_write_failed'),
+        missingEventCount: missingEventPairs.length, allowEventRepair, allowChunkRepair, allowStateRepair });
+    if (layers.length) {
+        publishVectorIntegrity('repairing');
+        const result = await repairVectorCacheForCurrentChat(chatId, layers);
+        if (!isRequestCurrent() || isChatStale(chatId)) return;
         if (result.cancelled) {
             reschedule();
             return;
         }
-        await checkVectorIntegrity({ allowEventRepair, allowChunkRepair: false });
+        // The queue and guard have settled. Read fresh state rather than using
+        // an old scan, and never retry failed paid work in this inspection round.
+        const failures = mergeVectorRecoveryFailures(previousFailures, result.attempted || [], result.failures);
+        vectorRecoveryFailure = failures.length ? { chatId, failures } : null;
+        const verify = { allowEventRepair: false, allowChunkRepair: false, allowStateRepair: false,
+            requestCurrent: isRequestCurrent };
+        try {
+            await checkVectorIntegrity(verify);
+        } catch (error) {
+            if (isRequestCurrent()) {
+                publishVectorIntegrity('unavailable');
+                scheduleVectorIntegrityCheck(BACKGROUND_VISIBLE_GRACE_MS, verify);
+            }
+            xbLog.warn(MODULE_ID, SUMMARY_FEEDBACK_COPY.statsRefreshFailed, error);
+        }
         return;
     }
     const issues = buildVectorIntegrityIssues({
         cacheInconsistent: cacheCheck.status === 'inconsistent',
+        cacheRepairable: cacheCheck.repairable === true,
+        cacheSourceInvalid: cacheCheck.sourceInvalid === true,
+        recoveryFailures: previousFailures,
         fingerprintMismatch,
         chunkFloorGap: cacheCheck.missingChunkFloors?.length || 0,
-        incompleteL0FloorCount: Number(anchorStats.incomplete || 0)
-            + (l0VectorStatus.success ? Number(l0VectorStatus.missingFloors || 0) : 0),
+        incompleteL0AnchorFloorCount: Number(anchorStats.incomplete || 0),
+        missingL0VectorFloorCount: l0VectorStatus.success ? Number(l0VectorStatus.missingFloors || 0) : 0,
         missingEventVectorCount: missingEventPairs.length,
     });
 
     if (readOnly ? pendingVectorMaintenanceByChat.has(chatId) : deferVectorIntegrityUntilMaintenance(chatId)) {
-        if (requestCurrent() && getContext()?.chatId === chatId) publishVectorIntegrity('pending');
+        if (isRequestCurrent() && getContext()?.chatId === chatId) publishVectorIntegrity('pending');
         return;
     }
     if (!isCurrent()) {
@@ -2120,6 +2213,7 @@ async function checkVectorIntegrity({ allowEventRepair = true, allowChunkRepair 
     }
     // Background health is a panel state, not a failed user operation. The
     // underlying scan keeps its diagnostic receipt, including real corruption.
+    if (!issues.length && vectorRecoveryFailure?.chatId === chatId) vectorRecoveryFailure = null;
     publishVectorIntegrity(issues.length ? 'issues' : 'ready', issues);
 }
 
@@ -2127,22 +2221,16 @@ async function checkVectorIntegrity({ allowEventRepair = true, allowChunkRepair 
 // Overlay 面板
 // ═══════════════════════════════════════════════════════════════════════════
 
+let stopOverlayViewport = null;
+
 function createOverlay() {
     if (overlayCreated) return;
     overlayCreated = true;
 
-    const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(navigator.userAgent);
-    const isNarrow = window.matchMedia?.("(max-width: 768px)").matches;
-
-    const offsetTop = window.visualViewport?.offsetTop || 0;
-    const vh = window.visualViewport?.height ?? window.innerHeight;
-
     const $overlay = $(`
         <div id="xiaobaix-story-summary-overlay" style="
             position: fixed !important; left: 0 !important;
-            top: calc(${offsetTop}px + env(safe-area-inset-top, 0px)) !important;
             width: 100vw !important;
-            height: calc(${vh}px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) !important;
             z-index: 99999 !important; display: none; overflow: hidden !important;
         ">
             <div class="xb-ss-backdrop" style="
@@ -2160,42 +2248,33 @@ function createOverlay() {
                            background:#fafafa !important;">
                 </iframe>
             </div>
-            <button class="xb-ss-close-btn" style="
-                position: absolute !important; top: 20px !important; right: 20px !important;
-                z-index: 2 !important; width: 36px !important; height: 36px !important;
-                border-radius: 50% !important; border: none !important;
-                background: rgba(0,0,0,.6) !important; color: #fff !important;
-                font-size: 20px !important; cursor: pointer !important;
-                display: flex !important; align-items: center !important;
-                justify-content: center !important;
-            ">✕</button>
         </div>
     `);
 
-    $overlay.on("click", ".xb-ss-backdrop, .xb-ss-close-btn", hideOverlay);
+    $overlay.on("click", ".xb-ss-backdrop", hideOverlay);
     document.body.appendChild($overlay[0]);
-    window.addEventListener(MESSAGE_EVENT, handleFrameMessage);
+    stopOverlayViewport = observeViewport(() => {
+        for (const [property, value] of Object.entries(getSafeViewportStyles())) {
+            $overlay[0].style.setProperty(property, value, 'important');
+        }
+    });
+    window.addEventListener(MESSAGE_EVENT, handleFrameMessageEvent);
 }
 
 function showOverlay() {
     if (!overlayCreated) createOverlay();
-    const overlay = document.getElementById("xiaobaix-story-summary-overlay");
-    if (overlay) {
-        const offsetTop = window.visualViewport?.offsetTop || 0;
-        const vh = window.visualViewport?.height ?? window.innerHeight;
-        overlay.style.top = `calc(${offsetTop}px + env(safe-area-inset-top, 0px))`;
-        overlay.style.height = `calc(${vh}px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))`;
-    }
     $("#xiaobaix-story-summary-overlay").show();
 }
 
 function hideOverlay() {
+    stopOverlayViewport?.();
+    stopOverlayViewport = null;
     removeBackupManagerModal();
     document.getElementById("xiaobaix-story-summary-overlay")?.remove();
     overlayCreated = false;
     frameReady = false;
     pendingFrameMessages = [];
-    window.removeEventListener(MESSAGE_EVENT, handleFrameMessage);
+    window.removeEventListener(MESSAGE_EVENT, handleFrameMessageEvent);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2204,7 +2283,7 @@ function hideOverlay() {
 
 function createSummaryBtn(mesId) {
     const btn = document.createElement("div");
-    btn.className = "mes_button xiaobaix-story-summary-btn";
+    btn.className = "mes_btn xiaobaix-story-summary-btn";
     btn.title = "剧情总结";
     btn.dataset.mesid = mesId;
     btn.innerHTML = '<i class="fa-solid fa-chart-line"></i>';
@@ -2239,7 +2318,7 @@ export function mountStorySummaryButton(message, mesId) {
     if (!getSettings().storySummary?.enabled || message.querySelector('.xiaobaix-story-summary-btn')) return;
     const button = createSummaryBtn(mesId);
     if (!window.registerButtonToSubContainer?.(mesId, button)) {
-        message.querySelector(".mes_block .mes_buttons")?.appendChild(button);
+        message.querySelector('.flex-container.flex1.alignitemscenter')?.appendChild(button);
     }
     return () => button.remove();
 }
@@ -2271,7 +2350,7 @@ async function synchronizeSavedSummaryConfig(assertCurrent = () => {}) {
         assertCurrent,
         beforeApply: (previous, next) => {
             if (JSON.stringify(previous.vector) !== JSON.stringify(next.vector)) serviceTests.cancel();
-            if (recallConfigKey(previous) !== recallConfigKey(next)) cancelRecallAndClearPrompt('recall-config-reloaded');
+            invalidateRecallForConfigChange(getRecallConfigChange(previous, next), 'recall-config-reloaded');
         },
         afterVectorChange: (previous, next, session) => finishVectorConfigTransition(previous, next, 'server-reload', session),
     });
@@ -2283,7 +2362,7 @@ async function sendSavedConfigToFrame() {
         postToFrame({
             type: "LOAD_PANEL_CONFIG",
             config: savedConfig,
-            builtInSummaryPrompts: BUILTIN_SUMMARY_PROMPTS,
+            builtInSummaryPrompts: getSummaryPrompts(savedConfig),
         });
     } catch (e) {
         xbLog.warn(MODULE_ID, SUMMARY_FEEDBACK_COPY.configLoad.failed, e);
@@ -2330,7 +2409,7 @@ function setHideUiSettings(patch = {}) {
 
 async function sendFrameBaseData(store, totalFloors) {
     const ui = getHideUiSettings();
-    const hiddenCount = (getContext().chat || []).reduce((count, message) => count + Number(!!message?.is_system), 0);
+    const hiddenCount = countOwnedHidden(getContext().chat);
 
     const lastSummarized = store?.lastSummarizedMesId ?? -1;
     const rollbackTargetEndMesId = getRollbackOnceTargetEndMesId(store);
@@ -2360,7 +2439,7 @@ function sendFrameFullData(store, totalFloors) {
             payload: buildFramePayload(store),
         });
     } else {
-        postToFrame({ type: "SUMMARY_CLEARED", payload: { totalFloors } });
+        postToFrame({ type: "SUMMARY_CLEARED", payload: { totalFloors, chatIdentity: getChatIdentity(getContext()), userName: getContext().name1 || '' } });
     }
 }
 
@@ -2369,6 +2448,9 @@ function buildFramePayload(store) {
     const facts = json.facts || [];
     return {
         chatId: getContext().chatId || '',
+        userName: getContext().name1 || '',
+        chatIdentity: getChatIdentity(getContext()),
+        removedGraphPeople: store?.removedGraphPeople || [],
         keywords: json.keywords || [],
         events: json.events || [],
         characters: {
@@ -2383,30 +2465,25 @@ function buildFramePayload(store) {
     };
 }
 
-async function copyTextToClipboard(text) {
-    const value = String(text ?? "");
-    if (!value) {
-        throw new Error("没有可复制的内容");
+function downloadSummaryMemoryPackage() {
+    const { chatId } = getContext();
+    if (!chatId) throw new Error(SUMMARY_TRANSFER_COPY.noChat);
+    const payload = buildSummaryExportPackage(getSummaryStore());
+    const name = String(chatId).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 80);
+    const timestamp = payload.exportedAt.replace(/[:.]/g, '-');
+    const filename = `memory_${name}_${timestamp}.json`;
+    const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    try {
+        link.click();
+    } finally {
+        link.remove();
+        URL.revokeObjectURL(url);
     }
-
-    if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(value);
-        return;
-    }
-
-    const ta = document.createElement("textarea");
-    ta.value = value;
-    ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.left = "-9999px";
-    document.body.appendChild(ta);
-    ta.select();
-    ta.setSelectionRange(0, ta.value.length);
-    const ok = document.execCommand?.("copy");
-    ta.remove();
-    if (!ok) {
-        throw new Error("浏览器不支持自动复制");
-    }
+    return { filename };
 }
 
 function stripFloorMarker(summary) {
@@ -2660,25 +2737,27 @@ function formatStorySummaryMemoryText(store) {
 }
 
 
-async function importSummaryMemoryPackage(rawText, targetChatId = '') {
+async function importSummaryMemoryPackage(rawText, targetChatId = '', targetChatIdentity = '') {
     if (!String(rawText || "").trim()) {
-        throw new Error("记忆包内容为空");
+        throw Object.assign(new Error(SUMMARY_TRANSFER_COPY.emptyFile), { code: 'summary_import_empty' });
     }
     let parsed;
     try {
         parsed = JSON.parse(String(rawText));
     } catch {
-        throw new Error("JSON 解析失败");
+        throw Object.assign(new Error(SUMMARY_TRANSFER_COPY.invalidJson), { code: 'summary_import_json' });
     }
 
     const importedJson = extractSummaryImportJson(parsed);
     const { chatId, chat } = getContext();
-    if (!chatId || (targetChatId && chatId !== targetChatId)) {
-        throw new Error("当前没有打开聊天");
+    if (!chatId || (targetChatId && chatId !== targetChatId)
+        || (targetChatIdentity && getChatIdentity(getContext()) !== targetChatIdentity)) {
+        throw Object.assign(new Error(SUMMARY_TRANSFER_COPY.chatChanged), { code: 'summary_import_chat_changed' });
     }
     const assertImportActive = () => {
-        if (getContext()?.chatId !== chatId) {
-            throw new Error("聊天已切换，已取消导入");
+        if (getContext()?.chatId !== chatId
+            || (targetChatIdentity && getChatIdentity(getContext()) !== targetChatIdentity)) {
+            throw Object.assign(new Error(SUMMARY_TRANSFER_COPY.chatChanged), { code: 'summary_import_chat_changed' });
         }
     };
 
@@ -2721,8 +2800,8 @@ async function importSummaryMemoryPackage(rawText, targetChatId = '') {
     };
 }
 
-// Compatibility export for ena-planner.
-// Returns a compact plain-text snapshot of story-summary memory.
+// Canonical fallback for the recall interceptor's published result.
+// This reads saved summary text only; it never performs vector retrieval.
 export function getStorySummaryForEna() {
     if (!isStorySummaryEnabledForCurrentChat()) return "";
     return getStorySummaryMemoryText();
@@ -2805,6 +2884,48 @@ function mergeCharacterRelationshipsIntoFacts(existingFacts, relationships, floo
     return [...nonRelationFacts, ...newRelationFacts];
 }
 
+async function saveRelationGraph(identity, changes, edit, signal) {
+    const { chatId } = getContext();
+    const checkOwner = () => {
+        throwIfSignalAborted(signal);
+        if (!identity || getChatIdentity(getContext()) !== identity) {
+            throw Object.assign(new Error('summary_chat_changed_before_save'), { code: 'summary_chat_changed_before_save' });
+        }
+    };
+    checkOwner();
+    if (edit) {
+        cancelActiveSummaryExecution();
+        cancelRecallAndClearPrompt('summary-edited');
+    }
+    const result = await runVectorWriteTask({ chatId, kind: 'relation-graph-edit', scope: VECTOR_WRITE_SCOPES.CONSISTENCY }, async () => {
+        do { await waitForMemoryCommit(signal); } while (getMemoryCommitState() === 'saving');
+        checkOwner();
+        assertMemoryWritable(chatId);
+        const previous = readSummaryMemory();
+        const next = structuredClone(previous);
+        const store = next.storySummary;
+        const data = buildFramePayload(store);
+        const changed = applyGraphChoices(store, data, changes);
+        if (edit) {
+            const edited = applySummarySectionEdit('characters', edit.previous, edit.data, data.characters);
+            store.json ||= {};
+            if (!sameMemory(edit.previous.main, edit.data.main)) {
+                store.json.characters = stampEditedCharacters(store.json.characters,
+                    { ...store.json.characters, main: edited.main }, getCurrentFloorHint());
+            }
+            if (!sameMemory(edit.previous.relationships, edit.data.relationships)) {
+                store.json.facts = mergeCharacterRelationshipsIntoFacts(store.json.facts, edited.relationships, getCurrentFloorHint());
+            }
+            store.updatedAt = Date.now();
+        }
+        if (changed || edit) await commitSummaryMemory(chatId, next, { previous, validate: checkOwner });
+        return { status: changed || edit ? 'saved' : 'unchanged' };
+    });
+    if (!result) throw new Error('metadata_commit_cancelled');
+    if (getChatIdentity(getContext()) === identity) postToFrame({ type: 'SUMMARY_FULL_DATA', payload: buildFramePayload(readPublishedSummaryMemory().storySummary) });
+    return result;
+}
+
 function getCurrentFloorHint() {
     const { chat } = getContext();
     const lastFloor = (Array.isArray(chat) ? chat.length : 0) - 1;
@@ -2816,15 +2937,17 @@ function openPanelForMessage(mesId) {
     showOverlay();
 
     const { chat } = getContext();
-    const store = getSummaryStore();
+    const store = getPublishedSummaryStore();
     const totalFloors = chat.length;
 
-    sendFrameBaseData(store, totalFloors);
+    observeBackgroundTask(sendFrameBaseData(store, totalFloors), { source: import.meta.url, operation: "openPanelForMessage" });
     sendFrameFullData(store, totalFloors);
     notifySummaryState();
+    notifyStorySummaryChatState();
+    postToFrame(lastSummaryStatus);
 
     sendVectorConfigToFrame();
-    sendVectorStatsToFrame();
+    observeBackgroundTask(sendVectorStatsToFrame(), { source: import.meta.url, operation: "openPanelForMessage" });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2838,13 +2961,14 @@ const hideState = createHideStateController({
     getState: () => {
         const context = getContext();
         const ui = getHideUiSettings();
-        const store = getSummaryStore();
+        const store = getPublishedSummaryStore();
         return {
             chatId: context.chatId,
             chat: context.chat,
             saveChat: context.saveChat,
-            enabled: !!events && window.isXiaobaixEnabled !== false
-                && isStorySummaryConsumableForCurrentChat() && ui.hideSummarized,
+            managed: !!events && isStorySummaryEnabledForCurrentChat(),
+            enabled: isSummarySourceValid(store, context.chat?.length || 0) && ui.hideSummarized,
+            claimed: chat_metadata.extensions?.[EXT_ID]?.[HIDE_OWNERSHIP_CLAIMED_KEY] === true,
             summaryBoundary: store?.lastSummarizedMesId ?? -1,
             useVectorBoundary: !!getVectorConfig()?.enabled && ui.useVectorBoundary,
             keepVisibleCount: ui.keepVisibleCount,
@@ -2860,21 +2984,65 @@ const hideState = createHideStateController({
         assertMemoryWritable(state.chatId);
         return state.saveChat();
     },
+    // Saved with the chat header on the next host save; until then this session
+    // already treats the chat as adopted.
+    markClaimed: state => {
+        if (getContext().chatId !== state.chatId) return;
+        chat_metadata.extensions ||= {};
+        (chat_metadata.extensions[EXT_ID] ||= {})[HIDE_OWNERSHIP_CLAIMED_KEY] = true;
+    },
     onError: (error, stage) => {
         const message = stage === 'boundary'
             ? '读取向量隐藏边界失败，已按有效总结边界恢复原文'
             : stage === 'save' ? memorySaveError(error) : '更新楼层显隐失败';
         xbLog.error(MODULE_ID, message, error);
-        window.toastr?.warning(message, '剧情总结');
+        if (stage !== 'save' || shouldNotifyMemoryFailure(error, getMemoryCommitState())) window.toastr?.warning(message, '剧情总结');
     },
 });
 
+// Initial ownership restoration is shared by load and new-input consumers.
+// Once the existing chat marker is set, ordinary reconciliation is unchanged.
+let hideOwnershipPreparation = null;
 function applyHideState(options) {
-    return hideState.reconcile(options);
+    const metadata = chat_metadata;
+    if (metadata.extensions?.[EXT_ID]?.[HIDE_OWNERSHIP_CLAIMED_KEY] === true) {
+        return hideState.reconcile(options);
+    }
+    const { chatId, chat } = getContext();
+    const pending = hideOwnershipPreparation;
+    if (pending?.chatId === chatId && pending.chat === chat && pending.metadata === metadata) return pending.promise;
+    const preparation = { chatId, chat, metadata };
+    hideOwnershipPreparation = preparation;
+    preparation.promise = (async () => {
+        // A message/settings change can supersede the boundary read. Keep the
+        // initial wait alive, but never retry a read failure or another chat.
+        while (await hideState.reconcile(options) === false) {
+            if (hideOwnershipPreparation !== preparation || getContext().chatId !== chatId
+                || getContext().chat !== chat || chat_metadata !== metadata
+                || metadata.extensions?.[EXT_ID]?.[HIDE_OWNERSHIP_CLAIMED_KEY] === true) return;
+        }
+    })().finally(() => {
+        if (hideOwnershipPreparation === preparation) hideOwnershipPreparation = null;
+    });
+    return preparation.promise;
+}
+
+async function ensureHideOwnership(signal) {
+    throwIfSignalAborted(signal);
+    const metadata = chat_metadata;
+    if (metadata.extensions?.[EXT_ID]?.[HIDE_OWNERSHIP_CLAIMED_KEY] === true) return;
+    const context = getContext();
+    const { chatId, chat } = context;
+    if (!messageSources.isLoaded(context)) throw createAbortError();
+    await waitForSummaryPreparation(() => applyHideState(), signal);
+    throwIfSignalAborted(signal);
+    if (getContext().chatId !== chatId || getContext().chat !== chat || chat_metadata !== metadata
+        || metadata.extensions?.[EXT_ID]?.[HIDE_OWNERSHIP_CLAIMED_KEY] !== true) throw createAbortError();
 }
 
 function cancelPendingHide(options) {
     hideState.cancel(options);
+    hideOwnershipPreparation = null;
 }
 
 function applyHideStateDebounced() {
@@ -2909,7 +3077,7 @@ function scheduleAutoSummary(reason, delayMs = AUTO_SUMMARY_DELAY_MS) {
             scheduleAutoSummary(reason, quietWait);
             return;
         }
-        maybeAutoRunSummary(reason);
+        observeBackgroundTask(maybeAutoRunSummary(reason), { source: import.meta.url, operation: "callback" });
     }, delayMs);
     autoSummaryTimers.set(reason, timer);
 }
@@ -2923,26 +3091,27 @@ function nextBackoffDelayMs(currentMs) {
     return currentMs ? Math.min(currentMs * 2, VECTOR_RETRY_MAX_MS) : BACKGROUND_VISIBLE_GRACE_MS;
 }
 
-function scheduleVectorIntegrityCheck(delayMs = 2000, { allowEventRepair = true, allowChunkRepair = true } = {}) {
+function scheduleVectorIntegrityCheck(delayMs = 2000, options = {}) {
     clearTimeout(vectorIntegrityTimer);
     const scheduledChatId = getContext().chatId || null;
+    const lifecycleVersion = integrityLifecycleVersion;
     vectorIntegrityTimer = setTimeout(() => {
         vectorIntegrityTimer = null;
-        if (isChatStale(scheduledChatId)) return;
+        if (isChatStale(scheduledChatId) || lifecycleVersion !== integrityLifecycleVersion) return;
         const quietWait = getBackgroundQuietWaitMs();
         if (quietWait > 0) {
-            scheduleVectorIntegrityCheck(quietWait, { allowEventRepair, allowChunkRepair });
+            scheduleVectorIntegrityCheck(quietWait, options);
             return;
         }
-        checkVectorIntegrity({ allowEventRepair, allowChunkRepair }).then(() => {
+        checkVectorIntegrity(options).then(() => {
             vectorIntegrityRetryDelayMs = 0;
         }, (error) => {
             if (error?.name === 'AbortError') return;
             xbLog.warn(MODULE_ID, '向量完整性检查失败', error);
-            if (isBackgroundWorkLive(scheduledChatId)) {
+            if (isBackgroundWorkLive(scheduledChatId) && lifecycleVersion === integrityLifecycleVersion) {
                 publishVectorIntegrity('unavailable');
                 vectorIntegrityRetryDelayMs = nextBackoffDelayMs(vectorIntegrityRetryDelayMs);
-                scheduleVectorIntegrityCheck(vectorIntegrityRetryDelayMs, { allowEventRepair, allowChunkRepair });
+                scheduleVectorIntegrityCheck(vectorIntegrityRetryDelayMs, options);
             }
         });
     }, delayMs);
@@ -2950,6 +3119,7 @@ function scheduleVectorIntegrityCheck(delayMs = 2000, { allowEventRepair = true,
 
 function clearDeferredBackgroundTasks() {
     integrityReadVersion++;
+    integrityLifecycleVersion++;
     publishVectorIntegrity('idle');
     clearTimeout(lexicalWarmupTimer);
     lexicalWarmupTimer = null;
@@ -2957,12 +3127,15 @@ function clearDeferredBackgroundTasks() {
     clearTimeout(vectorIntegrityTimer);
     vectorIntegrityTimer = null;
     vectorIntegrityRetryDelayMs = 0;
+    vectorRecoveryFailure = null;
     clearVectorMaintenance();
     for (const timer of autoSummaryTimers.values()) clearTimeout(timer);
     autoSummaryTimers.clear();
 }
 
 function clearHideState(options) {
+    // Late callbacks may still settle after teardown or a chat-level disable.
+    if (!events || !isStorySummaryEnabledForCurrentChat()) return Promise.resolve();
     return hideState.clear(options);
 }
 
@@ -2974,7 +3147,11 @@ async function maybeAutoRunSummary(reason) {
     const { chatId, chat } = getContext();
     if (!chatId || !Array.isArray(chat)) return;
     if (!isStorySummaryEnabledForCurrentChat()) return;
-    if (getMemoryCommitState() === 'unconfirmed') {
+    if (isSummaryGenerating()) return;
+    const initiallyTriggered = getAutoSummaryPlan(chat, getPublishedSummaryStore()?.lastSummarizedMesId ?? -1,
+        getSummaryPanelConfig().trigger || {}, reason).triggered;
+    if (!initiallyTriggered) return;
+    if (['saving', 'unconfirmed'].includes(getMemoryCommitState())) {
         await waitForMemoryCommit();
         if (isChatStale(chatId)) return;
     }
@@ -2987,33 +3164,34 @@ async function maybeAutoRunSummary(reason) {
 
     const store = getSummaryStore();
     const lastSummarized = store?.lastSummarizedMesId ?? -1;
-    const { target, triggered } = getAutoSummaryPlan(chat, lastSummarized, trig, reason);
+    const { target, triggered } = getAutoSummaryPlan(getContext().chat, lastSummarized, trig, reason);
     if (!triggered) return;
 
-    await autoRunSummaryWithRetry(target, { api: cfgAll.api, gen: cfgAll.gen, trigger: trig });
+    await autoRunSummaryWithRetry(target, { trigger: trig });
 }
 
 async function autoRunSummaryWithRetry(targetMesId, configForRun) {
     const release = guard.acquire('summary');
     if (!release) return;
-    const execution = beginSummaryExecution();
+    const execution = beginSummaryExecution(true);
     if (!execution) {
         release();
         return;
     }
     notifySummaryState();
 
+    let attempts = 0;
     try {
         let lastResult = null;
-        for (let attempt = 1; attempt <= 3; attempt++) {
+        for (let attempt = 1; attempt <= AUTO_SUMMARY_MAX_ATTEMPTS; attempt++) {
+            attempts = attempt;
             if (!isSummaryExecutionActive(execution)) {
                 postSummaryExecution(execution, { type: 'SUMMARY_STATUS', statusText: SUMMARY_FEEDBACK_COPY.summaryStopped });
                 return;
             }
-            await ensureCurrentSources(execution.controller.signal);
-            const result = await runSummaryGeneration(targetMesId, configForRun, {
-                onStatus: (text) => postSummaryExecution(execution, { type: 'SUMMARY_STATUS', statusText: `自动总结 ${attempt}/3：${text}` }),
-                onError: (msg) => postSummaryExecution(execution, { type: 'SUMMARY_ERROR', message: `自动总结 ${attempt}/3：${msg}` }),
+            const result = await runSummaryAttempt(execution, targetMesId, configForRun, {
+                onStatus: (text) => postSummaryExecution(execution, { type: 'SUMMARY_STATUS', statusText: SUMMARY_FEEDBACK_COPY.summaryAttempt(attempt, AUTO_SUMMARY_MAX_ATTEMPTS, text) }),
+                onError: (msg) => postSummaryExecution(execution, { type: 'SUMMARY_ERROR', message: msg }),
                 onComplete: async ({ newEventIds, aliasChanged, store }) => {
                     assertSummaryExecutionActive(execution);
                     postToFrame({ type: "SUMMARY_FULL_DATA", payload: buildFramePayload(store) });
@@ -3035,9 +3213,6 @@ async function autoRunSummaryWithRetry(targetMesId, configForRun) {
                     await autoVectorizeMissingEvents(store, execution);
                     await rebuildActiveVectorCacheAfterSummary(execution);
                 },
-            }, {
-                signal: execution.controller.signal,
-                targetChatId: execution.chatId,
             });
             lastResult = result;
 
@@ -3053,23 +3228,19 @@ async function autoRunSummaryWithRetry(targetMesId, configForRun) {
                 return;
             }
 
-            if (attempt < 3) await sleep(1000);
+            if (attempt < AUTO_SUMMARY_MAX_ATTEMPTS) await sleep(1000);
         }
 
         if (!isSummaryExecutionActive(execution)) return;
-        if (reportUnconfirmedMemory()) return;
-        if (lastResult?.stale) {
-            await executeSlashCommand("/echo severity=warning 对话在总结期间持续变化，本次结果未保存；下次触发时会重新总结。");
-        } else {
-            await executeSlashCommand("/echo severity=error 剧情总结失败（已尝试 3 次）。请稍后再试。");
-        }
+        const message = reportSummaryExecutionFailure(execution, lastResult?.error, {
+            automatic: true, attempts, stale: lastResult?.stale,
+        });
+        if (!shouldNotifyMemoryFailure(lastResult?.error, getMemoryCommitState())) return;
+        window.toastr?.[lastResult?.stale ? 'warning' : 'error'](message, SUMMARY_FEEDBACK_COPY.title, { escapeHtml: true });
     } catch (error) {
-        xbLog.error(MODULE_ID, '自动总结执行失败', error);
-        postSummaryExecution(execution, { type: 'SUMMARY_ERROR', message: `自动总结执行失败：${formatErrorDetails(error, { includeStack: false })}` });
+        reportSummaryExecutionFailure(execution, error, { automatic: true, attempts });
     } finally {
-        finishSummaryExecution(execution);
-        release();
-        notifySummaryState();
+        finishSummaryExecution(execution, release);
     }
 }
 
@@ -3087,7 +3258,7 @@ async function updateFrameStatsAfterSummary(store, execution) {
 
 function reportMemorySaveFailure(error) {
     const message = memorySaveError(error);
-    if (!reportUnconfirmedMemory()) window.toastr?.error(message);
+    if (shouldNotifyMemoryFailure(error, getMemoryCommitState())) window.toastr?.error(message);
     postToFrame({ type: 'SUMMARY_ERROR', message });
     postToFrame({ type: 'SUMMARY_FULL_DATA', payload: buildFramePayload(readPublishedSummaryMemory().storySummary) });
     notifyStorySummaryChatState();
@@ -3098,8 +3269,42 @@ async function handleFrameMessage(event) {
     if (!isTrustedMessage(event, iframe, "LittleWhiteBox-StoryFrame")) return;
 
     const data = event.data;
+    if (data.type === 'SUMMARY_AGENT_SETTINGS') {
+        try {
+            let result;
+            if (data.action === 'load') result = await loadSharedAgentSettings();
+            else if (data.action === 'save') result = await saveSharedAgentSettings(data.payload);
+            else if (data.action === 'models') result = await pullModelsForProvider(data.payload);
+            else throw new Error('Unknown Agent settings action');
+            postToFrame({ type: 'SUMMARY_AGENT_SETTINGS_RESULT', requestId: data.requestId, result });
+        } catch (error) {
+            postToFrame({ type: 'SUMMARY_AGENT_SETTINGS_RESULT', requestId: data.requestId, error: error.message });
+        }
+        return;
+    }
+    if (data.type === 'TEXT_API_REQUEST') {
+        await handleTextApiRequest(data, 'summary', postToFrame);
+        return;
+    }
+    const chatAction = Object.keys(MEMORY_CHAT_MESSAGES).find(action => action !== 'state' && MEMORY_CHAT_MESSAGES[action] === data.type);
+    if (chatAction) {
+        const requestIdentity = chatAction === 'query' ? memoryMaintenance.chat.identity : data.identity;
+        try {
+            if (chatAction === 'query') postToFrame({ type: MEMORY_CHAT_MESSAGES.state, payload: memoryMaintenance.chat.query(data) });
+            else await memoryMaintenance.chat[chatAction](data);
+        } catch (error) {
+            memoryMaintenance.chat.report(error, requestIdentity);
+            xbLog.error(MODULE_ID, 'memory_chat_failed', error);
+        }
+        return;
+    }
 
     switch (data.type) {
+        case 'DISMISS_SUMMARY_STATUS':
+            if (data.statusId === lastSummaryStatus.statusId && lastSummaryStatus.type === 'SUMMARY_ERROR') {
+                postToFrame({ type: 'SUMMARY_STATUS', statusText: '' });
+            }
+            break;
         case 'MEMORY_MAINTENANCE_SOURCE':
             postToFrame({ type: 'MEMORY_MAINTENANCE_SOURCE_RESULT', payload: memoryMaintenance.source(data) });
             break;
@@ -3107,42 +3312,26 @@ async function handleFrameMessage(event) {
             await sendMemoryMaintenanceResults(data.offset);
             break;
         case 'MEMORY_MAINTENANCE_CANCEL':
-            memoryMaintenance.cancel();
+            memoryMaintenance.cancelAutomatic();
             break;
         case 'MEMORY_MAINTENANCE_REPAIR':
-            try { await memoryMaintenance.repairIndexes(); }
-            catch (error) { xbLog.error(MODULE_ID, 'memory_maintenance_index_failed', error); }
-            await sendMemoryMaintenanceResults();
+            await handleGenerateVectors('repair');
             break;
         case "FRAME_READY": {
             frameReady = true;
             flushPendingFrameMessages();
             notifySummaryState();
             postToFrame(lastSummaryStatus);
-            sendSavedConfigToFrame();
+            observeBackgroundTask(sendSavedConfigToFrame(), { source: import.meta.url, operation: 'handleFrameMessage' });
             sendVectorConfigToFrame();
-            sendVectorStatsToFrame();
-            sendAnchorStatsToFrame();
+            observeBackgroundTask(sendVectorStatsToFrame(), { source: import.meta.url, operation: 'handleFrameMessage' });
+            observeBackgroundTask(sendAnchorStatsToFrame(), { source: import.meta.url, operation: 'handleFrameMessage' });
             notifyStorySummaryChatState();
             break;
         }
 
-        case "SETTINGS_OPENED":
-        case "FULLSCREEN_OPENED":
-        case "EDITOR_OPENED":
-        case "CONFIRM_OPENED":
-            $(".xb-ss-close-btn").hide();
-            break;
-
         case "SETTINGS_CLOSED":
             removeBackupManagerModal();
-            $(".xb-ss-close-btn").show();
-            break;
-
-        case "FULLSCREEN_CLOSED":
-        case "EDITOR_CLOSED":
-        case "CONFIRM_CLOSED":
-            $(".xb-ss-close-btn").show();
             break;
 
         case "SET_CURRENT_CHAT_ENABLED": {
@@ -3160,6 +3349,7 @@ async function handleFrameMessage(event) {
             if (!isStorySummaryEnabledForCurrentChat()) {
                 postToFrame({ type: "SUMMARY_STATUS", statusText: "请先启用当前聊天的剧情总结" });
                 notifyStorySummaryChatState();
+                notifySummaryState();
                 break;
             }
             const ctx = getContext();
@@ -3169,32 +3359,13 @@ async function handleFrameMessage(event) {
         }
 
         case "REQUEST_CANCEL":
-            if (cancelActiveSummaryExecution()) {
+            if (activeSummaryExecution?.identity === getChatIdentity(getContext()) && cancelActiveSummaryExecution()) {
                 postToFrame({ type: "SUMMARY_STATUS", statusText: "正在停止..." });
             }
             break;
 
-        case "FETCH_SUMMARY_MODELS":
-            (async () => {
-                try {
-                    const models = await fetchSummaryModelsForUi(data);
-                    postToFrame({
-                        type: "SUMMARY_MODELS",
-                        requestId: data.requestId || "",
-                        models,
-                    });
-                } catch (e) {
-                    postToFrame({
-                        type: "SUMMARY_MODELS_ERROR",
-                        requestId: data.requestId || "",
-                        message: String(e?.message || e || "拉取模型失败"),
-                    });
-                }
-            })();
-            break;
-
         case "VECTOR_TEST_ONLINE":
-            handleTestOnlineService(data.config, data.target || "embedding");
+            observeBackgroundTask(handleTestOnlineService(data.config, data.target || "embedding"), { source: import.meta.url, operation: 'handleFrameMessage' });
             break;
 
         case 'VECTOR_CANCEL_TEST':
@@ -3219,7 +3390,7 @@ async function handleFrameMessage(event) {
             }
             maybePreloadTokenizer();
             refreshEntityLexiconAndWarmup();
-            handleGenerateVectors(data.type === 'VECTOR_REPAIR' ? 'repair' : 'rebuild');
+            observeBackgroundTask(handleGenerateVectors(data.type === 'VECTOR_REPAIR' ? 'repair' : 'rebuild'), { source: import.meta.url, operation: 'handleFrameMessage' });
             break;
         }
 
@@ -3229,7 +3400,7 @@ async function handleFrameMessage(event) {
 
         case "VECTOR_CANCEL_GENERATE":
             cancelVectorWriteOperation(VECTOR_GENERATION_OPERATION, 'Vector generation cancelled');
-            scheduleVectorIntegrityCheck(0);
+            scheduleVectorIntegrityCheck(0, { readOnly: true });
             break;
 
         case "ANCHOR_GENERATE":
@@ -3245,7 +3416,7 @@ async function handleFrameMessage(event) {
             break;
 
         case "REQUEST_ANCHOR_STATS":
-            sendAnchorStatsToFrame();
+            observeBackgroundTask(sendAnchorStatsToFrame(), { source: import.meta.url, operation: 'handleFrameMessage' });
             break;
 
         case "REQUEST_RECALL_LOG":
@@ -3253,7 +3424,7 @@ async function handleFrameMessage(event) {
             break;
 
         case "VECTOR_EXPORT":
-            (async () => {
+            observeBackgroundTask((async () => {
                 try {
                     const result = await exportVectors((status) => {
                         postToFrame({ type: "VECTOR_IO_STATUS", status });
@@ -3270,35 +3441,37 @@ async function handleFrameMessage(event) {
                 } catch (e) {
                     postToFrame({ type: "VECTOR_EXPORT_RESULT", success: false, error: e.message });
                 }
-            })();
+            })(), { source: import.meta.url, operation: 'handleFrameMessage' });
             break;
 
-        case "SUMMARY_COPY":
-            (async () => {
+        case "SUMMARY_EXPORT":
+            observeBackgroundTask((async () => {
                 try {
-                    const store = getSummaryStore();
-                    const payload = buildSummaryExportPackage(store);
-                    await copyTextToClipboard(JSON.stringify(payload, null, 2));
+                    const result = downloadSummaryMemoryPackage();
                     postToFrame({
-                        type: "SUMMARY_COPY_RESULT",
+                        type: "SUMMARY_EXPORT_RESULT",
                         success: true,
-                        events: payload.counts.events,
-                        facts: payload.counts.facts,
+                        filename: result.filename,
                     });
                 } catch (e) {
-                    postToFrame({ type: "SUMMARY_COPY_RESULT", success: false, error: e.message });
+                    postToFrame({ type: "SUMMARY_EXPORT_RESULT", success: false, error: e.message });
                 }
-            })();
+            })(), { source: import.meta.url, operation: 'handleFrameMessage' });
             break;
 
-        case "SUMMARY_IMPORT_TEXT":
+        case "SUMMARY_IMPORT_FILE":
             if (guard.isAnyRunning('summary', 'vector', 'anchor')) {
-                postToFrame({ type: "SUMMARY_IMPORT_RESULT", success: false, error: "请等待当前总结/向量任务结束" });
+                postToFrame({ type: "SUMMARY_IMPORT_RESULT", success: false, error: SUMMARY_TRANSFER_COPY.busy });
                 break;
             }
-            (async () => {
+            observeBackgroundTask((async () => {
                 try {
-                    const targetChatId = getContext()?.chatId || '';
+                    const targetChatId = data.chatId;
+                    const targetChatIdentity = data.chatIdentity;
+                    if (!targetChatId || !targetChatIdentity || getContext()?.chatId !== targetChatId
+                        || getChatIdentity(getContext()) !== targetChatIdentity) {
+                        throw Object.assign(new Error(SUMMARY_TRANSFER_COPY.chatChanged), { code: 'summary_import_chat_changed' });
+                    }
                     const result = await runVectorWriteTask(
                         {
                             chatId: targetChatId,
@@ -3306,14 +3479,25 @@ async function handleFrameMessage(event) {
                             scope: VECTOR_WRITE_SCOPES.IO,
                         },
                         async () => {
-                            if (getContext()?.chatId !== targetChatId) {
-                                throw new Error('聊天已切换，已取消导入');
+                            if (getContext()?.chatId !== targetChatId
+                                || getChatIdentity(getContext()) !== targetChatIdentity) {
+                                throw Object.assign(new Error(SUMMARY_TRANSFER_COPY.chatChanged), { code: 'summary_import_chat_changed' });
                             }
-                            return changeRecallData(targetChatId, () => importSummaryMemoryPackage(data.text || "", targetChatId));
+                            let text;
+                            try {
+                                text = await data.file.text();
+                            } catch (cause) {
+                                throw Object.assign(new Error(SUMMARY_TRANSFER_COPY.readFailed, { cause }), { code: 'summary_import_file_read' });
+                            }
+                            if (getContext()?.chatId !== targetChatId
+                                || getChatIdentity(getContext()) !== targetChatIdentity) {
+                                throw Object.assign(new Error(SUMMARY_TRANSFER_COPY.chatChanged), { code: 'summary_import_chat_changed' });
+                            }
+                            return changeRecallData(targetChatId, () => importSummaryMemoryPackage(text, targetChatId, targetChatIdentity));
                         },
                     );
                     if (!result) {
-                        postToFrame({ type: "SUMMARY_IMPORT_RESULT", success: false, error: "导入已取消" });
+                        postToFrame({ type: "SUMMARY_IMPORT_RESULT", success: false, error: SUMMARY_TRANSFER_COPY.cancelled });
                         return;
                     }
                     notifyStorySummaryChatState();
@@ -3323,15 +3507,16 @@ async function handleFrameMessage(event) {
                         counts: result.counts,
                     });
                 } catch (e) {
-                    postToFrame({ type: "SUMMARY_IMPORT_RESULT", success: false, error: memorySaveError(e) });
+                    postToFrame({ type: "SUMMARY_IMPORT_RESULT", success: false,
+                        error: typeof e.code === 'string' && e.code.startsWith('summary_import_') ? e.message : memorySaveError(e) });
                     notifyStorySummaryChatState();
                 }
-            })();
+            })(), { source: import.meta.url, operation: 'handleFrameMessage' });
             break;
 
         case "VECTOR_IMPORT_PICK":
             // 在 parent 创建 file picker，避免 iframe 传大文件
-            (async () => {
+            observeBackgroundTask((async () => {
                 const input = document.createElement("input");
                 input.type = "file";
                 input.accept = ".zip";
@@ -3383,10 +3568,10 @@ async function handleFrameMessage(event) {
                 };
 
                 input.click();
-            })();
+            })(), { source: import.meta.url, operation: 'handleFrameMessage' });
             break;
         case "VECTOR_BACKUP_SERVER":
-            (async () => {
+            observeBackgroundTask((async () => {
                 try {
                     const result = await backupToServer((status) => {
                         postToFrame({ type: "VECTOR_IO_STATUS", status });
@@ -3402,11 +3587,11 @@ async function handleFrameMessage(event) {
                 } catch (e) {
                     postToFrame({ type: "VECTOR_BACKUP_RESULT", success: false, error: e.message });
                 }
-            })();
+            })(), { source: import.meta.url, operation: 'handleFrameMessage' });
             break;
 
         case "VECTOR_RESTORE_SERVER":
-            (async () => {
+            observeBackgroundTask((async () => {
                 try {
                     const targetChatId = getContext()?.chatId || '';
                     const result = await runVectorWriteTask(
@@ -3444,7 +3629,7 @@ async function handleFrameMessage(event) {
                 } catch (e) {
                     postToFrame({ type: "VECTOR_RESTORE_RESULT", success: false, error: e.message });
                 }
-            })();
+            })(), { source: import.meta.url, operation: 'handleFrameMessage' });
             break;
 
         case "VECTOR_LIST_BACKUPS":
@@ -3452,7 +3637,7 @@ async function handleFrameMessage(event) {
             break;
 
         case "REQUEST_VECTOR_STATS":
-            sendVectorStatsToFrame();
+            observeBackgroundTask(sendVectorStatsToFrame(), { source: import.meta.url, operation: 'handleFrameMessage' });
             maybePreloadTokenizer();
             break;
 
@@ -3558,43 +3743,65 @@ async function handleFrameMessage(event) {
             hideOverlay();
             break;
 
+        case 'SAVE_RELATION_GRAPH': {
+            try {
+                await saveRelationGraph(data.identity, data.changes, data.edit);
+                postToFrame({ type: 'RELATION_GRAPH_SAVED', requestId: data.requestId });
+            } catch (error) {
+                postToFrame({ type: 'RELATION_GRAPH_SAVED', requestId: data.requestId, error: memorySaveError(error) });
+            }
+            break;
+        }
         case "UPDATE_SECTION": {
             if (!VALID_SECTIONS.includes(data.section)) break;
+            const context = getContext();
+            const { chatId } = context;
+            const chatIdentity = getChatIdentity(context);
             try {
-                const { chatId } = getContext();
-                await waitForMemoryCommit();
-                assertMemoryWritable(chatId);
-                getSummaryStore();
-                const previous = readSummaryMemory();
-                const next = structuredClone(previous);
-                const store = next.storySummary;
+                if (data.requestId != null && data.identity !== chatIdentity) throw new Error('metadata_commit_cancelled');
+                cancelActiveSummaryExecution();
                 cancelRecallAndClearPrompt('summary-edited');
-                memoryMaintenance.cancel();
-                store.json ||= {};
-                const oldEvents = data.section === "events" ? previous.storySummary.json?.events || [] : null;
-                if (oldEvents) cancelEmbeddingWriteTasks('Summary events edited');
-                const oldFacts = store.json.facts || [];
-                store.json[data.section] = data.section === "characters"
-                    ? stampEditedCharacters(store.json.characters, data.data, getCurrentFloorHint())
-                    : data.section === "events" ? projectEditedSummaryEvents(data.data) : data.data;
-                if (data.section === "facts") store.json.facts = mergeEditedFactsWithTimestamps(oldFacts, data.data, getCurrentFloorHint());
-                if (data.section === "characters") {
-                    store.json.facts = mergeCharacterRelationshipsIntoFacts(store.json.facts, data?.data?.relationships || [], getCurrentFloorHint());
-                }
-                store.updatedAt = Date.now();
-                const committed = await runVectorWriteTask({ chatId, kind: 'summary-manual-edit', scope: VECTOR_WRITE_SCOPES.CONSISTENCY }, () =>
-                    commitSummaryMemory(chatId, next, { previous, invalidate: async () => {
+                if (data.section === "events") cancelEmbeddingWriteTasks('Summary events edited');
+                const committed = await runVectorWriteTask({ chatId, kind: 'summary-manual-edit', scope: VECTOR_WRITE_SCOPES.CONSISTENCY }, async () => {
+                    // Prepare against the state preceding writers actually published,
+                    // not a snapshot captured while this edit was still queued.
+                    do { await waitForMemoryCommit(); } while (getMemoryCommitState() === 'saving');
+                    if (getChatIdentity(getContext()) !== chatIdentity) return null;
+                    assertMemoryWritable(chatId);
+                    getSummaryStore();
+                    const previous = readSummaryMemory();
+                    const next = structuredClone(previous);
+                    const store = next.storySummary;
+                    store.json ||= {};
+                    const oldEvents = data.section === "events" ? previous.storySummary.json?.events || [] : null;
+                    const oldFacts = store.json.facts || [];
+                    const edited = applySummarySectionEdit(data.section, data.previous, data.data,
+                        buildFramePayload(previous.storySummary)[data.section]);
+                    store.json[data.section] = data.section === "events" ? projectEditedSummaryEvents(edited) : edited;
+                    if (data.section === "facts") store.json.facts = [
+                        ...oldFacts.filter(fact => fact.retracted),
+                        ...mergeEditedFactsWithTimestamps(oldFacts, edited.filter(fact => !fact.retracted), getCurrentFloorHint()),
+                    ];
+                    store.updatedAt = Date.now();
+                    await commitSummaryMemory(chatId, next, { previous, invalidate: async () => {
                         if (oldEvents) {
                             const nextById = new Map(store.json.events.map(event => [event.id, event]));
                             const ids = oldEvents.filter(event => buildEventVectorText(event) !== buildEventVectorText(nextById.get(event.id))).map(event => event.id);
                             await deleteEventVectorsByIds(chatId, ids);
                             invalidateLexicalIndex();
                         }
-                    } }));
+                    } });
+                    return { oldEvents, events: store.json.events };
+                });
+                if (getChatIdentity(getContext()) !== chatIdentity) break;
                 if (!committed) throw new Error('metadata_commit_cancelled');
-                if (oldEvents && getContext().chatId === chatId) await syncEventVectorsOnEdit(oldEvents, store.json.events);
+                postToFrame({ type: 'SUMMARY_FULL_DATA', payload: buildFramePayload(readPublishedSummaryMemory().storySummary) });
+                if (data.requestId != null) postToFrame({ type: 'SUMMARY_SECTION_SAVED', requestId: data.requestId, identity: chatIdentity });
+                if (committed.oldEvents) await syncEventVectorsOnEdit(committed.oldEvents, committed.events);
             } catch (error) {
-                reportMemorySaveFailure(error);
+                if (data.requestId != null) postToFrame({ type: 'SUMMARY_SECTION_SAVED', requestId: data.requestId, identity: data.identity, error: memorySaveError(error) });
+                if (getChatIdentity(getContext()) === chatIdentity) reportMemorySaveFailure(error);
+                else console.warn({ source: import.meta.url, operation: 'UPDATE_SECTION' }, error);
             }
             break;
         }
@@ -3602,6 +3809,7 @@ async function handleFrameMessage(event) {
         case "UPDATE_CHARACTER_ALIASES": {
             if (!Array.isArray(data.aliases)) break;
             try {
+                cancelActiveSummaryExecution();
                 const { chatId } = getContext();
                 await waitForMemoryCommit();
                 assertMemoryWritable(chatId);
@@ -3642,7 +3850,7 @@ async function handleFrameMessage(event) {
 
             await applyHideState();
             const { chat } = getContext();
-            await sendFrameBaseData(getSummaryStore(), Array.isArray(chat) ? chat.length : 0);
+            await sendFrameBaseData(getPublishedSummaryStore(), Array.isArray(chat) ? chat.length : 0);
             break;
         }
 
@@ -3651,7 +3859,7 @@ async function handleFrameMessage(event) {
 
             await applyHideState();
             const { chat } = getContext();
-            await sendFrameBaseData(getSummaryStore(), Array.isArray(chat) ? chat.length : 0);
+            await sendFrameBaseData(getPublishedSummaryStore(), Array.isArray(chat) ? chat.length : 0);
             break;
         }
 
@@ -3669,7 +3877,7 @@ async function handleFrameMessage(event) {
                     );
                     const previousVectorConfig = transition.previousVectorConfig;
                     const savedConfig = transition.result;
-                    if (!savedConfig.memoryMaintenanceEnabled) memoryMaintenance.cancel();
+                    if (!savedConfig.memoryMaintenanceEnabled) memoryMaintenance.cancelAutomatic();
                     const nextVectorConfig = savedConfig?.vector || {};
                     const vectorEnabledChanged = !!previousVectorConfig?.enabled !== !!nextVectorConfig?.enabled;
                     const vectorFingerprintChanged = !!previousVectorConfig?.enabled
@@ -3705,7 +3913,7 @@ async function handleFrameMessage(event) {
             break;
 
         case "REQUEST_PANEL_CONFIG":
-            sendSavedConfigToFrame();
+            observeBackgroundTask(sendSavedConfigToFrame(), { source: import.meta.url, operation: 'handleFrameMessage' });
             break;
     }
 }
@@ -3717,6 +3925,7 @@ async function handleFrameMessage(event) {
 async function handleManualGenerate(mesId, config) {
     if (isSummaryGenerating()) {
         postToFrame({ type: "SUMMARY_STATUS", statusText: "上一轮总结仍在进行中..." });
+        notifySummaryState();
         return;
     }
 
@@ -3730,8 +3939,7 @@ async function handleManualGenerate(mesId, config) {
     notifySummaryState();
 
     try {
-        await ensureCurrentSources(execution.controller.signal);
-        const result = await runSummaryGeneration(mesId, config, {
+        const result = await runSummaryAttempt(execution, mesId, config, {
             onStatus: (text) => postSummaryExecution(execution, { type: 'SUMMARY_STATUS', statusText: text }),
             onError: (msg) => postSummaryExecution(execution, { type: 'SUMMARY_ERROR', message: msg }),
             onComplete: async ({ newEventIds, aliasChanged, store }) => {
@@ -3753,24 +3961,17 @@ async function handleManualGenerate(mesId, config) {
                 await autoVectorizeMissingEvents(store, execution);
                 await rebuildActiveVectorCacheAfterSummary(execution);
             },
-        }, {
-            signal: execution.controller.signal,
-            targetChatId: execution.chatId,
         });
-        if (result.committed && isStorySummaryConsumableForCurrentChat()) {
+        if ((result.committed || result.noContent) && isStorySummaryConsumableForCurrentChat()) {
             scheduleVectorIntegrityCheck();
         }
-    } catch (error) {
-        if (error?.name === 'AbortError' && execution.controller.signal.aborted) {
-            postSummaryExecution(execution, { type: 'SUMMARY_STATUS', statusText: SUMMARY_FEEDBACK_COPY.summaryStopped });
-            return;
+        if (!result.success && !result.cancelled) {
+            reportSummaryExecutionFailure(execution, result.error, { stale: result.stale });
         }
-        xbLog.error(MODULE_ID, '手动总结执行失败', error);
-        postSummaryExecution(execution, { type: 'SUMMARY_ERROR', message: `总结执行失败：${formatErrorDetails(error, { includeStack: false })}` });
+    } catch (error) {
+        reportSummaryExecutionFailure(execution, error);
     } finally {
-        finishSummaryExecution(execution);
-        release();
-        notifySummaryState();
+        finishSummaryExecution(execution, release);
     }
 }
 
@@ -3785,6 +3986,7 @@ async function handleChatChanged(scheduledChatId = getContext()?.chatId || '', {
     lastRecallLogText = "";
     postToFrame({ type: 'RECALL_LOG', text: '' });
     postToFrame({ type: 'SUMMARY_STATUS', statusText: '' });
+    notifySummaryState();
     await waitForVectorWrites();
     if (isChatStale(scheduledChatId)) return;
     const { chat } = getContext();
@@ -3801,8 +4003,6 @@ async function handleChatChanged(scheduledChatId = getContext()?.chatId || '', {
     logRecallRuntimeCheckpoint("chatChanged:before-retain", `chat=${activeChatId || "-"} length=${Array.isArray(chat) ? chat.length : 0}`);
     await retainRecallRuntimeOnly(activeChatId);
     if (isChatStale(scheduledChatId)) return;
-    const newLength = Array.isArray(chat) ? chat.length : 0;
-
     const rollback = await runVectorWriteTask(
         {
             chatId: scheduledChatId,
@@ -3810,12 +4010,17 @@ async function handleChatChanged(scheduledChatId = getContext()?.chatId || '', {
             scope: VECTOR_WRITE_SCOPES.CONSISTENCY,
         },
         async () => {
-            await waitForMemoryCommit();
+            if (!await waitForMemoryCommit(undefined, { recover: false })) return { status: 'deferred' };
             if (isChatStale(scheduledChatId)) return { status: 'stale' };
+            if (!messageSources.isLoaded(getContext())) return { status: 'deferred' };
+            const source = messageSources.capture(getContext());
             const result = await rollbackSummaryIfNeeded();
-            if (result.status !== 'failed' && !isChatStale(scheduledChatId)) {
+            if (result.status === 'deferred' || !messageSources.isLoaded(getContext())) return { status: 'deferred' };
+            // Loaded-chat edits invalidate only this length-based reconciliation,
+            // not a completed rollback or the remaining chat initialization.
+            if (result.status !== 'failed' && !isChatStale(scheduledChatId) && messageSources.isCurrent(source, getContext())) {
                 try {
-                    await reconcileVectorFloorsOnLoad(scheduledChatId, newLength);
+                    await reconcileVectorFloorsOnLoad(scheduledChatId, source.sources.length);
                 } catch (error) {
                     await clearHideState();
                     throw error;
@@ -3829,7 +4034,7 @@ async function handleChatChanged(scheduledChatId = getContext()?.chatId || '', {
         return null;
     });
     if (isChatStale(scheduledChatId)) return;
-    if (!rollback) return;
+    if (!rollback || rollback.status === 'deferred') return;
     if (rollback.status === 'failed') {
         notifyStorySummaryChatState();
         reportMemorySaveFailure({ code: rollback.reason, uncertain: getMemoryCommitState() === 'unconfirmed' });
@@ -3843,11 +4048,12 @@ async function handleChatChanged(scheduledChatId = getContext()?.chatId || '', {
     if (isChatStale(scheduledChatId) || getSummaryStore() !== store) return;
 
     if (frameReady) {
+        const newLength = getContext().chat.length;
         await sendFrameBaseData(store, newLength);
         sendFrameFullData(store, newLength);
 
-        sendAnchorStatsToFrame();
-        sendVectorStatsToFrame();
+        observeBackgroundTask(sendAnchorStatsToFrame(), { source: import.meta.url, operation: 'handleChatChanged:anchorStats' });
+        observeBackgroundTask(sendVectorStatsToFrame(), { source: import.meta.url, operation: 'handleChatChanged:vectorStats' });
     }
 
     // 实体词典注入 + 索引预热
@@ -3860,9 +4066,9 @@ async function handleChatChanged(scheduledChatId = getContext()?.chatId || '', {
     scheduleLexicalWarmup(CHAT_CHANGE_LEXICAL_WARMUP_MS);
 
     // Automatic initialization uses the same saved-config/runtime/probe path as testing.
-    void embeddingConnection.warmup({
+    observeBackgroundTask(embeddingConnection.warmup({
         isCurrent: () => !!events && !isChatStale(scheduledChatId) && isStorySummaryEnabledForCurrentChat(),
-    });
+    }), { source: import.meta.url, operation: "handleChatChanged" });
     logRecallRuntimeCheckpoint("chatChanged:after-warm-request", `chat=${activeChatId || "-"}`);
 
     scheduleVectorIntegrityCheck();
@@ -3876,15 +4082,15 @@ async function handleChatChanged(scheduledChatId = getContext()?.chatId || '', {
 async function truncateVectorDataFromFloor(chatId, newLength) {
     if (!chatId || !(newLength >= 0)) return;
     await syncOnMessageDeleted(chatId, newLength);
-    await invalidateSummaryAnchors(chatId, newLength);
+    await invalidateSummaryAnchors(chatId, newLength, 'source_changed', { persistence: 'host' });
 }
 
 /**
  * 加载时对账，覆盖尚未完成的删除同步，以及
  * 宿主崩溃、功能关闭期间被清空、第三方直接 emit 等遗留的越界派生数据。
  *
- * chatLength 为 0 同样要处理：ST 的四个 CHAT_CHANGED 都在 getChat()/printMessages()
- * 之后 emit，此刻长度 0 就是"聊天真的空了"，不存在"尚未载入"的中间态。
+ * 调用方通过原文追踪器确认加载状态后取长度；排队期间可能再次重载，
+ * 不能仅凭任务来自 CHAT_CHANGED，就把临时空数组当成真实删除。
  * 先用 lastChunkFloor 与内存中的 atom 楼层做廉价判定，没有越界就不碰 DB。
  */
 async function reconcileVectorFloorsOnLoad(chatId, chatLength) {
@@ -3912,18 +4118,19 @@ function handleMessageUpdated(chatId, floor) { return synchronizeCurrentSources(
 async function synchronizeCurrentSources(chatId, kind = 'observed', floor = null) {
     if (isChatStale(chatId) || !isStorySummaryEnabledForCurrentChat()) return { status: 'stale' };
     const change = retainSourceChange(messageSources, getContext(), { kind, floor });
+    if (!messageSources.isLoaded(getContext())) return { status: 'deferred' };
     if (!change) return { status: 'unchanged' };
     for (const changedFloor of change.anchorFloors) rememberVectorMaintenance(chatId, changedFloor, 'source_changed');
-    // Only the writer waits for another save; current-round recall never does.
-    await waitForMemoryCommit();
-    if (isChatStale(chatId)) return { status: 'stale' };
+    // retainSourceChange already retired live anchors; only background cache work queues.
     // Reply replacement/continuation preserves an adopted round; historical edits do not.
     if (kind === 'edit') recallReuse.invalidate();
     else recallReuse.historyChanged(getContext(), change.historyFromFloor);
     const outcome = await runVectorWriteTask(
         { chatId, kind: 'source-sync', scope: VECTOR_WRITE_SCOPES.CONSISTENCY },
         () => synchronizeSourceCaches(messageSources, getContext(), {
-            kind, floor, getCurrentContext: getContext,
+            // The native event was retained above. Replaying it after a queue
+            // wait could mistake a later reload's empty array for that deletion.
+            getCurrentContext: getContext,
             isCurrent: () => !isChatStale(chatId) && isStorySummaryEnabledForCurrentChat(),
         }),
     );
@@ -3942,6 +4149,7 @@ async function synchronizeCurrentSources(chatId, kind = 'observed', floor = null
         scheduleAutoL0Backfill(AUTO_L0_BACKFILL_DELAY_MS, chatId);
         return outcome || { status: 'stale' };
     }
+    if (outcome.status === 'deferred') return outcome;
     if (outcome.status === 'failed') {
         await clearHideState();
         const error = { code: outcome.result?.reason, uncertain: getMemoryCommitState() === 'unconfirmed' };
@@ -3955,17 +4163,39 @@ async function synchronizeCurrentSources(chatId, kind = 'observed', floor = null
     return outcome;
 }
 
-async function ensureCurrentSources(signal, { requireSummary = true } = {}) {
+async function waitForSummaryPreparation(task, signal) {
+    throwIfSignalAborted(signal);
+    if (!signal) return task();
+    let onAbort;
+    const cancelled = new Promise((_, reject) => {
+        onAbort = () => reject(createAbortError());
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
+    // Stop only this waiter. Independent consistency work must finish, and a
+    // late failure remains in the log rather than reaching a newer run's UI.
+    const pending = Promise.resolve().then(() => {
+        throwIfSignalAborted(signal);
+        return task();
+    }).catch(error => {
+        if (signal.aborted && error?.name !== 'AbortError') xbLog.error(MODULE_ID, 'summary_preparation_failed_after_stop', error);
+        throw error;
+    });
+    try { return await Promise.race([pending, cancelled]); }
+    finally { signal.removeEventListener('abort', onAbort); }
+}
+
+async function ensureCurrentSources(signal, { requireSummary = true, recover = true } = {}) {
     throwIfSignalAborted(signal);
     const chatId = getContext().chatId;
     // Retire older embedding work before the caller registers its new task.
     if (messageSources.inspect(getContext())) cancelEmbeddingWriteTasks('Source synchronization');
-    await waitForMemoryCommit(signal);
+    if (!await waitForMemoryCommit(signal, { recover })) throw createAbortError();
     if (isChatStale(chatId)) throw createAbortError();
-    await synchronizeCurrentSources(chatId);
-    await waitForVectorWrites();
+    const outcome = await waitForSummaryPreparation(() => synchronizeCurrentSources(chatId), signal);
+    if (outcome?.status === 'deferred') throw createAbortError();
+    await waitForSummaryPreparation(() => waitForVectorWrites(), signal);
     throwIfSignalAborted(signal);
-    if (isChatStale(chatId) || messageSources.inspect(getContext())) {
+    if (isChatStale(chatId) || !messageSources.isLoaded(getContext()) || messageSources.inspect(getContext())) {
         throw createAbortError();
     }
     assertMemoryWritable(chatId);
@@ -3973,6 +4203,7 @@ async function ensureCurrentSources(signal, { requireSummary = true } = {}) {
         const error = { code: getSummaryStore()?.summaryInvalid ? 'summary_history_invalid' : 'source_boundary_invalid' };
         throw Object.assign(new Error(memorySaveError(error)), error);
     }
+    await ensureHideOwnership(signal);
 }
 
 async function handleMessageReceived(scheduledChatId, targetMesId = null) {
@@ -4009,6 +4240,7 @@ function handleMessageRendered(data) {
 }
 
 function clearExtensionPrompt() {
+    extension_prompts[EXT_PROMPT_KEY]?.dispose?.();
     delete extension_prompts[EXT_PROMPT_KEY];
 }
 
@@ -4036,7 +4268,7 @@ const recallPrefetch = createRecallPrefetchCoordinator({
     prepare: prepareMemoryPrompt,
     createRetryNotice: createRecallRetryNotice,
     pollMs: 16,
-    maxAgeMs: RECALL_TIMEOUT_MS,
+    maxAgeMs: () => getVectorConfig().recallTimeoutSec * 1000,
     onJoinedCancel: (run) => {
         if (Object.values(RECALL_TIMEOUT_REASONS).includes(run.cancelReason)) return; // The interceptor owns failure reporting.
         const publish = getContext()?.chatId === run.chatId
@@ -4051,6 +4283,7 @@ const recallPrefetch = createRecallPrefetchCoordinator({
 });
 
 function cancelActiveRecall(reason = 'cancelled', options = {}) {
+    requestFloors.clear();
     const interrupted = recallPrefetch.getActive();
     recallSourceSignal = null;
     const result = recallPrefetch.cancel(reason, {
@@ -4114,7 +4347,6 @@ async function prepareMemoryPrompt(type, signal, diagnostics = createRecallDiagn
             diagnostics,
             notice: null,
             chatId: preparedChatId,
-            depth: null,
             role: null,
             boundary: -1,
             reuseTicket,
@@ -4137,7 +4369,6 @@ async function prepareMemoryPrompt(type, signal, diagnostics = createRecallDiagn
         const { text, boundary, role } = reuse.memory;
         return finish('reused', {
             text, boundary, role,
-            depth: Math.max(MIN_INJECTION_DEPTH, chatLen - boundary - 1),
             reuseMemory: reuse.memory,
         });
     }
@@ -4146,6 +4377,7 @@ async function prepareMemoryPrompt(type, signal, diagnostics = createRecallDiagn
     // Single-chat regenerate has already removed the old answer in the host.
     const excludeLastAi = type === 'swipe';
     const vectorCfg = getVectorConfig();
+    if (vectorCfg?.enabled) await ensureHideOwnership(signal);
 
     // ★ 最后一道关卡：向量启用时，同步等待分词器就绪
     if (vectorCfg?.enabled && !isTokenizerReady()) {
@@ -4189,13 +4421,6 @@ async function prepareMemoryPrompt(type, signal, diagnostics = createRecallDiagn
         return finish('no_boundary');
     }
 
-    // 计算深度：倒序插入，从末尾往前数
-    // 最小为 MIN_INJECTION_DEPTH，避免插入太靠近底部
-    const depth = Math.max(MIN_INJECTION_DEPTH, chatLen - boundary - 1);
-    if (depth < 0) {
-        return finish('invalid_depth');
-    }
-
     // 构建注入文本
     let text = "";
     let notice = null;
@@ -4225,7 +4450,6 @@ async function prepareMemoryPrompt(type, signal, diagnostics = createRecallDiagn
     return finish(text.trim() ? 'prepared' : 'empty_prompt', {
         text,
         notice,
-        depth,
         role,
         boundary,
     });
@@ -4235,7 +4459,7 @@ async function prepareMemoryPrompt(type, signal, diagnostics = createRecallDiagn
  * Publish a prepared result. The generate interceptor is the sole caller, so a
  * prefetched run can never write a Prompt or warning before it is joined.
  */
-async function commitMemoryPrompt(prepared, signal) {
+async function commitMemoryPrompt(prepared, signal, depthAt) {
     // A local edit or a pending save can lag behind this round. Only the owning
     // generation/chat may publish; ordinary maintenance does not revoke it.
     const assertActiveGeneration = () => {
@@ -4269,12 +4493,7 @@ async function commitMemoryPrompt(prepared, signal) {
     const committedPrompt = commitIfSignalActive(signal, () => {
         const hasText = !!String(prepared.text || '').trim();
         if (hasText) {
-            extension_prompts[EXT_PROMPT_KEY] = {
-                value: prepared.text,
-                position: extension_prompt_types.IN_CHAT,
-                depth: prepared.depth,
-                role: prepared.role,
-            };
+            extension_prompts[EXT_PROMPT_KEY] = createMemoryInjection(prepared, extension_prompt_types.IN_CHAT, depthAt);
         }
         const report = prepared.reuseMemory
             ? formatRecallReuseDiagnostics(prepared.diagnostics, prepared.reuseMemory)
@@ -4300,7 +4519,7 @@ async function commitMemoryPrompt(prepared, signal) {
 // generate_interceptor 消费者：宿主在用户消息入楼渲染后、Prompt 组装前 await。
 // 旧实现曾在过早的宿主事件中靠输入框缓存猜测焦点；现在直接读取真实 chat，
 // 普通发送以最后一条用户消息为焦点。
-async function runStorySummaryRecallInterceptor(_interceptorChat, _contextSize, abort, type, runContext) {
+async function runStorySummaryRecallInterceptor(interceptorChat, _contextSize, abort, type, runContext) {
     // quiet 不参与总结，也不触碰前台的记忆位置。
     if (!usesStoryRecall(type)) return;
     // 旧 Prompt 只在宿主真正走到 Prompt 组装前清理；提前召回不碰它。
@@ -4310,7 +4529,9 @@ async function runStorySummaryRecallInterceptor(_interceptorChat, _contextSize, 
         return;
     }
 
-    const { chat, chatId } = getContext();
+    const context = getContext();
+    const { chat, chatId } = context;
+    const floorOf = requestFloors.take();
     const normalizedType = type || 'normal';
     const lastMessage = Array.isArray(chat) ? chat.at(-1) : null;
     const focusRef = normalizedType === 'normal' && lastMessage?.is_user === true
@@ -4328,10 +4549,14 @@ async function runStorySummaryRecallInterceptor(_interceptorChat, _contextSize, 
     try {
         const outcome = await runRequiredRecall({
             coordinator: recallPrefetch, run, abort,
-            commit: commitMemoryPrompt,
+            commit: async (prepared, signal) => {
+                const projectTurns = await getMemoryToolProjection(context.mainApi);
+                const depthAt = captureMemoryPlacement(context, interceptorChat, type, getExtensionPromptMaxDepth(), { floorOf, projectTurns });
+                return commitMemoryPrompt(prepared, signal, depthAt);
+            },
             onProgress: diagnostics => runContext?.reportProgress?.(diagnostics),
             onFailure: async error => {
-                const failure = recallFailureNotice(run.cancelReason, error);
+                const failure = recallFailureNotice(run.cancelReason, error, run.timeoutMs);
                 if (!failure) {
                     joinStatus = `cancelled:${run.cancelReason}`;
                     return;
@@ -4373,6 +4598,7 @@ function handleGenerationAfterCommands(type, params, isDryRun) {
     // 仍是上面的 generate interceptor。
     cancelActiveRecall('superseded');
     recallSourceSignal = params?.signal || null;
+    if (isStorySummaryEnabledForCurrentChat()) requestFloors.begin(getContext(), recallSourceSignal);
 
     const normalizedType = type || 'normal';
     if (action !== 'watch') return;
@@ -4389,7 +4615,10 @@ function handleGenerationAfterCommands(type, params, isDryRun) {
 }
 
 function discardIdleRecallPrefetch() {
-    if (!isGenerating()) recallPrefetch.discardUnjoined();
+    if (!isGenerating()) {
+        requestFloors.clear();
+        recallPrefetch.discardUnjoined();
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -4409,11 +4638,12 @@ function runContentChangeSync(handler, ...args) {
     const context = getContext();
     const chatId = context?.chatId || null;
     if (!chatId || !isStorySummaryEnabledForCurrentChat()) return undefined;
-    const change = messageSources.inspect(context);
+    const change = messageSources.inspect(context, { kind: handler === handleMessageDeleted ? 'delete' : 'observed' });
     // A save-without-edit does not schedule maintenance. A real local edit
     // invalidates future reuse, not this generation's already running recall.
     if (!change) return undefined;
-    memoryMaintenance.cancel();
+    // Source changes retire caches, not the Agent reviewing the saved L2.
+    // Its live source reads and record-level writes retain their own boundaries.
     if (handler === handleMessageUpdated) {
         recallReuse.invalidate();
     } else {
@@ -4457,9 +4687,9 @@ function notifyStorySummaryAfterAi(data, source) {
     }
 
     // A continuation changes the same floor while send_date stays unchanged.
-    // Schedule directly from completion signals, not the after-AI gate's deduped
-    // UI notification. Render-only hints (including virtualized remounts) do not
-    // start maintenance. The timer rechecks the live continuation boundary.
+    // Keep completion deduplication separate from UI hints. The maintenance scheduler
+    // waits for host readiness and two frames before starting its quiet delay.
+    // Render-only hints (including virtualized remounts) do not start maintenance.
     if (source !== 'character_message_rendered' && isStorySummaryEnabledForCurrentChat() && getVectorConfig()?.enabled) {
         rememberVectorMaintenance(chatId, messageId, 'after_ai');
         scheduleAutoL0Backfill(AUTO_L0_BACKFILL_DELAY_MS, chatId);
@@ -4491,10 +4721,11 @@ function registerAfterAiGateHandler() {
 let storySummaryTeardown = null;
 
 function handleChatChange() {
+    vectorMaintenanceScheduler.clear();
     const reloaded = messageSources.switchChat(getContext());
     embeddingConnection.cancel();
     serviceTests.cancel();
-    memoryMaintenance.cancel();
+    memoryMaintenance.reset();
     if (!reloaded) cancelRecallAndClearPrompt('chat-changed');
     cancelActiveSummaryExecution();
     activeSummaryExecution = null;
@@ -4507,6 +4738,7 @@ function handleChatChange() {
 
 async function registerEvents() {
     if (storySummaryTeardown) await storySummaryTeardown;
+    if (!isXiaobaiMasterEnabled() || !getSettings().storySummary?.enabled) return;
     if (events) return;
     resumeVectorWriteCoordinator();
     window.registerModuleCleanup?.(MODULE_ID, unregisterEvents);
@@ -4552,16 +4784,20 @@ async function registerEvents() {
             pendingFrameMessages = [];
             lastRecallLogText = "";
             invalidateLexicalIndex();
-            clearRecallRuntime().catch(() => {});
+            clearRecallRuntime().catch((caughtError) => { console.warn({ source: import.meta.url, operation: "clear" }, caughtError); });
         },
     });
 
     initButtonsForAll();
 
     events.on(event_types.CHAT_CHANGED, handleChatChange);
-    events.on(event_types.MESSAGE_DELETED, () => runContentChangeSync(handleMessageDeleted));
+    events.on(event_types.MESSAGE_DELETED, () => {
+        requestFloors.refresh(getContext());
+        return runContentChangeSync(handleMessageDeleted);
+    });
     events.on(event_types.MESSAGE_RECEIVED, (data) => notifyStorySummaryAfterAi(data, "message_received"));
     events.on(event_types.MESSAGE_SENT, () => {
+        requestFloors.refresh(getContext());
         scheduleWithChatGuard(handleMessageSent, 150);
     });
     events.on(event_types.MESSAGE_SWIPED, (messageId) => runContentChangeSync(handleMessageSwiped, messageId));
@@ -4620,6 +4856,8 @@ async function registerEvents() {
 
 async function unregisterEvents() {
     if (storySummaryTeardown) return storySummaryTeardown;
+    // The master cleanup and the feature toggle can both request shutdown.
+    if (!events) return;
     storySummaryTeardown = runStorySummaryTeardown();
     try {
         await storySummaryTeardown;
@@ -4629,13 +4867,17 @@ async function unregisterEvents() {
 }
 
 async function runStorySummaryTeardown() {
+    summaryDiagnostics.clear();
     messageSources.reset();
     embeddingConnection.cancel();
     serviceTests.cancel();
     memoryMaintenance.stop();
     // The master switch invokes this cleanup directly (without awaiting it).
     // Restore flags synchronously, before waiting for any background writer.
-    const hideCleanup = clearHideState();
+    // Restore once at this transition even though the master/feature flag is
+    // already off. A chat disabled earlier has already released its visibility.
+    const hideCleanup = getChatStorySummaryEnabled(chat_metadata, EXT_ID)
+        ? hideState.clear() : Promise.resolve();
     cancelActiveSummaryExecution();
     activeSummaryExecution = null;
     cancelRecallAndClearPrompt('unregistered');
@@ -4680,7 +4922,8 @@ async function runStorySummaryTeardown() {
 async function deactivateCurrentChatStorySummary() {
     embeddingConnection.cancel();
     serviceTests.cancel();
-    const hideCleanup = clearHideState();
+    // Visibility was released by the explicit disable transition; loading an
+    // already-disabled chat must not clear later manual hides.
     clearDeferredBackgroundTasks();
     cancelPendingHide();
     cancelRecallAndClearPrompt('deactivated');
@@ -4690,7 +4933,7 @@ async function deactivateCurrentChatStorySummary() {
 
     const targetChatId = activeChatId || getContext()?.chatId || '';
     invalidateLexicalIndex();
-    await Promise.all([waitForVectorWrites(), hideCleanup]);
+    await waitForVectorWrites();
     clearDeferredBackgroundTasks();
     if (targetChatId) await clearRecallRuntime(targetChatId);
 }
@@ -4700,6 +4943,8 @@ async function deactivateCurrentChatStorySummary() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 async function handleChatDeleted(chatId) {
+    // Host deletion events carry only a filename, not its character/group owner.
+    // Keep page-lifetime diagnostic history; a filename cannot identify its records.
     logRecallRuntimeCheckpoint("chatDeleted:clear-runtime", `chat=${chatId || "-"}`);
     clearWarningCooldownsForChat(chatId);
     // Drain existing writes before deleting their cache, including when summary
@@ -4712,7 +4957,7 @@ async function handleChatDeleted(chatId) {
         await deleteServerBackup(filename, null);
         xbLog.info(MODULE_ID, `聊天删除，已清理服务器备份: ${filename}`);
     } catch (_) {
-        // 文件不存在或宿主不支持删除，静默处理
+        console.warn({ source: import.meta.url, operation: "handleChatDeleted" }, _);
     }
 }
 
@@ -4913,11 +5158,10 @@ function showBackupManagerModal() {
 // Toggle 监听
 // ═══════════════════════════════════════════════════════════════════════════
 
-$(document).on(STORY_SUMMARY_TOGGLE_EVENT, async (_e, enabled) => {
+$(document).on(STORY_SUMMARY_TOGGLE_EVENT, observeAsyncCallback(async (_e, enabled) => {
     if (enabled) {
         try {
-            await registerEvents();
-            await handleChatChanged();
+            await initializeStorySummary();
         } catch (error) {
             reportStartupFailure(error);
         }
@@ -4927,29 +5171,35 @@ $(document).on(STORY_SUMMARY_TOGGLE_EVENT, async (_e, enabled) => {
         await unregisterEvents();
     }
     notifyStorySummaryChatState();
-});
+}, { source: import.meta.url, operation: "callback" }));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 初始化
 // ═══════════════════════════════════════════════════════════════════════════
 
 function reportStartupFailure(error) {
-    const shouldNotify = Boolean(getSettings().storySummary?.enabled) && !reportUnconfirmedMemory();
+    const shouldNotify = Boolean(getSettings().storySummary?.enabled) && shouldNotifyMemoryFailure(error, getMemoryCommitState());
     notifySummaryStartupFailure(error, shouldNotify);
+}
+
+// 首次加载和重新开启必须先同步配置，再注册事件和应用聊天隐藏状态。
+async function initializeStorySummary() {
+    if (!isXiaobaiMasterEnabled() || !getSettings().storySummary?.enabled) return;
+    try {
+        await loadConfigFromServer();
+    } catch (e) {
+        xbLog.warn(MODULE_ID, "Failed to load server config before initialization; using local cache", e);
+    }
+    if (!isXiaobaiMasterEnabled() || !getSettings().storySummary?.enabled) return;
+    await registerEvents();
+    // 注册可能等待上一次卸载；等待期间关闭开关时，不再继续初始化。
+    if (!isXiaobaiMasterEnabled() || !getSettings().storySummary?.enabled) return;
+    initStateIntegration();
+    maybePreloadTokenizer();
+    await handleChatChanged();
 }
 
 jQuery(() => {
     initChatDeletionLifecycle(handleChatDeleted);
-    if (!getSettings().storySummary?.enabled) return;
-    (async () => {
-        try {
-            await loadConfigFromServer();
-        } catch (e) {
-            xbLog.warn(MODULE_ID, "Failed to load server config before initialization; using local cache", e);
-        }
-        await registerEvents();
-        initStateIntegration();
-        maybePreloadTokenizer();
-        await handleChatChanged();
-    })().catch(reportStartupFailure);
+    initializeStorySummary().catch(reportStartupFailure);
 });

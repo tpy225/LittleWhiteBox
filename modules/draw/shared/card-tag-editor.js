@@ -1,8 +1,9 @@
 import { getContext } from '../../../../../../extensions.js';
 import { getCardPreview, storePreview, updatePreviewRecord, setSlotSelection } from './gallery-cache.js';
 import { getDrawSavedEntry, syncDrawSavedFromPreview } from './draw-common.js';
+import { captureImageCardTarget, readImageCardTarget } from './image-card-target.js';
 import { isSceneSlotAlive } from './scene-placement.js';
-import { createImageIdentifiers } from './prepared-chat-images.js';
+import { createImageIdentifiers } from './prepared-image-placement.js';
 import { DRAW_SLOT_COPY, DRAW_SLOT_ERRORS, PreviewStatus } from './image-record.js';
 
 // The same editor persists successful images and attempts that have no image yet.
@@ -45,3 +46,25 @@ export async function persistCardTagEdits(container, compile) {
     container.dataset.positive = record.positive || '';
     return record;
 }
+
+// ─── 随上游 3.3.0 引入：角色 TAG 编辑组枚举与卡片编辑器读取（image-card-runtime 用）。
+export function getCharacterTagEditGroups(characterPrompts = []) {
+    return (characterPrompts || []).flatMap((character, index) => {
+        const name = character.name || `角色 ${index + 1}`;
+        return [
+            { label: name, value: character.prompt || '', type: 'char', index },
+            { label: `${name} 负向`, value: character.uc || '', type: 'uc', index },
+        ];
+    });
+}
+
+export async function readCardTagEditor(container) {
+    const target = captureImageCardTarget(container);
+    const panel = container.querySelector('.xb-nd-edit');
+    const record = await readImageCardTarget(target);
+    target.assertCurrent();
+    if (panel !== container.querySelector('.xb-nd-edit')) throw new Error(DRAW_SLOT_COPY.editTargetChanged);
+    panel.dataset.imgId = target.imgId;
+    return record;
+}
+

@@ -1,5 +1,5 @@
 import { basicSetup } from 'codemirror';
-import { EditorState } from '@codemirror/state';
+import { Compartment, EditorState, Transaction } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { html } from '@codemirror/lang-html';
 import { css } from '@codemirror/lang-css';
@@ -11,7 +11,35 @@ import { yaml } from '@codemirror/lang-yaml';
 import { indentWithTab } from '@codemirror/commands';
 import { keymap } from '@codemirror/view';
 import { getPathExtension } from '../../../agent-core/tools/text-file-types.js';
-import { buildCodeRows, buildDiffRows } from './local-workspace-diff.js';
+import { buildDiffRows } from './local-workspace-diff.js';
+import { isLocalSourceFileModified } from '../../shared/local-workspace-kernel.js';
+import { updateChromeIcon } from '../ui/chrome-icons.js';
+import { WORKSPACE_COPY as C } from './workspace-copy.js';
+import { displayCardWorkspacePath } from '../../../card-workspace/paths.js';
+import { describeCardWorkspaceFiles } from '../../../card-workspace/display.js';
+import { itemEditorProjection } from '../../../card-workspace/editor.js';
+import { ITEM_KINDS } from '../../../card-workspace/item-document.js';
+import { COPY as CARD_COPY } from '../../../card-workspace/copy.js';
+import { updateWorkspaceChildren } from './workspace-dom.js';
+import { clearWorkspaceImagePreview, showWorkspaceImagePreview } from './workspace-image-preview.js';
+import { closeDetachedWorkspaceMenu, isWorkspaceMenuOpen, toggleWorkspaceMenu } from './workspace-menu.js';
+
+function createActionButton({ action, icon, label, onClick, disabled = false, pressed, className = '' }) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `xb-assistant-workspace-action ${className}`.trim();
+    button.dataset.action = action;
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.disabled = !!disabled;
+    if (pressed !== undefined) {
+        button.setAttribute('aria-pressed', String(pressed));
+        button.classList.toggle('is-active', pressed);
+    }
+    updateChromeIcon(button, icon);
+    button.onclick = onClick;
+    return button;
+}
 
 const workspaceEditorTheme = EditorView.theme({
     '&': {
@@ -74,7 +102,9 @@ function mountWorkspaceEditor(container, options = {}) {
         path = '',
         value = '',
         disabled = false,
+        editability = new Compartment(),
         callbacks = {
+            path,
             onChange: () => {},
             onSelectionChange: () => {},
             onBlur: () => {},
@@ -83,7 +113,7 @@ function mountWorkspaceEditor(container, options = {}) {
     const reportSelection = (view, options = {}) => {
         const selection = view.state.selection.main;
         callbacks.onSelectionChange({
-            filePath: path,
+            filePath: callbacks.path,
             viewerMode: 'current',
             value: view.state.doc.toString(),
             selectionStart: selection.from,
@@ -101,11 +131,10 @@ function mountWorkspaceEditor(container, options = {}) {
                 basicSetup,
                 keymap.of([indentWithTab]),
                 workspaceEditorTheme,
-                EditorState.readOnly.of(!!disabled),
-                EditorView.editable.of(!disabled),
-                resolveWorkspaceEditorLanguage(path),
+                editability.of([EditorState.readOnly.of(!!disabled), EditorView.editable.of(!disabled)]),
+                resolveWorkspaceEditorLanguage(options.languagePath || path),
                 EditorView.updateListener.of((update) => {
-                    if (update.docChanged) {
+                    if (update.docChanged && !update.transactions.some(transaction => transaction.annotation(Transaction.remote))) {
                         callbacks.onChange(update.state.doc.toString());
                     }
                     if (update.docChanged || update.selectionSet) {
@@ -136,40 +165,71 @@ export function destroyWorkspaceEditorCache(container) {
     }
 }
 
+// A directory rename keeps the same document/view (focus, selection, undo and
+// composition). The following synchronous render refreshes the input callbacks.
+export function relocateWorkspaceEditor(container, fromPath, toPath) {
+    const cache = container?.__xbWorkspaceEditorCache;
+    if (!toPath || !cache?.path.startsWith(fromPath)) return;
+    cache.path = toPath + cache.path.slice(fromPath.length);
+    cache.callbacks.path = cache.path;
+    cache.relocated = true;
+    const wrap = cache.view.dom.closest('.xb-assistant-workspace-code-wrap');
+    if (wrap) wrap.dataset.viewKey = `${cache.path}:current`;
+}
+
 function ensureWorkspaceEditor(container, mountPoint, options = {}) {
     const cache = container?.__xbWorkspaceEditorCache || null;
     const normalizedDisabled = !!options.disabled;
     const nextValue = String(options.value || '');
-    if (cache && cache.path === options.path && cache.disabled === normalizedDisabled) {
+    if (cache && cache.path === options.path && cache.part === options.part) {
         cache.callbacks.onChange = options.onChange || (() => {});
         cache.callbacks.onSelectionChange = options.onSelectionChange || (() => {});
         cache.callbacks.onBlur = options.onBlur || (() => {});
         const currentValue = cache.view.state.doc.toString();
-        if (currentValue !== nextValue) {
+        if (cache.disabled !== normalizedDisabled) {
+            cache.view.dispatch({ effects: cache.editability.reconfigure([
+                EditorState.readOnly.of(normalizedDisabled), EditorView.editable.of(!normalizedDisabled),
+            ]) });
+            cache.disabled = normalizedDisabled;
+        }
+        if (currentValue !== nextValue && !cache.view.composing && (cache.relocated || !cache.view.hasFocus)) {
+            // Apply only the changed span, so a rebased card name does not
+            // replace the entire editor document or discard its undo mapping.
+            let from = 0, oldEnd = currentValue.length, newEnd = nextValue.length;
+            while (from < oldEnd && from < newEnd && currentValue[from] === nextValue[from]) from++;
+            while (oldEnd > from && newEnd > from && currentValue[oldEnd - 1] === nextValue[newEnd - 1]) { oldEnd--; newEnd--; }
             cache.view.dispatch({
-                changes: { from: 0, to: currentValue.length, insert: nextValue },
+                changes: { from, to: oldEnd, insert: nextValue.slice(from, newEnd) },
+                annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],
             });
         }
-        mountPoint.appendChild(cache.view.dom);
+        delete cache.relocated;
+        if (cache.view.dom.parentNode !== mountPoint) mountPoint.appendChild(cache.view.dom);
         return cache.view;
     }
 
     destroyWorkspaceEditorCache(container);
     const callbacks = {
+        path: options.path,
         onChange: options.onChange || (() => {}),
         onSelectionChange: options.onSelectionChange || (() => {}),
         onBlur: options.onBlur || (() => {}),
     };
+    const editability = new Compartment();
     const view = mountWorkspaceEditor(mountPoint, {
         path: options.path,
+        languagePath: options.languagePath,
         value: nextValue,
         disabled: normalizedDisabled,
         callbacks,
+        editability,
     });
     container.__xbWorkspaceEditorCache = {
         view,
         callbacks,
+        editability,
         path: options.path,
+        part: options.part,
         disabled: normalizedDisabled,
     };
     return view;
@@ -217,6 +277,7 @@ function renderCodeRows(container, rows = [], options = {}) {
     container.appendChild(fragment);
 }
 
+
 function renderWorkspaceTreeNodes(container, nodes = [], options = {}) {
     const {
         selectedFilePath = '',
@@ -225,6 +286,7 @@ function renderWorkspaceTreeNodes(container, nodes = [], options = {}) {
         onToggleNode = () => {},
         onSelectNode = () => {},
         onSelectFile = () => {},
+        nodeMenuItems = () => [],
         depth = 0,
     } = options;
 
@@ -232,15 +294,18 @@ function renderWorkspaceTreeNodes(container, nodes = [], options = {}) {
         const isSelected = node.path === (selectedTreePath || selectedFilePath);
         const row = document.createElement('div');
         row.className = `xb-assistant-workspace-tree-row type-${node.type}${node.modified ? ' is-modified' : ''}${isSelected ? ' is-selected' : ''}`;
+        row.dataset.nodeKey = node.key;
 
         const button = document.createElement('button');
         button.type = 'button';
         button.className = `xb-assistant-workspace-tree-button type-${node.type}`;
         button.style.paddingLeft = `${12 + (depth * 16)}px`;
+        button.title = node.path ? displayCardWorkspacePath(node.path) : node.label;
+        if (node.type !== 'file') button.setAttribute('aria-expanded', String(expandedKeys.has(node.key)));
 
         const caret = document.createElement('span');
         caret.className = 'xb-assistant-workspace-tree-caret';
-        caret.textContent = node.type === 'dir'
+        caret.textContent = node.type !== 'file'
             ? (expandedKeys.has(node.key) ? '▾' : '▸')
             : '';
         button.appendChild(caret);
@@ -254,22 +319,30 @@ function renderWorkspaceTreeNodes(container, nodes = [], options = {}) {
             const badge = document.createElement('span');
             badge.className = 'xb-assistant-workspace-tree-badge';
             badge.textContent = '●';
+            badge.title = C.modified;
             button.appendChild(badge);
         }
 
-        button.addEventListener('click', () => {
-            if (node.type === 'dir') {
-                onSelectNode(node.path);
+        button.onclick = () => {
+            if (node.type !== 'file') {
+                if (node.type === 'dir') onSelectNode(node.path);
                 onToggleNode(node.key);
                 return;
             }
             onSelectFile(node.path);
-        });
+        };
 
         row.appendChild(button);
+        const items = nodeMenuItems(node);
+        if (items.length) {
+            row.appendChild(createMenuButton({
+                action: 'row-menu', menuKey: `row:${node.key}`, label: C.itemMore(node.label),
+                className: 'xb-assistant-workspace-row-menu', items,
+            }));
+        }
         container.appendChild(row);
 
-        if (node.type === 'dir' && expandedKeys.has(node.key) && Array.isArray(node.children) && node.children.length) {
+        if (node.type !== 'file' && expandedKeys.has(node.key) && Array.isArray(node.children) && node.children.length) {
             renderWorkspaceTreeNodes(container, node.children, {
                 ...options,
                 depth: depth + 1,
@@ -278,217 +351,177 @@ function renderWorkspaceTreeNodes(container, nodes = [], options = {}) {
     });
 }
 
-export function renderWorkspace(container, options = {}) {
+function createMenuButton({ action, menuKey, label, items, icon = 'more', text = '', className = '' }) {
+    const button = createActionButton({ action, icon, label, className: `${text ? 'has-text ' : ''}${className}` });
+    if (text) {
+        const span = document.createElement('span');
+        span.textContent = text;
+        button.appendChild(span);
+    }
+    button.setAttribute('aria-haspopup', 'menu');
+    button.setAttribute('aria-expanded', String(isWorkspaceMenuOpen(menuKey)));
+    // The in-place patcher moves this handler onto the live button.
+    button.onclick = event => toggleWorkspaceMenu(event.currentTarget, menuKey, items);
+    return button;
+}
+
+function createTextButton({ action, label, onClick, primary = false, pressed, disabled = false }) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `xb-assistant-workspace-text-action${primary ? ' is-primary' : ''}`;
+    button.dataset.action = action;
+    button.textContent = label;
+    button.disabled = !!disabled;
+    if (pressed !== undefined) button.setAttribute('aria-pressed', String(pressed));
+    button.onclick = onClick;
+    return button;
+}
+
+function renderSaveNotice(viewer, { editorDraft, savedFileExists, onResolveConflict }) {
+    viewer.querySelector('.xb-assistant-workspace-save-notice')?.remove();
+    const visible = editorDraft?.status === 'conflict' || editorDraft?.status === 'error';
+    viewer.classList.toggle('has-save-notice', visible);
+    if (!visible) return;
+    const notice = document.createElement('div');
+    notice.className = 'xb-assistant-workspace-save-notice';
+    notice.setAttribute('role', 'status');
+    const message = document.createElement('span');
+    message.textContent = editorDraft.status === 'conflict'
+        ? (savedFileExists ? C.conflict : C.deletedConflict)
+        : C.editorSaveFailed;
+    notice.appendChild(message);
+    const actions = editorDraft.status === 'conflict'
+        ? [
+            ['saved', savedFileExists ? C.useSaved : C.discardDeletedDraft],
+            ['mine', savedFileExists ? C.overwriteWithDraft : C.recreateFromDraft],
+        ]
+        : [['retry', C.retrySave]];
+    for (const [action, label] of actions) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        button.dataset.conflictAction = action;
+        button.onclick = () => onResolveConflict(action);
+        notice.appendChild(button);
+    }
+    viewer.insertBefore(notice, viewer.querySelector('.xb-assistant-workspace-code-wrap'));
+}
+
+const ROOT_DIRECTORY = 'local/';
+
+// The tree lives in the sidebar and the file viewer in its own column, so
+// each part patches its own container and the editor belongs to the viewer.
+// `manageFiles` enables creating, renaming and deleting (the workspace);
+// the memory panel only browses and edits existing files.
+export function renderWorkspace(containers, options = {}) {
     const {
         summary = { sourceCount: 0, fileCount: 0, modifiedFileCount: 0 },
         workspaceTree = { nodes: [] },
-        selectedMatch = null,
-        workspaceState = {},
-        panelModes = [],
+        panelModes = C.panelModes,
         activePanelMode = 'workspace',
-        navTitle = '文件工作区',
-        hideNavActions = false,
-        hideTreeActions = false,
+        manageFiles = false,
         emptyTreeText = '',
-        emptyViewerTitle = '还没有选中文件',
-        emptyViewerDescription = '从左侧文件树里点一个文件，我会在这里显示当前内容、原始内容或 Diff。',
-        viewerMetaLabel = '',
         disabled = false,
-        isModifiedFile = () => false,
-        hasOriginalSnapshot = () => false,
+        workspaceState = {},
+        createMenuItems = [],
         onDownloadAll = () => {},
         onClearAll = () => {},
-        onCloseWorkspace = () => {},
         onSelectPanelMode = () => {},
         onSearchChange = () => {},
         onToggleModifiedOnly = () => {},
         onToggleNode = () => {},
         onSelectNode = () => {},
         onSelectFile = () => {},
-        onSetViewerMode = () => {},
-        onShowTree = () => {},
-        onDownloadFile = () => {},
-        onRestoreFile = () => {},
-        onSaveFile = () => {},
-        onUpdateFileContent = () => true,
-        canSaveFile = () => false,
-        onEditorSelectionChange = () => {},
         onCreateFile = () => {},
         onCreateDirectory = () => {},
+        onDownloadFile = () => {},
+        onDownloadDirectory = () => {},
         onRenamePath = () => {},
         onDeletePath = () => {},
-        showDownloadButton = true,
-        showRestoreButton = true,
-        showRenameButton = true,
-        showDeleteButton = true,
-        showSaveButton = false,
     } = options;
+    const { nav: navContainer, viewer: viewerContainer } = containers || {};
+    if (!navContainer || !viewerContainer) return;
 
-    if (!container) return;
-    const shouldRenderEditor = !!selectedMatch && workspaceState.viewerMode === 'current';
-    const existingEditorCache = container.__xbWorkspaceEditorCache || null;
-    const shouldPreserveFocusedEditor = !!(
-        shouldRenderEditor
-        && existingEditorCache?.view
-        && existingEditorCache.path === selectedMatch?.file?.path
-        && existingEditorCache.disabled === !!disabled
-        && (existingEditorCache.view.hasFocus || existingEditorCache.view.composing)
-    );
-    if (shouldPreserveFocusedEditor) {
-        existingEditorCache.callbacks.onChange = onUpdateFileContent
-            ? (nextValue) => {
-                onUpdateFileContent(selectedMatch.file.path, nextValue, { render: false, flush: false });
-            }
-            : (() => {});
-        existingEditorCache.callbacks.onSelectionChange = onEditorSelectionChange || (() => {});
-        existingEditorCache.callbacks.onBlur = onUpdateFileContent
-            ? (nextValue) => {
-                onUpdateFileContent(selectedMatch.file.path, nextValue, { render: true, flush: true });
-            }
-            : (() => {});
-        return;
-    }
-    container.replaceChildren();
-
-    const body = document.createElement('div');
-    body.className = 'xb-assistant-workspace-body';
-    body.classList.toggle('is-viewing', workspaceState.mobileWorkspacePane === 'viewer');
-
+    const nextNav = document.createElement('div');
     const nav = document.createElement('div');
     nav.className = 'xb-assistant-workspace-nav';
 
     const filters = document.createElement('div');
     filters.className = 'xb-assistant-workspace-filters';
 
-    const navHeader = document.createElement('div');
-    navHeader.className = 'xb-assistant-workspace-nav-header';
-    const navTitleEl = document.createElement('strong');
-    navTitleEl.className = 'xb-assistant-workspace-nav-title';
-    navTitleEl.textContent = navTitle || '文件工作区';
-    const navActions = document.createElement('div');
-    navActions.className = 'xb-assistant-workspace-nav-header-actions';
-    const closeButton = document.createElement('button');
-    closeButton.type = 'button';
-    closeButton.className = 'xb-assistant-workspace-header-button is-icon';
-    closeButton.textContent = '×';
-    closeButton.setAttribute('aria-label', '关闭面板');
-    closeButton.title = '关闭面板';
-    closeButton.addEventListener('click', () => onCloseWorkspace());
-    navHeader.appendChild(navTitleEl);
-    if (!hideNavActions) {
-        const clearAllButton = document.createElement('button');
-        clearAllButton.type = 'button';
-        clearAllButton.className = 'xb-assistant-workspace-header-button';
-        clearAllButton.textContent = '清空全部';
-        clearAllButton.disabled = !!disabled || !summary.fileCount;
-        clearAllButton.addEventListener('click', () => onClearAll());
-        const downloadAllButton = document.createElement('button');
-        downloadAllButton.type = 'button';
-        downloadAllButton.className = 'xb-assistant-workspace-header-button';
-        downloadAllButton.textContent = '下载全部';
-        downloadAllButton.disabled = !!disabled;
-        downloadAllButton.addEventListener('click', () => onDownloadAll());
-        navActions.append(clearAllButton, downloadAllButton);
-    }
-    navActions.append(closeButton);
-    navHeader.appendChild(navActions);
-    filters.appendChild(navHeader);
-
-    if (Array.isArray(panelModes) && panelModes.length > 1) {
-        const panelTabs = document.createElement('div');
-        panelTabs.className = 'xb-assistant-workspace-nav-header-actions';
-        panelModes.forEach((item) => {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = `xb-assistant-workspace-mode-button${activePanelMode === item.key ? ' is-active' : ''}`;
-            button.textContent = item.label;
-            button.addEventListener('click', () => onSelectPanelMode(item.key));
-            panelTabs.appendChild(button);
+    const panelTabs = document.createElement('div');
+    panelTabs.className = 'xb-assistant-workspace-segmented';
+    panelTabs.setAttribute('role', 'tablist');
+    panelModes.forEach((item) => {
+        const tab = createTextButton({
+            action: `panel-${item.key}`, label: item.label,
+            onClick: () => onSelectPanelMode(item.key),
         });
-        filters.appendChild(panelTabs);
-    }
+        tab.setAttribute('role', 'tab');
+        tab.setAttribute('aria-selected', String(activePanelMode === item.key));
+        panelTabs.appendChild(tab);
+    });
+    filters.appendChild(panelTabs);
 
+    const searchRow = document.createElement('div');
+    searchRow.className = 'xb-assistant-workspace-search-row';
     const searchInput = document.createElement('input');
     searchInput.type = 'search';
     searchInput.className = 'xb-assistant-workspace-search';
-    searchInput.placeholder = '搜索文件';
+    searchInput.placeholder = C.search;
+    searchInput.setAttribute('aria-label', C.search);
     searchInput.value = workspaceState.fileSearchQuery || '';
-    searchInput.addEventListener('input', (event) => onSearchChange(event.target.value));
-    filters.appendChild(searchInput);
-
-    const modifiedToggle = document.createElement('label');
-    modifiedToggle.className = 'xb-assistant-workspace-modified-toggle';
-    modifiedToggle.innerHTML = '<input type="checkbox" /> <span>仅看已修改</span>';
-    modifiedToggle.querySelector('input').checked = !!workspaceState.showModifiedOnly;
-    modifiedToggle.querySelector('input').addEventListener('change', (event) => onToggleModifiedOnly(event.target.checked));
-    filters.appendChild(modifiedToggle);
-
+    searchInput.oninput = (event) => onSearchChange(event.target.value);
+    searchRow.appendChild(searchInput);
+    if (manageFiles) {
+        searchRow.appendChild(createMenuButton({
+            action: 'create-menu', menuKey: 'create', icon: 'plus', text: C.create, label: C.create,
+            items: [
+                { label: C.newFile, disabled, onSelect: () => onCreateFile(ROOT_DIRECTORY) },
+                { label: C.newDirectory, disabled, onSelect: () => onCreateDirectory(ROOT_DIRECTORY) },
+                ...createMenuItems.map(item => ({ ...item, disabled })),
+            ],
+        }));
+    }
+    const modifiedOnly = !!workspaceState.showModifiedOnly;
+    searchRow.appendChild(createMenuButton({
+        action: 'more-menu', menuKey: 'more', label: C.more,
+        items: [
+            { label: modifiedOnly ? C.showAllFiles : C.modifiedOnly, onSelect: () => onToggleModifiedOnly(!modifiedOnly) },
+            ...(manageFiles ? [
+                { label: C.downloadAll, hint: C.downloadAllHint, disabled: !summary.fileCount, onSelect: onDownloadAll },
+                { label: C.clearAll, danger: true, disabled: disabled || !summary.fileCount, onSelect: onClearAll },
+            ] : []),
+        ],
+    }));
+    filters.appendChild(searchRow);
+    if (modifiedOnly) {
+        const filterNote = document.createElement('div');
+        filterNote.className = 'xb-assistant-workspace-filter-note';
+        const text = document.createElement('span');
+        text.textContent = C.modifiedOnlyActive;
+        filterNote.append(text, createTextButton({ action: 'show-all-files', label: C.showAllFiles, onClick: () => onToggleModifiedOnly(false) }));
+        filters.appendChild(filterNote);
+    }
     nav.appendChild(filters);
+
+    const nodeMenuItems = node => {
+        if (!manageFiles) return [];
+        const fileOrDirectory = [
+            { label: C.rename, disabled, onSelect: () => onRenamePath(node.path) },
+            { label: C.delete, danger: true, disabled, onSelect: () => onDeletePath(node.path) },
+        ];
+        if (node.type === 'file') return [{ label: C.download, onSelect: () => onDownloadFile(node.path) }, ...fileOrDirectory];
+        return [
+            { label: C.downloadDirectory, onSelect: () => onDownloadDirectory(node.path) },
+            { label: C.newFileHere, disabled, onSelect: () => onCreateFile(node.path) },
+            { label: C.newDirectoryHere, disabled, onSelect: () => onCreateDirectory(node.path) },
+            ...fileOrDirectory,
+        ];
+    };
 
     const tree = document.createElement('div');
     tree.className = 'xb-assistant-workspace-tree';
-    const activePath = workspaceState.selectedTreePath || workspaceState.selectedFilePath || '';
-    const currentDirectoryPath = String(activePath || '').endsWith('/')
-        ? (activePath || 'local/')
-        : (activePath ? `${activePath.split('/').slice(0, -1).join('/')}/` : 'local/');
-    const isWorkspaceRootDirectory = currentDirectoryPath === 'local/';
-    const treeActions = document.createElement('div');
-    treeActions.className = 'xb-assistant-workspace-tree-actions';
-
-    const treeActionsContext = document.createElement('div');
-    treeActionsContext.className = 'xb-assistant-workspace-tree-actions-context';
-
-    const treeActionsTitle = document.createElement('strong');
-    treeActionsTitle.className = 'xb-assistant-workspace-tree-actions-title';
-    treeActionsTitle.textContent = isWorkspaceRootDirectory ? '全部工作区根' : '当前目录';
-
-    const treeActionsPath = document.createElement('span');
-    treeActionsPath.className = 'xb-assistant-workspace-tree-actions-path';
-    treeActionsPath.textContent = currentDirectoryPath;
-
-    treeActionsContext.append(treeActionsTitle, treeActionsPath);
-    treeActions.appendChild(treeActionsContext);
-
-    const treeActionsButtons = document.createElement('div');
-    treeActionsButtons.className = 'xb-assistant-workspace-tree-actions-buttons';
-
-    const newFileButton = document.createElement('button');
-    newFileButton.type = 'button';
-    newFileButton.className = 'xb-assistant-workspace-viewer-button';
-    newFileButton.textContent = '+📄';
-    newFileButton.addEventListener('click', () => onCreateFile(currentDirectoryPath));
-    treeActionsButtons.appendChild(newFileButton);
-
-    const newDirectoryButton = document.createElement('button');
-    newDirectoryButton.type = 'button';
-    newDirectoryButton.className = 'xb-assistant-workspace-viewer-button';
-    newDirectoryButton.textContent = '+📂';
-    newDirectoryButton.addEventListener('click', () => onCreateDirectory(currentDirectoryPath));
-    treeActionsButtons.appendChild(newDirectoryButton);
-
-    const renamePathButton = document.createElement('button');
-    renamePathButton.type = 'button';
-    renamePathButton.className = 'xb-assistant-workspace-viewer-button';
-    renamePathButton.textContent = '重命名目录';
-    renamePathButton.disabled = isWorkspaceRootDirectory;
-    renamePathButton.title = isWorkspaceRootDirectory ? '全部工作区根不可重命名' : '重命名当前目录';
-    renamePathButton.addEventListener('click', () => onRenamePath(currentDirectoryPath));
-    treeActionsButtons.appendChild(renamePathButton);
-
-    const deletePathButton = document.createElement('button');
-    deletePathButton.type = 'button';
-    deletePathButton.className = 'xb-assistant-workspace-viewer-button';
-    deletePathButton.textContent = '删除目录';
-    deletePathButton.disabled = isWorkspaceRootDirectory;
-    deletePathButton.title = isWorkspaceRootDirectory ? '全部工作区根不可删除' : '删除当前目录';
-    deletePathButton.addEventListener('click', () => onDeletePath(currentDirectoryPath));
-    treeActionsButtons.appendChild(deletePathButton);
-
-    treeActions.appendChild(treeActionsButtons);
-    if (!hideTreeActions) {
-        nav.appendChild(treeActions);
-    }
-
     if (workspaceTree.nodes.length) {
         renderWorkspaceTreeNodes(tree, workspaceTree.nodes, {
             selectedFilePath: workspaceState.selectedFilePath || '',
@@ -497,176 +530,196 @@ export function renderWorkspace(container, options = {}) {
             onToggleNode,
             onSelectNode,
             onSelectFile,
+            nodeMenuItems,
         });
     } else {
         const emptyTree = document.createElement('div');
         emptyTree.className = 'xb-assistant-workspace-tree-empty';
-        emptyTree.textContent = emptyTreeText || (summary.fileCount ? '当前筛选下没有文件' : '工作区还是空的');
+        emptyTree.textContent = emptyTreeText || (summary.fileCount ? C.emptyFilter : C.emptyWorkspace);
         tree.appendChild(emptyTree);
     }
     nav.appendChild(tree);
-    body.appendChild(nav);
+    nextNav.appendChild(nav);
+    updateWorkspaceChildren(navContainer, nextNav);
 
+    renderWorkspaceViewer(viewerContainer, options);
+    closeDetachedWorkspaceMenu();
+}
+
+function renderWorkspaceViewer(container, options) {
+    const {
+        showViewer = true,
+        selectedMatch = null,
+        editorDraft = null,
+        savedFileExists = true,
+        onResolveConflict = () => {},
+        workspaceState = {},
+        emptyViewerTitle = C.selectFile,
+        disabled = false,
+        manageFiles = false,
+        onCloseWorkspace = () => {},
+        onSetViewerMode = () => {},
+        onDownloadFile = () => {},
+        onRestoreFile = () => {},
+        onUpdateFileContent = () => true,
+        onEditorSelectionChange = () => {},
+        activePanelMode = 'workspace',
+        onRenamePath = () => {},
+        onDeletePath = () => {},
+        primaryFileActions = () => [],
+    } = options;
+
+    if (!showViewer || selectedMatch?.file.kind !== 'image') clearWorkspaceImagePreview(container);
+    if (!showViewer) {
+        destroyWorkspaceEditorCache(container);
+        container.replaceChildren();
+        return;
+    }
+    const nextViewer = document.createElement('div');
     const viewer = document.createElement('div');
     viewer.className = 'xb-assistant-workspace-viewer';
+    const closeButton = createActionButton({
+        action: 'close', icon: 'close', label: C.close, onClick: () => onCloseWorkspace(),
+    });
 
     if (!selectedMatch) {
         destroyWorkspaceEditorCache(container);
+        const emptyHeader = document.createElement('div');
+        emptyHeader.className = 'xb-assistant-workspace-viewer-header';
+        const emptyInfo = document.createElement('div');
+        emptyInfo.className = 'xb-assistant-workspace-viewer-info';
+        emptyInfo.appendChild(closeButton);
+        emptyHeader.appendChild(emptyInfo);
+        viewer.appendChild(emptyHeader);
         const emptyViewer = document.createElement('div');
         emptyViewer.className = 'xb-assistant-workspace-empty';
         const emptyViewerTitleEl = document.createElement('strong');
         emptyViewerTitleEl.textContent = emptyViewerTitle;
-        const emptyViewerDescriptionEl = document.createElement('span');
-        emptyViewerDescriptionEl.textContent = emptyViewerDescription;
-        emptyViewer.append(emptyViewerTitleEl, emptyViewerDescriptionEl);
+        emptyViewer.appendChild(emptyViewerTitleEl);
         viewer.appendChild(emptyViewer);
-        body.appendChild(viewer);
-        container.appendChild(body);
+        nextViewer.appendChild(viewer);
+        updateWorkspaceChildren(container, nextViewer);
         return;
     }
+
+    const file = selectedMatch.file;
+    const path = file.path;
+    const isImage = file.kind === 'image';
+    const changed = isLocalSourceFileModified(file);
+    const showDiff = workspaceState.viewerMode === 'diff' && changed;
 
     const viewerHeader = document.createElement('div');
     viewerHeader.className = 'xb-assistant-workspace-viewer-header';
 
     const viewerInfo = document.createElement('div');
     viewerInfo.className = 'xb-assistant-workspace-viewer-info';
-
-    const mobileBackButton = document.createElement('button');
-    mobileBackButton.type = 'button';
-    mobileBackButton.className = 'xb-assistant-workspace-mobile-back is-icon';
-    mobileBackButton.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>';
-    mobileBackButton.title = '返回文件树';
-    mobileBackButton.addEventListener('click', () => {
-        onShowTree();
-    });
-    viewerInfo.appendChild(mobileBackButton);
-
     const viewerPath = document.createElement('strong');
-    viewerPath.textContent = selectedMatch.file.path;
-    const viewerMeta = document.createElement('span');
-    viewerMeta.textContent = `${viewerMetaLabel || selectedMatch.source.label} · ${isModifiedFile(selectedMatch.file) ? '已修改' : '未修改'}`;
-    const viewerInfoText = document.createElement('div');
-    viewerInfoText.className = 'xb-assistant-workspace-viewer-info-text';
-    viewerInfoText.appendChild(viewerPath);
-    viewerInfoText.appendChild(viewerMeta);
-    viewerInfo.appendChild(viewerInfoText);
+    const description = describeCardWorkspaceFiles((options.localSources || [selectedMatch.source]).flatMap(source => source?.files || [])).get(path);
+    const isItem = !!ITEM_KINDS[description?.kind];
+    let projection = null, projectionError = '';
+    if (isItem && !showDiff) {
+        try { projection = itemEditorProjection(file, workspaceState.viewerMode); } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+            projectionError = error.message;
+        }
+    }
+    const displayPath = description?.title || displayCardWorkspacePath(path);
+    viewerPath.textContent = displayPath;
+    viewerPath.title = displayCardWorkspacePath(path);
+    viewerInfo.appendChild(viewerPath);
+    if (changed) {
+        const modifiedIndicator = document.createElement('span');
+        modifiedIndicator.className = 'xb-assistant-workspace-modified-indicator';
+        modifiedIndicator.title = C.modified;
+        modifiedIndicator.setAttribute('role', 'img');
+        modifiedIndicator.setAttribute('aria-label', C.modified);
+        viewerInfo.appendChild(modifiedIndicator);
+    }
+    viewerInfo.appendChild(createMenuButton({
+        action: 'file-menu', menuKey: `file:${path}`, label: C.fileMore,
+        items: [
+            ...(isItem ? [{ label: CARD_COPY.source, onSelect: () => onSetViewerMode('source') }] : []),
+            { label: C.download, onSelect: () => onDownloadFile(path) },
+            ...(!isImage ? [{ label: C.restore, disabled: disabled || !changed, onSelect: () => onRestoreFile(path) }] : []),
+            ...(manageFiles ? [
+                { label: C.rename, disabled, onSelect: () => onRenamePath(path) },
+                { label: C.delete, danger: true, disabled, onSelect: () => onDeletePath(path) },
+            ] : []),
+        ],
+    }));
+    viewerInfo.appendChild(closeButton);
     viewerHeader.appendChild(viewerInfo);
 
-    const viewerActions = document.createElement('div');
-    viewerActions.className = 'xb-assistant-workspace-viewer-actions';
-
-    const viewerModes = [
-        { key: 'current', label: '当前', enabled: true },
-        { key: 'original', label: '原始', enabled: hasOriginalSnapshot(selectedMatch.file) },
-        { key: 'diff', label: 'Diff', enabled: hasOriginalSnapshot(selectedMatch.file) },
+    const actions = [
+        ...(isItem ? [
+            { action: 'item-body', label: description.kind === 'tasks' ? CARD_COPY.script : description.kind === 'regex' ? CARD_COPY.replacement : CARD_COPY.body,
+                pressed: !showDiff && !!projection && workspaceState.viewerMode !== 'settings', onClick: () => onSetViewerMode('current') },
+            { action: 'item-settings', label: CARD_COPY.settings, pressed: workspaceState.viewerMode === 'settings', onClick: () => onSetViewerMode('settings') },
+        ] : []),
+        ...(changed ? [{
+            action: 'view-changes', label: showDiff ? C.backToContent : C.viewChanges, pressed: showDiff,
+            onClick: () => onSetViewerMode(showDiff ? 'current' : 'diff'),
+        }] : []),
+        ...primaryFileActions(file).map(item => ({ ...item, onClick: () => item.callback(path) })),
     ];
-    viewerModes.forEach((item) => {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = `xb-assistant-workspace-mode-button${workspaceState.viewerMode === item.key ? ' is-active' : ''}`;
-        button.textContent = item.label;
-        button.disabled = !item.enabled;
-        button.addEventListener('click', () => onSetViewerMode(item.key));
-        viewerActions.appendChild(button);
-    });
-
-    if (showSaveButton) {
-        const saveButton = document.createElement('button');
-        saveButton.type = 'button';
-        saveButton.className = 'xb-assistant-workspace-viewer-button';
-        saveButton.textContent = '保存';
-        saveButton.disabled = !!disabled || !canSaveFile(selectedMatch.file);
-        saveButton.addEventListener('click', () => onSaveFile(selectedMatch.file.path));
-        viewerActions.appendChild(saveButton);
+    if (actions.length) {
+        const viewerActions = document.createElement('div');
+        viewerActions.className = 'xb-assistant-workspace-viewer-actions';
+        for (const item of actions) viewerActions.appendChild(createTextButton(item));
+        viewerHeader.appendChild(viewerActions);
     }
-
-    if (showDownloadButton) {
-        const downloadButton = document.createElement('button');
-        downloadButton.type = 'button';
-        downloadButton.className = 'xb-assistant-workspace-viewer-button is-icon';
-        downloadButton.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>';
-        downloadButton.title = '下载当前文件';
-        downloadButton.setAttribute('aria-label', '下载当前文件');
-        downloadButton.addEventListener('click', () => onDownloadFile(selectedMatch.file.path));
-        viewerActions.appendChild(downloadButton);
-    }
-
-    if (showRestoreButton) {
-        const restoreButton = document.createElement('button');
-        restoreButton.type = 'button';
-        restoreButton.className = 'xb-assistant-workspace-viewer-button is-icon';
-        restoreButton.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path></svg>';
-        restoreButton.title = '恢复原始内容';
-        restoreButton.setAttribute('aria-label', '恢复原始内容');
-        restoreButton.disabled = !hasOriginalSnapshot(selectedMatch.file);
-        restoreButton.addEventListener('click', () => onRestoreFile(selectedMatch.file.path));
-        viewerActions.appendChild(restoreButton);
-    }
-
-    if (showRenameButton) {
-        const renameButton = document.createElement('button');
-        renameButton.type = 'button';
-        renameButton.className = 'xb-assistant-workspace-viewer-button is-icon';
-        renameButton.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>';
-        renameButton.title = '重命名';
-        renameButton.setAttribute('aria-label', '重命名');
-        renameButton.addEventListener('click', () => onRenamePath(selectedMatch.file.path));
-        viewerActions.appendChild(renameButton);
-    }
-
-    if (showDeleteButton) {
-        const deleteButton = document.createElement('button');
-        deleteButton.type = 'button';
-        deleteButton.className = 'xb-assistant-workspace-viewer-button is-icon';
-        deleteButton.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>';
-        deleteButton.title = '删除';
-        deleteButton.setAttribute('aria-label', '删除');
-        deleteButton.addEventListener('click', () => onDeletePath(selectedMatch.file.path));
-        viewerActions.appendChild(deleteButton);
-    }
-
-    viewerHeader.appendChild(viewerActions);
     viewer.appendChild(viewerHeader);
+
+    if (isImage) {
+        destroyWorkspaceEditorCache(container);
+        const preview = document.createElement('div');
+        preview.className = 'xb-assistant-workspace-image-preview';
+        preview.setAttribute('data-workspace-image-preview', '');
+        viewer.appendChild(preview);
+        nextViewer.appendChild(viewer);
+        updateWorkspaceChildren(container, nextViewer);
+        showWorkspaceImagePreview(container, container.querySelector('[data-workspace-image-preview]'), file, description?.title || file.name);
+        return;
+    }
+
+    renderSaveNotice(viewer, { editorDraft, savedFileExists, onResolveConflict });
+    if (projectionError) {
+        const notice = document.createElement('p');
+        notice.className = 'xb-assistant-workspace-save-notice';
+        notice.textContent = projectionError;
+        viewer.appendChild(notice);
+    }
 
     const codeWrap = document.createElement('div');
     codeWrap.className = 'xb-assistant-workspace-code-wrap';
-    if (workspaceState.viewerMode === 'current') {
+    codeWrap.dataset.viewKey = `${path}:${showDiff ? 'diff' : 'current'}`;
+    if (!showDiff) {
         const editorMount = document.createElement('div');
         editorMount.className = 'xb-assistant-workspace-editor';
-        editorMount.setAttribute('aria-label', `编辑 ${selectedMatch.file.path}`);
+        editorMount.setAttribute('data-workspace-editor', '');
+        editorMount.setAttribute('aria-label', C.edit(displayPath));
         codeWrap.appendChild(editorMount);
-        ensureWorkspaceEditor(container, editorMount, {
-            path: selectedMatch.file.path,
-            value: selectedMatch.file.content || '',
-            disabled: !!disabled,
-            onChange: (nextValue) => {
-                onUpdateFileContent(selectedMatch.file.path, nextValue, { render: false, flush: false });
-            },
-            onSelectionChange: onEditorSelectionChange,
-            onBlur: (nextValue) => {
-                onUpdateFileContent(selectedMatch.file.path, nextValue, { render: false, flush: true });
-            },
-        });
     } else {
         destroyWorkspaceEditorCache(container);
         const code = document.createElement('div');
-        code.className = `xb-assistant-workspace-code mode-${workspaceState.viewerMode}`;
+        code.className = 'xb-assistant-workspace-code mode-diff';
         codeWrap.appendChild(code);
-
-        if (workspaceState.viewerMode === 'original' && hasOriginalSnapshot(selectedMatch.file)) {
-            renderCodeRows(code, buildCodeRows(selectedMatch.file.originalContent), { mode: 'original' });
-        } else if (workspaceState.viewerMode === 'diff' && hasOriginalSnapshot(selectedMatch.file)) {
-            renderCodeRows(code, buildDiffRows(selectedMatch.file.originalContent, selectedMatch.file.content), { mode: 'diff' });
-        } else {
-            renderCodeRows(code, buildCodeRows(selectedMatch.file.content), { mode: 'current' });
-        }
-    }
-
-    if (!shouldRenderEditor) {
-        destroyWorkspaceEditorCache(container);
+        renderCodeRows(code, buildDiffRows(file.originalContent, file.content), { mode: 'diff' });
     }
 
     viewer.appendChild(codeWrap);
-    body.appendChild(viewer);
-    container.appendChild(body);
+    nextViewer.appendChild(viewer);
+    updateWorkspaceChildren(container, nextViewer);
+    if (!showDiff) ensureWorkspaceEditor(container, container.querySelector('[data-workspace-editor]'), {
+        path,
+        part: projection ? workspaceState.viewerMode : 'source',
+        languagePath: projection ? `item${projection.language}` : path,
+        value: projection ? projection.value : file.content || '',
+        disabled: !!disabled,
+        onChange: nextValue => onUpdateFileContent(path, projection ? projection.update(nextValue) : nextValue, { render: false, flush: false }),
+        onSelectionChange: selection => onEditorSelectionChange({
+            ...(projection ? projection.selection(selection) : selection), panelMode: activePanelMode, viewerMode: workspaceState.viewerMode || 'current',
+        }),
+        onBlur: nextValue => onUpdateFileContent(path, projection ? projection.update(nextValue) : nextValue, { render: false, flush: true }),
+    });
 }

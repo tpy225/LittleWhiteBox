@@ -1,5 +1,8 @@
-const DESKTOP_CHROME_HEIGHT = 36;
-const ASSISTANT_OVERLAY_Z_INDEX = 100001;
+import { getSafeViewportStyles, observeViewport } from '../../shared/common/viewport.js';
+import { observeBackgroundTask } from '../../shared/common/async-errors.js';
+import { ASSISTANT_HEADER_HEIGHT, ASSISTANT_WINDOW_CONTROLS_WIDTH, ASSISTANT_WINDOW_MODE_PARAM, ASSISTANT_WINDOW_COPY, isAssistantMobileDevice } from './shared/window-layout.js';
+
+const ASSISTANT_OVERLAY_Z_INDEX = 10000100;
 
 export function createAssistantHostWindow(options) {
     const {
@@ -10,6 +13,7 @@ export function createAssistantHostWindow(options) {
     } = options;
 
     let overlay = null;
+    let controller = null;
 
     function ensureMinimizedAssistantStyles() {
         if (document.getElementById(minimizedStyleId)) return;
@@ -64,6 +68,8 @@ export function createAssistantHostWindow(options) {
             .xb-assistant-minimized-icon svg {
                 display: block;
                 overflow: visible;
+                width: 64%;
+                height: 64%;
             }
             .xb-assistant-minimized-icon.is-visible {
                 display: inline-flex;
@@ -127,42 +133,10 @@ export function createAssistantHostWindow(options) {
         document.head.appendChild(style);
     }
 
-    function isAssistantMobileDevice() {
-        const mobileTypes = ['mobile', 'tablet'];
-        try {
-            const platformType = globalThis.Bowser?.parse?.(navigator.userAgent)?.platform?.type;
-            if (mobileTypes.includes(platformType)) {
-                return true;
-            }
-        } catch {
-            // Fall back to pointer/screen heuristics below.
-        }
-        return window.matchMedia('(pointer: coarse)').matches && window.matchMedia('(max-width: 900px)').matches;
-    }
-
     function getAssistantMobileTopOffset() {
         const rawValue = getComputedStyle(document.documentElement).getPropertyValue('--topBarBlockSize').trim();
         const parsedValue = Number.parseFloat(rawValue);
         return Number.isFinite(parsedValue) ? Math.max(0, parsedValue) : 0;
-    }
-
-    function getAssistantMobileVisualOffsetTop() {
-        return window.visualViewport?.offsetTop || 0;
-    }
-
-    function getAssistantMobileViewportHeight() {
-        const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
-        const offsetTop = getAssistantMobileVisualOffsetTop();
-        const topBarHeight = getAssistantMobileTopOffset();
-        const baseTop = Math.max(offsetTop, topBarHeight);
-        return `calc(${viewportHeight}px + ${offsetTop}px - ${baseTop}px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))`;
-    }
-
-    function getAssistantMobileTopCss() {
-        const offsetTop = getAssistantMobileVisualOffsetTop();
-        const topBarHeight = getAssistantMobileTopOffset();
-        const baseTop = Math.max(offsetTop, topBarHeight);
-        return `calc(${baseTop}px + env(safe-area-inset-top, 0px))`;
     }
 
     function getIframe() {
@@ -180,6 +154,7 @@ export function createAssistantHostWindow(options) {
             overlayEl.remove();
         }
         overlay = null;
+        controller = null;
     }
 
     function open() {
@@ -187,6 +162,7 @@ export function createAssistantHostWindow(options) {
         if (existingOverlay) {
             overlay = existingOverlay;
             overlay.style.zIndex = String(ASSISTANT_OVERLAY_Z_INDEX);
+            controller.restore();
             return true;
         }
         ensureMinimizedAssistantStyles();
@@ -228,9 +204,9 @@ export function createAssistantHostWindow(options) {
         titleBar.style.cssText = `
             position: absolute;
             top: 0;
-            left: 0;
-            right: 0;
-            height: ${DESKTOP_CHROME_HEIGHT}px;
+            left: 196px;
+            right: ${ASSISTANT_WINDOW_CONTROLS_WIDTH}px;
+            height: ${ASSISTANT_HEADER_HEIGHT}px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -261,7 +237,7 @@ export function createAssistantHostWindow(options) {
         minimizedIcon.className = 'xb-assistant-minimized-icon';
         minimizedIcon.setAttribute('aria-label', '恢复小白助手');
         minimizedIcon.title = '唤醒小白助手';
-        minimizedIcon.style.cssText = 'position: absolute; inset: 0; margin: auto; z-index: 10001;';
+        minimizedIcon.style.cssText = 'position: absolute; z-index: 10001;';
         minimizedIcon.innerHTML = `
             <svg width="23" height="23" viewBox="0 0 24 24" fill="none" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
                 <g class="xb-bot-group">
@@ -293,8 +269,8 @@ export function createAssistantHostWindow(options) {
         const titleActions = document.createElement('div');
         titleActions.style.cssText = `
             position: absolute;
-            top: 4px;
-            right: 14px;
+            top: 14px;
+            right: 12px;
             z-index: 10000;
             display: flex;
             align-items: center;
@@ -316,39 +292,28 @@ export function createAssistantHostWindow(options) {
                 padding: 0;
                 border: none;
                 border-radius: 999px;
-                background: ${isClose ? 'rgba(20, 32, 51, 0.75)' : 'rgba(20, 32, 51, 0.08)'};
-                color: ${isClose ? '#fff' : '#203249'};
+                background: transparent;
+                color: #6f675d;
                 cursor: pointer;
                 font: 700 12px/1 "Segoe UI Symbol", "Noto Sans Symbols 2", "Microsoft YaHei", sans-serif;
                 backdrop-filter: blur(8px);
                 transition: all 0.16s ease;
             `;
             button.addEventListener('mouseenter', () => {
-                button.style.background = isClose ? 'rgba(20, 32, 51, 0.95)' : 'rgba(20, 32, 51, 0.15)';
-                button.style.transform = 'scale(1.05)';
+                button.style.background = isClose ? 'rgba(182, 90, 85, 0.12)' : 'rgba(167, 95, 67, 0.10)';
             });
             button.addEventListener('mouseleave', () => {
-                button.style.background = isClose ? 'rgba(20, 32, 51, 0.75)' : 'rgba(20, 32, 51, 0.08)';
-                button.style.transform = 'scale(1)';
+                button.style.background = button.getAttribute('aria-pressed') === 'true' ? 'rgba(167, 95, 67, 0.10)' : 'transparent';
             });
             return button;
         };
 
-        const minimizeButton = createTitleActionButton('─', '最小化');
-        const sidebarLayoutButton = createTitleActionButton('⊟', '侧边栏布局');
-        const fullscreenButton = createTitleActionButton('⛶', '全屏布局');
-        const closeButton = createTitleActionButton('✕', '关闭小白助手', true);
+        const minimizeButton = createTitleActionButton('─', ASSISTANT_WINDOW_COPY.minimize);
+        const sidebarLayoutButton = createTitleActionButton('⊟', ASSISTANT_WINDOW_COPY.sidebar);
+        const fullscreenButton = createTitleActionButton('⛶', ASSISTANT_WINDOW_COPY.fullscreen(false));
+        const closeButton = createTitleActionButton('✕', ASSISTANT_WINDOW_COPY.close, true);
         closeButton.style.font = '600 14px/1 "Microsoft YaHei", sans-serif';
-        closeButton.addEventListener('click', () => {
-            if (iframe.contentWindow) {
-                iframe.contentWindow.postMessage({
-                    type: 'xb-assistant:prepare-close',
-                    payload: {},
-                }, window.location.origin);
-                return;
-            }
-            onCloseRequest?.();
-        });
+        closeButton.addEventListener('click', () => onCloseRequest?.());
         titleActions.append(minimizeButton, sidebarLayoutButton, fullscreenButton, closeButton);
 
         const resizeHint = document.createElement('div');
@@ -371,14 +336,16 @@ export function createAssistantHostWindow(options) {
         `;
 
         const iframe = document.createElement('iframe');
-        iframe.src = htmlPath;
+        const iframeUrl = new URL(htmlPath, window.location.href);
+        iframeUrl.searchParams.set(ASSISTANT_WINDOW_MODE_PARAM, isAssistantMobileDevice() ? 'mobile' : 'desktop');
+        iframe.src = iframeUrl.href;
         iframe.style.cssText = `
             position: absolute;
-            top: ${DESKTOP_CHROME_HEIGHT}px;
+            top: 0;
             left: 0;
             display: block;
             width: 100%;
-            height: calc(100% - ${DESKTOP_CHROME_HEIGHT}px);
+            height: 100%;
             border: none;
             border-radius: 0 0 22px 22px;
             background: transparent;
@@ -388,10 +355,10 @@ export function createAssistantHostWindow(options) {
         resizeMask.setAttribute('aria-hidden', 'true');
         resizeMask.style.cssText = `
             position: absolute;
-            top: ${DESKTOP_CHROME_HEIGHT}px;
+            top: 0;
             left: 0;
             width: 100%;
-            height: calc(100% - ${DESKTOP_CHROME_HEIGHT}px);
+            height: 100%;
             display: none;
             pointer-events: none;
             border-radius: 0 0 22px 22px;
@@ -404,11 +371,11 @@ export function createAssistantHostWindow(options) {
                 );
         `;
 
-        shell.append(titleBar, titleActions, minimizedIcon, resizeHint, iframe, resizeMask);
-        overlay.appendChild(shell);
+        shell.append(titleBar, titleActions, resizeHint, iframe, resizeMask);
+        overlay.append(shell, minimizedIcon);
         document.body.appendChild(overlay);
 
-        const controller = createWindowInteractionController({
+        controller = createWindowInteractionController({
             overlay,
             shell,
             titleBar,
@@ -424,8 +391,6 @@ export function createAssistantHostWindow(options) {
             resizeMask,
             isAssistantMobileDevice,
             getAssistantMobileTopOffset,
-            getAssistantMobileTopCss,
-            getAssistantMobileViewportHeight,
             onCloseRequest,
         });
         overlay._cleanup = controller.cleanup;
@@ -438,6 +403,7 @@ export function createAssistantHostWindow(options) {
         close,
         isOpen,
         getIframe,
+        minimize: () => controller?.minimize(),
     };
 }
 
@@ -458,8 +424,6 @@ function createWindowInteractionController(options) {
         resizeMask,
         isAssistantMobileDevice,
         getAssistantMobileTopOffset,
-        getAssistantMobileTopCss,
-        getAssistantMobileViewportHeight,
     } = options;
 
     let shellMetrics = {
@@ -470,16 +434,19 @@ function createWindowInteractionController(options) {
     };
     const QUICK_LAYOUT_MODE = Object.freeze({
         FREE: 'free',
-        MINIMIZED: 'minimized',
-        FULLSCREEN: 'fullscreen',
         SIDEBAR: 'sidebar',
     });
     let quickLayoutMode = QUICK_LAYOUT_MODE.FREE;
-    let minimizedRestoreSnapshot = null;
+    let isMinimized = false;
     let layoutFrame = 0;
     let pendingLayout = null;
     let dragState = null;
     let resizeState = null;
+    // Browser fullscreen is owned by the document; the shell only reads it.
+    const isFullscreen = () => document.fullscreenElement === shell;
+    const exitFullscreen = () => {
+        if (isFullscreen()) observeBackgroundTask(document.exitFullscreen(), { source: import.meta.url, operation: 'exitFullscreen' });
+    };
 
     const clampShellPosition = (left, top, width = shellMetrics.width, height = shellMetrics.height) => {
         const maxLeft = Math.max(0, window.innerWidth - width);
@@ -535,7 +502,7 @@ function createWindowInteractionController(options) {
     const applyShellChrome = () => {
         shell.style.background = 'rgba(238, 243, 248, 0.96)';
         shell.style.overflow = 'hidden';
-        titleBar.style.height = `${DESKTOP_CHROME_HEIGHT}px`;
+        titleBar.style.height = `${ASSISTANT_HEADER_HEIGHT}px`;
         titleBar.style.padding = '0';
         titleBar.style.justifyContent = 'center';
         titleBar.style.background = 'transparent';
@@ -544,42 +511,23 @@ function createWindowInteractionController(options) {
         titleBar.style.pointerEvents = 'auto';
         dragPill.style.display = '';
         iframe.style.display = 'block';
-        iframe.style.top = `${DESKTOP_CHROME_HEIGHT}px`;
-        iframe.style.height = `calc(100% - ${DESKTOP_CHROME_HEIGHT}px)`;
+        iframe.style.top = '0';
+        iframe.style.height = '100%';
         titleActions.style.display = 'flex';
-        titleActions.style.top = '4px';
-        minimizedIcon.classList.remove('is-visible');
+        titleActions.style.top = '14px';
         resizeHint.style.display = '';
-        resizeMask.style.top = `${DESKTOP_CHROME_HEIGHT}px`;
-        resizeMask.style.height = `calc(100% - ${DESKTOP_CHROME_HEIGHT}px)`;
-        if (quickLayoutMode === QUICK_LAYOUT_MODE.FULLSCREEN) {
+        resizeMask.style.top = '0';
+        resizeMask.style.height = '100%';
+        if (isFullscreen()) {
+            titleBar.style.cursor = 'default';
+            dragPill.style.display = 'none';
+            resizeHint.style.display = 'none';
             shell.style.borderRadius = '0';
             shell.style.border = 'none';
             shell.style.boxShadow = 'none';
             iframe.style.borderRadius = '0';
             resizeMask.style.borderRadius = '0';
             resizeHint.style.borderRadius = '0';
-            return;
-        }
-        if (quickLayoutMode === QUICK_LAYOUT_MODE.MINIMIZED) {
-            shell.style.borderRadius = '0';
-            shell.style.border = 'none';
-            shell.style.boxShadow = 'none';
-            shell.style.background = 'transparent';
-            shell.style.overflow = 'visible';
-            titleBar.style.height = '100%';
-            titleBar.style.padding = '0';
-            titleBar.style.justifyContent = 'center';
-            titleBar.style.background = 'transparent';
-            titleBar.style.borderBottom = 'none';
-            titleBar.style.cursor = 'default';
-            titleBar.style.pointerEvents = 'none';
-            dragPill.style.display = 'none';
-            iframe.style.display = 'none';
-            titleActions.style.display = 'none';
-            minimizedIcon.classList.add('is-visible');
-            resizeHint.style.display = 'none';
-            resizeMask.style.display = 'none';
             return;
         }
         if (quickLayoutMode === QUICK_LAYOUT_MODE.SIDEBAR) {
@@ -603,51 +551,63 @@ function createWindowInteractionController(options) {
         const setButtonState = (button, active) => {
             button.setAttribute('aria-pressed', active ? 'true' : 'false');
             button.setAttribute('data-active', active ? 'true' : 'false');
-            button.style.background = active ? 'rgba(20, 32, 51, 0.88)' : 'rgba(255, 255, 255, 0.76)';
-            button.style.color = active ? '#fff' : '#203249';
-            button.style.boxShadow = active
-                ? '0 10px 24px rgba(6, 17, 32, 0.22)'
-                : '0 8px 18px rgba(17, 31, 51, 0.10)';
+            button.style.background = active ? 'rgba(167, 95, 67, 0.10)' : 'transparent';
+            button.style.color = active ? '#814733' : '#6f675d';
             button.style.transform = '';
         };
-        setButtonState(minimizeButton, quickLayoutMode === QUICK_LAYOUT_MODE.MINIMIZED);
-        setButtonState(fullscreenButton, quickLayoutMode === QUICK_LAYOUT_MODE.FULLSCREEN);
-        setButtonState(sidebarLayoutButton, quickLayoutMode === QUICK_LAYOUT_MODE.SIDEBAR);
+        setButtonState(fullscreenButton, isFullscreen());
+        const fullscreenTitle = ASSISTANT_WINDOW_COPY.fullscreen(isFullscreen());
+        fullscreenButton.title = fullscreenTitle;
+        fullscreenButton.setAttribute('aria-label', fullscreenTitle);
+        setButtonState(sidebarLayoutButton, !isFullscreen() && quickLayoutMode === QUICK_LAYOUT_MODE.SIDEBAR);
     };
 
-    const getShellSnapshot = (mode = quickLayoutMode) => {
-        const rect = shell.getBoundingClientRect();
-        return {
-            mode,
-            width: pendingLayout?.width ?? shellMetrics.width ?? rect.width,
-            height: pendingLayout?.height ?? shellMetrics.height ?? rect.height,
-            left: pendingLayout?.left ?? shellMetrics.left ?? rect.left,
-            top: pendingLayout?.top ?? shellMetrics.top ?? rect.top,
-        };
+    const positionMinimizedIcon = () => {
+        if (!isMinimized) return;
+        const bounds = overlay.getBoundingClientRect();
+        const anchor = document.getElementById('options_button')?.getBoundingClientRect();
+        const size = anchor?.width || 36;
+        const left = anchor ? anchor.left - bounds.left + (anchor.width - size) / 2 : 12;
+        const top = anchor ? anchor.top - bounds.top - size - 8 : bounds.height - size - 72;
+        Object.assign(minimizedIcon.style, {
+            width: `${size}px`, height: `${size}px`,
+            left: `${Math.max(0, Math.min(left, bounds.width - size))}px`,
+            top: `${Math.max(8, Math.min(top, bounds.height - size - 8))}px`,
+        });
     };
 
-    const getMinimizedLayout = () => {
-        const width = 36;
-        const height = 36;
-        const anchor = document.querySelector('.fa-solid.fa-bars.interactable');
-        const anchorRect = anchor?.getBoundingClientRect?.();
-        if (anchorRect) {
-            const left = Math.max(
-                8,
-                Math.min(
-                    Math.round(anchorRect.left + ((anchorRect.width - width) / 2)),
-                    window.innerWidth - width - 8,
-                ),
-            );
-            const top = Math.max(8, Math.round(anchorRect.top - height));
-            return { width, height, left, top };
+    let anchorObserver = null;
+    const stopFollowingAnchor = () => {
+        anchorObserver?.disconnect();
+        anchorObserver = null;
+        window.removeEventListener('scroll', positionMinimizedIcon, true);
+    };
+    const minimize = () => {
+        if (isMinimized) return;
+        isMinimized = true;
+        exitFullscreen();
+        // Keep the iframe and its dimensions alive: no run cancellation,
+        // remount, editor teardown or scroll reflow when hiding the window.
+        iframe.contentDocument?.activeElement?.blur();
+        shell.style.visibility = 'hidden';
+        shell.style.pointerEvents = 'none';
+        shell.inert = true;
+        minimizedIcon.classList.add('is-visible');
+        anchorObserver = new ResizeObserver(positionMinimizedIcon);
+        for (const element of [document.documentElement, document.getElementById('send_form'), document.getElementById('options_button')]) {
+            if (element) anchorObserver.observe(element);
         }
-        return {
-            width,
-            height,
-            left: 12,
-            top: Math.max(8, window.innerHeight - height - 72),
-        };
+        window.addEventListener('scroll', positionMinimizedIcon, true);
+        positionMinimizedIcon();
+    };
+    const restore = () => {
+        if (!isMinimized) return;
+        isMinimized = false;
+        stopFollowingAnchor();
+        minimizedIcon.classList.remove('is-visible');
+        shell.style.visibility = '';
+        shell.style.pointerEvents = 'auto';
+        shell.inert = false;
     };
 
     const getSidebarLayoutWidth = () => {
@@ -665,8 +625,8 @@ function createWindowInteractionController(options) {
         const viewportHeight = window.innerHeight;
         const maxWidth = Math.max(320, viewportWidth);
         const maxHeight = Math.max(240, viewportHeight);
-        const minWidth = quickLayoutMode === QUICK_LAYOUT_MODE.MINIMIZED ? 36 : 220;
-        const minHeight = quickLayoutMode === QUICK_LAYOUT_MODE.MINIMIZED ? 36 : 140;
+        const minWidth = 360;
+        const minHeight = 140;
         const nextWidth = Math.max(minWidth, Math.min(width, maxWidth));
         const nextHeight = Math.max(minHeight, Math.min(height, maxHeight));
         shell.style.maxWidth = 'none';
@@ -688,17 +648,9 @@ function createWindowInteractionController(options) {
         quickLayoutMode = mode;
         applyShellChrome();
         updateQuickLayoutButtons();
-        if (mode === QUICK_LAYOUT_MODE.FULLSCREEN) {
-            applyShellBounds(window.innerWidth, window.innerHeight, { left: 0, top: 0 });
-            return;
-        }
         if (mode === QUICK_LAYOUT_MODE.SIDEBAR) {
             applyShellBounds(getSidebarLayoutWidth(), window.innerHeight, { left: 0, top: 0 });
             return;
-        }
-        if (mode === QUICK_LAYOUT_MODE.MINIMIZED) {
-            const minimizedLayout = getMinimizedLayout();
-            applyShellBounds(minimizedLayout.width, minimizedLayout.height, minimizedLayout);
         }
     };
 
@@ -787,16 +739,18 @@ function createWindowInteractionController(options) {
     const updateOverlayHeight = () => {
         if (!overlay || overlay.style.display === 'none') return;
         if (isAssistantMobileDevice()) {
-            const viewportHeight = getAssistantMobileViewportHeight();
-            overlay.style.top = getAssistantMobileTopCss();
-            overlay.style.height = viewportHeight;
+            Object.assign(overlay.style, getSafeViewportStyles(getAssistantMobileTopOffset()));
             shell.style.height = '100%';
             shell.style.maxHeight = '100%';
             shell.style.minHeight = '0';
+            positionMinimizedIcon();
             return;
         }
         overlay.style.top = '0';
+        overlay.style.left = '0';
+        overlay.style.width = '100vw';
         overlay.style.height = `${window.innerHeight}px`;
+        positionMinimizedIcon();
         if (quickLayoutMode !== QUICK_LAYOUT_MODE.FREE) {
             applyQuickLayout(quickLayoutMode);
         } else {
@@ -815,7 +769,7 @@ function createWindowInteractionController(options) {
         titleBar.addEventListener('pointerdown', (event) => {
             if (isAssistantMobileDevice()) return;
             if (event.target.closest('button')) return;
-            if (quickLayoutMode === QUICK_LAYOUT_MODE.MINIMIZED) return;
+            if (isFullscreen()) return;
             event.preventDefault();
             exitQuickLayout();
             const rect = shell.getBoundingClientRect();
@@ -858,44 +812,35 @@ function createWindowInteractionController(options) {
         minimizedIcon.addEventListener('click', (event) => {
             event.preventDefault();
             event.stopPropagation();
-            if (quickLayoutMode !== QUICK_LAYOUT_MODE.MINIMIZED) return;
-            if (minimizedRestoreSnapshot?.mode && minimizedRestoreSnapshot.mode !== QUICK_LAYOUT_MODE.FREE) {
-                applyQuickLayout(minimizedRestoreSnapshot.mode);
-                return;
-            }
-            quickLayoutMode = QUICK_LAYOUT_MODE.FREE;
-            applyShellChrome();
-            updateQuickLayoutButtons();
-            applyShellBounds(
-                minimizedRestoreSnapshot?.width || 980,
-                minimizedRestoreSnapshot?.height || 720,
-                {
-                    left: minimizedRestoreSnapshot?.left ?? Math.max(0, Math.round((window.innerWidth - 980) / 2)),
-                    top: minimizedRestoreSnapshot?.top ?? Math.max(0, Math.round((window.innerHeight - 720) / 2)),
-                },
-            );
+            restore();
         });
 
-        minimizeButton.addEventListener('click', () => {
-            if (isAssistantMobileDevice()) return;
-            minimizedRestoreSnapshot = getShellSnapshot(quickLayoutMode);
-            applyQuickLayout(QUICK_LAYOUT_MODE.MINIMIZED);
-        });
+        minimizeButton.addEventListener('click', minimize);
         fullscreenButton.addEventListener('click', () => {
             if (isAssistantMobileDevice()) return;
-            applyQuickLayout(QUICK_LAYOUT_MODE.FULLSCREEN);
+            if (isFullscreen()) {
+                exitFullscreen();
+                return;
+            }
+            observeBackgroundTask(shell.requestFullscreen(), { source: import.meta.url, operation: 'requestFullscreen' });
         });
         sidebarLayoutButton.addEventListener('click', () => {
             if (isAssistantMobileDevice()) return;
+            exitFullscreen();
             applyQuickLayout(QUICK_LAYOUT_MODE.SIDEBAR);
         });
+        document.addEventListener('fullscreenchange', onFullscreenChange);
+    };
+
+    // Esc, F11 or the close button can all end fullscreen; follow the document state.
+    const onFullscreenChange = () => {
+        applyShellChrome();
+        updateQuickLayoutButtons();
     };
 
     const initializeMobileMode = () => {
-        const viewportHeight = getAssistantMobileViewportHeight();
         overlay.style.padding = '0';
-        overlay.style.top = getAssistantMobileTopCss();
-        overlay.style.height = viewportHeight;
+        Object.assign(overlay.style, getSafeViewportStyles(getAssistantMobileTopOffset()));
         titleBar.style.height = '56px';
         titleBar.style.padding = '0 16px';
         titleBar.style.cursor = 'default';
@@ -923,14 +868,13 @@ function createWindowInteractionController(options) {
         resizeMask.style.borderRadius = '0';
     };
 
+    let stopViewport = null;
     const initialize = () => {
         initializeDesktopMode();
-        window.addEventListener('resize', updateOverlayHeight);
-        window.visualViewport?.addEventListener('resize', updateOverlayHeight);
-        window.visualViewport?.addEventListener('scroll', updateOverlayHeight);
         if (isAssistantMobileDevice()) {
             initializeMobileMode();
         }
+        stopViewport = observeViewport(updateOverlayHeight);
     };
 
     const cleanup = () => {
@@ -941,13 +885,16 @@ function createWindowInteractionController(options) {
             layoutFrame = 0;
             pendingLayout = null;
         }
-        window.removeEventListener('resize', updateOverlayHeight);
-        window.visualViewport?.removeEventListener('resize', updateOverlayHeight);
-        window.visualViewport?.removeEventListener('scroll', updateOverlayHeight);
+        stopViewport?.();
+        stopFollowingAnchor();
+        document.removeEventListener('fullscreenchange', onFullscreenChange);
+        exitFullscreen();
     };
 
     return {
         initialize,
         cleanup,
+        minimize,
+        restore,
     };
 }

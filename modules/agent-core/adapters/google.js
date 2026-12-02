@@ -1,12 +1,26 @@
+import { resolveApiBaseUrl } from '../../../shared/common/openai-url-utils.js';
+import { GOOGLE_SYNTHETIC_HISTORY_SIGNATURE } from '../../../shared/host-llm/google-tool-history.js';
 import { FunctionCallingConfigMode, GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { buildSamplingParameters } from '../sampling.js';
 import { resolveAgentAuth } from '../provider-auth.js';
-import { requireResponseCompletion } from '../runtime/response-completion.js';
+import { attachRequestInspection, readResponseCompletion } from '../runtime/response-completion.js';
 import {
     buildEffectiveReasoningConfig,
     buildSdkRequestInspection,
 } from './request-inspection.js';
 import { resolveTaskReasoning } from '../reasoning-capabilities.js';
 import { isReasoningOutputVisible } from '../reasoning-config.js';
+import { stripToolProtocolMarker } from './tool-protocol-marker.js';
+import { encodeGeminiToolResponse } from './gemini-tool-result.js';
+import { prepareGoogleToolParameters } from './google-tool-schema.js';
+
+const GOOGLE_SAFETY_SETTINGS_OFF = [
+    { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'OFF' },
+    { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'OFF' },
+    { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'OFF' },
+    { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'OFF' },
+    { category: 'HARM_CATEGORY_CIVIC_INTEGRITY', threshold: 'OFF' },
+];
 
 function parseArguments(text) {
     try {
@@ -67,10 +81,18 @@ function buildFallbackUserContent() {
     };
 }
 
+function isEmptyTextPart(part) {
+    // Empty stream terminators carry no content. Signatures and other protocol
+    // fields must survive even when their accompanying text is empty.
+    return part?.text === '' && Object.keys(part).every(key => key === 'text' || key === 'thought');
+}
+
 function normalizeGoogleContentValue(content, fallbackRole = 'model') {
     if (!content?.parts?.length) return null;
     const cloned = cloneJson(content);
     if (!cloned) return null;
+    cloned.parts = cloned.parts.filter(part => !isEmptyTextPart(part));
+    if (!cloned.parts.length) return null;
     if (!cloned.role) {
         cloned.role = fallbackRole;
     }
@@ -311,7 +333,7 @@ function buildToolResponseMessage(toolResponses = []) {
                     functionResponse: {
                         ...(responseId ? { id: responseId } : {}),
                         name: item.name,
-                        response: item.response || {},
+                        response: encodeGeminiToolResponse(item.response || {}),
                     },
                 };
             }),
@@ -320,6 +342,8 @@ function buildToolResponseMessage(toolResponses = []) {
 
 function mapThinkingLevel(effort) {
     switch (effort) {
+        case 'xhigh':
+            return ThinkingLevel.XHIGH;
         case 'minimal':
             return ThinkingLevel.MINIMAL;
         case 'high':
@@ -345,7 +369,7 @@ function extractThoughts(response) {
 function resolveSystemInstruction(task) {
     const parts = [
         String(task.systemPrompt || '').trim(),
-        ...((task.messages || [])
+        ...(stripToolProtocolMarker(task.messages || [])
             .filter((message) => message.role === 'system')
             .map((message) => String(message.content || '').trim())),
     ].filter(Boolean);
@@ -416,7 +440,7 @@ function buildConversation(messages) {
     const toolNameById = new Map();
     const providerToolCallIdByInternalId = new Map();
     const contents = [];
-    const filteredMessages = (messages || []).filter((message) => (
+    const filteredMessages = stripToolProtocolMarker(messages || []).filter((message) => (
         message.role === 'user' || message.role === 'assistant' || message.role === 'tool'
     ));
 
@@ -448,7 +472,7 @@ function buildConversation(messages) {
                         name: String(toolMessage.toolName || toolMessage.tool_name || '').trim()
                             || toolNameById.get(internalId)
                             || 'tool_result',
-                        response: parseArguments(toolMessage.content),
+                        response: encodeGeminiToolResponse(parseArguments(toolMessage.content), toolMessage.content),
                     },
                 });
                 cursor += 1;
@@ -475,6 +499,9 @@ function buildConversation(messages) {
                 parts: [
                     ...(message.content ? [buildTextPart(message.content)] : []),
                     ...message.tool_calls.map((toolCall) => ({
+                        // Hand-built or cross-provider history has no Gemini signature.
+                        // Genuine Google responses use preservedContents above.
+                        thoughtSignature: GOOGLE_SYNTHETIC_HISTORY_SIGNATURE,
                         functionCall: {
                             ...(() => {
                                 const providerId = Object.prototype.hasOwnProperty.call(toolCall, 'providerToolCallId')
@@ -535,18 +562,23 @@ function mergeStreamText(previous, incoming) {
 }
 
 export class GoogleAdapter {
-    constructor(config) {
+    constructor(config, connection = {}) {
         this.config = config;
-        this.auth = resolveAgentAuth('google', config.apiKey);
+        this.provider = connection.provider || 'google';
+        this.requestModel = connection.model || config.model;
+        this.requestUrl = connection.url;
+        this.prepareRequest = connection.prepareRequest;
+        this.auth = connection.auth || resolveAgentAuth('google', config.apiKey);
         this.supportsSessionToolLoop = true;
         this.activeChat = null;
         this.sessionReasoning = null;
         this.toolCallResponseSequence = 0;
-        this.client = new GoogleGenAI({
+        this.client = connection.client || new GoogleGenAI({
             ...this.auth.sdkOptions,
             httpOptions: {
                 headers: this.auth.headers,
-                baseUrl: String(config.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, ''),
+                baseUrl: config.resolvedBaseUrl || resolveApiBaseUrl(config.baseUrl || 'https://generativelanguage.googleapis.com', '/v1beta'),
+                apiVersion: '',
                 timeout: Number(config.timeoutMs) || 15 * 60 * 1000,
             },
         });
@@ -554,7 +586,7 @@ export class GoogleAdapter {
 
     buildChatPayload(
         task,
-        effectiveReasoning = resolveTaskReasoning('google', this.config, task.reasoning),
+        effectiveReasoning = resolveTaskReasoning(this.provider, this.config, task.reasoning),
     ) {
         const reasoning = effectiveReasoning;
         const conversation = buildConversation(task.messages);
@@ -564,13 +596,14 @@ export class GoogleAdapter {
             ...(systemInstruction ? { systemInstruction } : {}),
             temperature: task.temperature,
             ...(task.maxTokens ? { maxOutputTokens: task.maxTokens } : {}),
+            safetySettings: GOOGLE_SAFETY_SETTINGS_OFF,
         };
         if (reasoning.mode === 'off') {
             config.thinkingConfig = {
                 includeThoughts: false,
                 thinkingBudget: 0,
             };
-        } else if (reasoning.mode === 'on' && reasoning.profileId.startsWith('google-gemini-2.5-')) {
+        } else if (reasoning.mode === 'on' && reasoning.budgetTokens !== undefined) {
             config.thinkingConfig = {
                 includeThoughts: isReasoningOutputVisible(reasoning),
                 thinkingBudget: reasoning.budgetTokens,
@@ -589,7 +622,8 @@ export class GoogleAdapter {
                 functionDeclarations: tools.map((tool) => ({
                     name: tool.function.name,
                     description: tool.function.description,
-                    parameters: tool.function.parameters,
+                    // parametersJsonSchema keeps the complete JSON Schema; `parameters` is an OpenAPI subset.
+                    parametersJsonSchema: prepareGoogleToolParameters(tool.function.parameters),
                 })),
             }];
         }
@@ -611,8 +645,11 @@ export class GoogleAdapter {
             };
         }
 
+        const samplingParams = buildSamplingParameters(this.provider, this.config.sampling);
+        Object.assign(config, samplingParams);
+
         const createPayload = {
-            model: this.config.model,
+            model: this.requestModel,
             history: conversation.history,
             config,
         };
@@ -626,14 +663,14 @@ export class GoogleAdapter {
 
     inspectRequest(task, options = {}) {
         const effectiveReasoning = options.effectiveReasoning
-            || resolveTaskReasoning('google', this.config, task.reasoning);
+            || resolveTaskReasoning(this.provider, this.config, task.reasoning);
         const payload = options.payload || this.buildChatPayload(task, effectiveReasoning);
-        const baseUrl = String(this.config.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '');
+        const baseUrl = this.config.resolvedBaseUrl || resolveApiBaseUrl(this.config.baseUrl || 'https://generativelanguage.googleapis.com', '/v1beta');
         return buildSdkRequestInspection({
-            provider: 'google',
+            provider: this.provider,
             model: this.config.model,
             transport: 'google-genai-sdk',
-            url: `${baseUrl}/models/${encodeURIComponent(this.config.model || '')}:generateContent`,
+            url: this.requestUrl || `${baseUrl}/models/${encodeURIComponent(this.config.model || '')}:generateContent`,
             headers: {
                 'Content-Type': 'application/json',
                 ...this.auth.headers,
@@ -658,17 +695,22 @@ export class GoogleAdapter {
     }
 
     inspectSendRequest(sendPayload, task, effectiveReasoning) {
-        const baseUrl = String(this.config.baseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/$/, '');
+        const baseUrl = this.config.resolvedBaseUrl || resolveApiBaseUrl(this.config.baseUrl || 'https://generativelanguage.googleapis.com', '/v1beta');
         return buildSdkRequestInspection({
-            provider: 'google',
+            provider: this.provider,
             model: this.config.model,
             transport: 'google-genai-sdk',
-            url: `${baseUrl}/models/${encodeURIComponent(this.config.model || '')}:generateContent`,
+            url: this.requestUrl || `${baseUrl}/models/${encodeURIComponent(this.config.model || '')}:generateContent`,
             headers: {
                 'Content-Type': 'application/json',
                 ...this.auth.headers,
             },
             body: {
+                session: {
+                    model: this.config.model,
+                    history: getChatHistory(this.activeChat),
+                    config: this.sessionConfig,
+                },
                 sendMessage: sendPayload,
                 stream: typeof task.onStreamProgress === 'function',
             },
@@ -703,12 +745,16 @@ export class GoogleAdapter {
         let text;
         let finalFunctionCalls = [];
         const internalIdPrefix = `google-tool-${++this.toolCallResponseSequence}`;
-        const streamFunctionCalls = createStreamFunctionCallAccumulator(internalIdPrefix);
+        const streamFunctionCalls = this.createStreamAccumulator?.(internalIdPrefix)
+            || createStreamFunctionCallAccumulator(internalIdPrefix);
         let streamedGoogleContent = null;
-        const requestConfig = task.signal
+        const prepared = await this.prepareRequest?.(task.signal);
+        const requestConfig = task.signal || prepared || task.fetch
             ? {
                 ...(this.sessionConfig || {}),
-                abortSignal: task.signal,
+                ...prepared,
+                ...(task.fetch ? { httpOptions: { ...prepared?.httpOptions, fetch: task.fetch } } : {}),
+                ...(task.signal ? { abortSignal: task.signal } : {}),
             }
             : undefined;
         const requestPayload = {
@@ -734,7 +780,7 @@ export class GoogleAdapter {
                 lastChunk = chunk;
                 if (chunk?.candidates?.[0]?.finishReason) { finishReason = chunk.candidates[0].finishReason; }
                 const chunkContent = chunk?.candidates?.[0]?.content;
-                if (chunkContent?.parts?.length) {
+                if (chunkContent?.parts?.length && !streamFunctionCalls.finish) {
                     streamedContents.push(chunkContent);
                 }
                 if (isReasoningOutputVisible(effectiveReasoning)) {
@@ -765,7 +811,9 @@ export class GoogleAdapter {
                 ...(lastChunk || {}),
                 functionCalls: finalFunctionCalls,
             };
-            streamedGoogleContent = buildRepairedStreamedContent(streamedContents, streamedText)
+            const assembled = streamFunctionCalls.finish?.();
+            if (assembled) finalFunctionCalls = assembled.toolCalls;
+            streamedGoogleContent = assembled?.content || buildRepairedStreamedContent(streamedContents, streamedText)
                 || response?.candidates?.[0]?.content
                 || null;
             thoughts = Array.from(thoughtMap.values())
@@ -785,23 +833,54 @@ export class GoogleAdapter {
         const normalizedToolCalls = shouldUseStreaming
             ? finalFunctionCalls
             : extractFunctionCalls(response, internalIdPrefix);
-        const historyModelContents = getNewModelContentsFromHistory(chat, historyLengthBeforeSend);
+        let historyModelContents = getNewModelContentsFromHistory(chat, historyLengthBeforeSend);
+        const assembledContent = shouldUseStreaming && streamFunctionCalls.finish
+            ? normalizeGoogleContentValue(streamedGoogleContent) : null;
+        const history = getChatHistory(chat);
+        if (assembledContent || history.some(content => content.role === 'model' && content.parts?.some(isEmptyTextPart))) {
+            // Both live sessions and saved replay use the same cleaned model
+            // contents. Vertex additionally replaces partialArgs with its assembly.
+            if (assembledContent) historyModelContents = [assembledContent];
+            const previousHistory = history.slice(0, historyLengthBeforeSend)
+                .map(content => content.role === 'model' ? normalizeGoogleContentValue(content) : content)
+                .filter(Boolean);
+            const inputContents = history.slice(historyLengthBeforeSend).filter(content => content.role === 'user');
+            this.activeChat = this.client.chats.create({
+                model: this.requestModel,
+                config: this.sessionConfig,
+                history: [...previousHistory, ...inputContents, ...historyModelContents],
+            });
+        }
 
         return {
             text,
             toolCalls: normalizedToolCalls,
+            toolCallsAreNative: true,
             thoughts,
-            finishReason: requireResponseCompletion('google', finishReason, false, text),
+            ...readResponseCompletion('google', finishReason),
             model: response.modelVersion || this.config.model,
-            provider: 'google',
+            provider: this.provider,
+            ...(response?.usageMetadata ? { usage: response.usageMetadata } : {}),
             providerPayload: buildProviderPayloadFromContents(historyModelContents)
                 || buildProviderPayloadFromContent(streamedGoogleContent)
                 || buildProviderPayload(response),
         };
     }
 
-    async chat(task) {
-        const requestedReasoning = resolveTaskReasoning('google', this.config, task.reasoning);
+    async sendTracked(sendPayload, task, effectiveReasoning, requestInspection) {
+        try {
+            return {
+                ...await this.sendThroughChat(this.activeChat, sendPayload, task, effectiveReasoning),
+                requestInspection,
+            };
+        } catch (error) {
+            throw attachRequestInspection(error, requestInspection);
+        }
+    }
+
+    async chat(task, transport) {
+        if (transport?.fetch) task = { ...task, fetch: transport.fetch };
+        const requestedReasoning = resolveTaskReasoning(this.provider, this.config, task.reasoning);
         const continuingSession = (Array.isArray(task.toolResponses) && task.toolResponses.length)
             || String(task.finalAnswerReminderText || '').trim();
         const effectiveReasoning = continuingSession && this.sessionReasoning
@@ -814,10 +893,7 @@ export class GoogleAdapter {
             const sendPayload = {
                 message: buildToolResponseMessage(task.toolResponses),
             };
-            return {
-                ...await this.sendThroughChat(this.activeChat, sendPayload, task, effectiveReasoning),
-                requestInspection: this.inspectSendRequest(sendPayload, task, effectiveReasoning),
-            };
+            return this.sendTracked(sendPayload, task, effectiveReasoning, this.inspectSendRequest(sendPayload, task, effectiveReasoning));
         }
 
         const finalAnswerReminderText = String(task.finalAnswerReminderText || '').trim();
@@ -828,19 +904,19 @@ export class GoogleAdapter {
             const sendPayload = {
                 message: [buildTextPart(finalAnswerReminderText)],
             };
-            return {
-                ...await this.sendThroughChat(this.activeChat, sendPayload, task, effectiveReasoning),
-                requestInspection: this.inspectSendRequest(sendPayload, task, effectiveReasoning),
-            };
+            return this.sendTracked(sendPayload, task, effectiveReasoning, this.inspectSendRequest(sendPayload, task, effectiveReasoning));
         }
 
         const created = this.createChat(task, effectiveReasoning);
         this.activeChat = created.chat;
         this.sessionConfig = created.sessionConfig;
         this.sessionReasoning = effectiveReasoning;
-        return {
-            ...await this.sendThroughChat(this.activeChat, created.sendPayload, task, effectiveReasoning),
-            requestInspection: created.requestInspection,
-        };
+        try {
+            return await this.sendTracked(created.sendPayload, task, effectiveReasoning, created.requestInspection);
+        } finally {
+            // A caller that will replay the next request in full need not keep this
+            // history (e.g. its image bytes) alive between requests.
+            if (task.retainSession === false) this.activeChat = null;
+        }
     }
 }

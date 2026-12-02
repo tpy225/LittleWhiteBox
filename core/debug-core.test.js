@@ -1,58 +1,58 @@
-import assert from 'node:assert/strict';
 import test from 'node:test';
-import { xbLog } from './debug-core.js';
-import { formatErrorDetails } from './error-details.js';
+import assert from 'node:assert/strict';
 
-test('disabled logging does not serialize payloads or read error details', () => {
-    xbLog.disable({ clear: true });
-    let reads = 0;
-    const payload = { toJSON() { reads++; return 'expensive payload'; } };
-    const error = new Error('failure');
-    Object.defineProperty(error, 'stack', { get() { reads++; return 'expensive stack'; } });
-    Object.defineProperty(error, 'cause', { get() { reads++; return payload; } });
-    xbLog.info('test', payload);
-    xbLog.warn('test', payload, error);
-    xbLog.error('test', payload, error);
-    assert.equal(reads, 0);
-    assert.deepEqual(xbLog.getAll(), []);
-});
-
-test('warning/export retain native errors and causes without changing capture policy', () => {
-    xbLog.disable({ clear: true });
-    xbLog.warn('test', 'disabled');
-    assert.deepEqual(xbLog.getAll(), []);
+// 验收契约见 modules/debug-panel/README.md：持续收集、容量、清空及原生处理器行为。
+test('host logging starts without a panel, retains the latest 100 and preserves native handlers', async t => {
+    const native = Object.fromEntries(['log', 'info', 'warn', 'error'].map(key => [key, console[key]]));
+    const calls = [];
+    for (const key of Object.keys(native)) console[key] = (...args) => { calls.push([key, ...args]); return key; };
+    const previousWindow = globalThis.window;
+    const oldError = (...args) => { calls.push(['onerror', ...args]); return true; };
+    const oldRejection = event => { calls.push(['rejection', event]); return false; };
+    globalThis.window = { onerror: oldError, onunhandledrejection: oldRejection };
+    let logger;
+    t.after(() => {
+        logger?.disable();
+        Object.assign(console, native);
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    const { xbLog } = await import('./debug-core.js');
+    logger = xbLog;
+    assert.equal(xbLog.isEnabled(), true);
+    assert.equal(xbLog.snapshot().maxSize, 100);
+    const error = new Error('scheduled callback');
+    assert.equal(console.warn('warning'), 'warn');
+    assert.equal(console.error('task failed', error), 'error');
+    assert.equal(window.onerror('uncaught', 'task.js', 3, 4, error), true);
+    const rejection = { reason: error };
+    window.onunhandledrejection(rejection);
+    xbLog.info('scheduledTasks', { task: 'fixture', msg: 'started' });
+    assert.deepEqual(xbLog.getAll().map(log => log.module), ['console', 'console', 'window', 'promise', 'scheduledTasks']);
+    assert.equal(xbLog.getAll()[2].stack, error.stack);
+    assert.ok(calls.some(call => call[0] === 'rejection' && call[1] === rejection));
+    const before = xbLog.getAll();
     xbLog.enable();
-    try {
-        const cause = new Error('HTTP 429');
-        const error = new Error('request failed', { cause });
-        xbLog.warn('test', 'fallback', error, { attempt: 2 });
-        xbLog.info('test', 'details', { stage: 'embed' });
-        xbLog.error('test', 'failed', error);
-        const logs = JSON.parse(xbLog.export()).logs;
-        assert.deepEqual(logs, xbLog.getAll());
-        assert.match(logs[0].message, /fallback.*request failed/s);
-        assert.match(logs[0].message, /Caused by: HTTP 429/);
-        assert.match(logs[0].message, /"attempt":2/);
-        assert.ok(logs[0].stack.includes(error.stack));
-        assert.ok(logs[0].stack.includes(cause.stack));
-        assert.match(logs[1].message, /"stage":"embed"/);
-        assert.ok(logs[2].stack.includes(cause.stack));
-        for (let i = 0; i < 205; i++) xbLog.info('test', String(i));
-        assert.equal(xbLog.getAll().length, 200);
-    } finally {
-        xbLog.disable({ clear: true });
-    }
+    assert.equal(console.log('ordinary info'), 'log');
+    assert.deepEqual(xbLog.getAll(), before);
+    const originalArguments = { operation: 'external' };
+    const startCalls = calls.length;
+    assert.equal(console.info('external detail', originalArguments), 'info');
+    assert.equal(calls.length, startCalls + 1);
+    assert.equal(calls.at(-1)[2], originalArguments);
+    const quietStart = calls.length;
+    console.warn('[NovelDraw] quiet warning');
+    console.error('[NovelDraw] quiet error', error);
+    assert.equal(calls.length, quietStart);
+    assert.deepEqual(xbLog.getAll().slice(-2).map(log => log.module), ['novelDraw', 'novelDraw']);
+    for (let index = 0; index < 350; index++) xbLog.info('scheduledTasks', String(index));
+    assert.deepEqual(xbLog.getAll().map(log => log.message), Array.from({ length: 100 }, (_, index) => String(index + 250)));
+    const lastId = xbLog.getAll().at(-1).id;
+    xbLog.clear();
     assert.deepEqual(xbLog.getAll(), []);
-});
-
-test('nested and circular error causes remain readable without recursion failure', () => {
-    const root = new Error('root');
-    const aggregate = new globalThis.AggregateError([root, 'transport'], 'batch failed', { cause: root });
-    root.cause = aggregate;
-    const text = formatErrorDetails(aggregate, { includeStack: false });
-    assert.match(text, /batch failed/);
-    assert.match(text, /Caused by: root/);
-    assert.match(text, /circular error/);
-    assert.match(text, /transport/);
-    assert.equal(formatErrorDetails({ status: 503 }), '{"status":503}');
+    assert.equal(xbLog.isEnabled(), true);
+    console.warn('after clear');
+    assert.equal(xbLog.getAll().length, 1);
+    assert.equal(xbLog.getAll()[0].id, lastId + 1);
+    assert.deepEqual(JSON.parse(xbLog.export()).logs, xbLog.snapshot().logs);
 });

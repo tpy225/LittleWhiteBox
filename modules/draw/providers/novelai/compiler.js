@@ -33,6 +33,13 @@ function normalizeVibeReferences(value) {
         });
 }
 
+// Local provenance only: names never enter the paid image request payload.
+export function getNovelVibeNames(model, references) {
+    return getVibeModelKey(model)
+        ? normalizeVibeReferences(references).map(item => item.name).filter(Boolean).join('、')
+        : '';
+}
+
 function requireObject(value, label) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
         throw new TypeError(`${label}必须是对象`);

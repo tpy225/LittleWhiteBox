@@ -5,6 +5,7 @@
 
 import { buildRAggregateText } from './state-vector-input.js';
 import { isL0FloorDeferred } from './l0-eligibility.js';
+import { isUserHidden } from '../../data/message-visibility.js';
 import { inputDigest } from '../utils/vector-input-digest.js';
 import { getContext } from '../../../../../../../extensions.js';
 import { xbLog } from '../../../../core/debug-core.js';
@@ -13,6 +14,7 @@ import {
     getStateAtoms,
     getStateVectorDescriptors,
     getL0Index,
+    deleteStateVectorsByIds,
 } from '../storage/state-store.js';
 import { L0_FLOOR_MAX_ATTEMPTS, summarizeL0Floors } from './l0-floor-status.js';
 import { trackVectorActivity } from '../runtime/vector-activity.js';
@@ -20,7 +22,8 @@ import { createAnchorExtractionDraft } from '../../data/anchor-extraction.js';
 import { assertMemoryWritable, waitForMemoryCommit } from '../../data/memory-commit.js';
 import { sameMemory } from '../../maintenance/domain.js';
 import { invalidateSummaryAnchors, getSummaryStore } from '../../data/store.js';
-import { embed } from '../llm/siliconflow.js';
+import { embedForStorage, acknowledgeStoredEmbeddings } from '../runtime/embedding-receipts.js';
+import { getChatIdentity } from '../../data/chat-identity.js';
 import { extractAtomsForRound } from '../llm/atom-extraction.js';
 import { getL0FailureDetails } from '../llm/l0-retry-policy.js';
 import {
@@ -29,8 +32,10 @@ import {
 } from '../llm/embedding-failure.js';
 import { getVectorConfig } from '../../data/config.js';
 import { getEngineFingerprint } from '../utils/embedder.js';
+import { orphanVectorIds } from '../utils/vector-source.js';
 import { filterText } from '../utils/text-filter.js';
 import { getMeta } from '../storage/chunk-store.js';
+import { createAbortError } from '../../../../shared/common/abort-utils.js';
 import {
     canRepairStateVectors,
     selectMissingStateVectorAtoms,
@@ -52,7 +57,6 @@ let initialized = false;
 export function initStateIntegration() {
     if (initialized) return;
     initialized = true;
-    globalThis.LWB_StateRollbackHook = handleStateRollback;
     xbLog.info(MODULE_ID, 'L0 状态层集成已初始化');
 }
 
@@ -74,10 +78,10 @@ function buildL0InputText(userMessage, aiMessage) {
     const userName = userMessage?.name || '用户';
     const aiName = aiMessage?.name || '角色';
 
-    if (userMessage?.mes?.trim()) {
+    if (!isUserHidden(userMessage) && userMessage?.mes?.trim()) {
         parts.push(`【用户：${userName}】\n${filterText(userMessage.mes).trim()}`);
     }
-    if (aiMessage?.mes?.trim()) {
+    if (!isUserHidden(aiMessage) && aiMessage?.mes?.trim()) {
         parts.push(`【角色：${aiName}】\n${filterText(aiMessage.mes).trim()}`);
     }
 
@@ -87,13 +91,16 @@ function buildL0InputText(userMessage, aiMessage) {
 
 export async function incrementalExtractAtoms(chatId, chat, onProgress, options = {}) {
     return trackVectorActivity({ chatId, phase: 'l0-extraction', api: getVectorConfig()?.l0Api, unit: 'floors' }, async activity => {
-        await waitForMemoryCommit(options.signal);
+        const wait = async () => {
+            if (!await waitForMemoryCommit(options.signal, { recover: options.persistence !== 'host' })) throw createAbortError();
+        };
+        await wait();
         getSummaryStore();
-        const draft = createAnchorExtractionDraft(chatId, chat || []);
+        const draft = createAnchorExtractionDraft(chatId, chat || [], options);
         const result = await incrementalExtractAtomsInner(chatId, chat, onProgress, options, draft, activity);
         const commit = options.commit || (task => task());
         if (!result.cancelled) await commit(async () => {
-            await waitForMemoryCommit(options.signal);
+            await wait();
             await draft.commit();
         });
         return result;
@@ -138,7 +145,7 @@ async function incrementalExtractAtomsInner(chatId, chat, onProgress, options, d
 
     const tryQueueFloor = (i) => {
         const msg = chat[i];
-        if (!msg || msg.is_user || queuedFloors.has(i) || isL0FloorDeferred(chat, i)) return;
+        if (!msg || msg.is_user || isUserHidden(msg) || queuedFloors.has(i) || isL0FloorDeferred(chat, i)) return;
 
         const st = getL0FloorStatus(i);
         // ★ 只跳过 ok 和 empty，fail 的可以重试
@@ -207,6 +214,7 @@ async function incrementalExtractAtomsInner(chatId, chat, onProgress, options, d
     // ★ 通用处理单个 pair 的逻辑（复用于正常模式和降速模式）
     const processPair = async (pair, idx, workerId) => {
         const floor = pair.aiFloor;
+        if (isUserHidden(pair.aiMsg)) return;
         const prev = getL0FloorStatus(floor);
 
         activeFloors.add(floor);
@@ -372,18 +380,22 @@ async function collectL0VectorBuildState(chatId, options = {}) {
         total: atoms.length,
         fingerprint,
         missingAtoms,
+        obsoleteAtomIds: orphanVectorIds(stateVectors, new Set(atoms.map(atom => atom.atomId)), 'atomId'),
     };
 }
 
 export async function getL0VectorBuildStatus(chatId, options = {}) {
     const status = { ...await collectL0VectorBuildState(chatId, options) };
+    status.obsoleteCount = status.obsoleteAtomIds?.length || 0;
     delete status.missingAtoms;
+    delete status.obsoleteAtomIds;
     return status;
 }
 
 /**
  * 仅补齐缺失或无效的 StateVector。StateAtoms 是唯一事实来源；本函数不会修改锚点或
- * 楼层提取状态。所有 Embedding 批次成功后才整批写库，失败时下轮仍可从事实数据重建。
+ * 楼层提取状态。每个成功的 Embedding 批次核对当前来源后立即写库，后续失败只留下未提交
+ * 的缺口；孤立向量单独本地清理，不等待 Embedding，也不为存储失败自动重发模型请求。
  */
 export async function vectorizeMissingStateAtoms(chatId, onProgress, options = {}) {
     return trackVectorActivity({ chatId, phase: 'l0-vectorization', api: (options.vectorConfig || getVectorConfig())?.embeddingApi, unit: 'atoms' },
@@ -391,19 +403,21 @@ export async function vectorizeMissingStateAtoms(chatId, onProgress, options = {
 }
 
 async function vectorizeMissingStateAtomsInner(chatId, onProgress, options, activity) {
-    await waitForMemoryCommit(options.signal);
+    if (!await waitForMemoryCommit(options.signal, { recover: options.persistence !== 'host' })) throw createAbortError();
     assertMemoryWritable(chatId);
     const {
         vectorConfig = getVectorConfig(),
         signal = null,
         shouldCancel = null,
+        retryFailed = false,
         commit = task => task(),
     } = options;
     const isCancelled = () => signal?.aborted || shouldCancel?.() === true;
+    let vectorized = 0;
     const cancelledResult = () => ({
         success: false,
         status: 'cancelled',
-        vectorized: 0,
+        vectorized,
         failed: 0,
         vectorFailed: 0,
         code: 'cancelled',
@@ -439,7 +453,7 @@ async function vectorizeMissingStateAtomsInner(chatId, onProgress, options, acti
 
     const atoms = status.missingAtoms;
     activity.update({ total: atoms.length, state: 'embedding' });
-    if (!atoms.length) {
+    if (!atoms.length && !status.obsoleteAtomIds.length) {
         return {
             success: true,
             status: 'up_to_date',
@@ -449,26 +463,43 @@ async function vectorizeMissingStateAtomsInner(chatId, onProgress, options, acti
         };
     }
 
+    const receiptChatId = getChatIdentity(getContext());
     const fingerprint = status.fingerprint;
     const batchSize = 20;
-    const allItems = [];
-
+    const isCurrent = () => !isCancelled()
+        && getContext()?.chatId === chatId
+        && getChatIdentity(getContext()) === receiptChatId
+        && getVectorConfig()?.enabled
+        && getEngineFingerprint(getVectorConfig()) === fingerprint;
+    const recordCurrent = write => commit(async () => {
+        if (!await waitForMemoryCommit(signal, { recover: options.persistence !== 'host' })) throw createAbortError();
+        assertMemoryWritable(chatId);
+        const currentAtoms = new Map(getStateAtoms().map(atom => [atom.atomId, atom]));
+        if (!isCurrent() || atoms.some(atom => !sameMemory(atom, currentAtoms.get(atom.atomId)))) return false;
+        await write(currentAtoms);
+        return true;
+    });
+    let phase = 'write';
     try {
+        if (!isCurrent()) return cancelledResult();
+        if (status.obsoleteAtomIds.length) {
+            activity.update({ state: 'saving', activeUnits: 0 });
+            const cleaned = await recordCurrent(currentAtoms => deleteStateVectorsByIds(chatId,
+                status.obsoleteAtomIds.filter(id => !currentAtoms.has(id))));
+            if (!cleaned) return cancelledResult();
+        }
         onProgress?.(0, atoms.length);
         for (let i = 0; i < atoms.length; i += batchSize) {
-            if (isCancelled()) return cancelledResult();
+            if (!isCurrent()) return cancelledResult();
 
             const atomBatch = atoms.slice(i, i + batchSize);
             const semBatch = atomBatch.map(atom => atom.semantic);
             const rBatch = atomBatch.map(buildRAggregateText);
             const payload = semBatch.concat(rBatch);
-            activity.update({ activeUnits: atomBatch.length });
-            const vectors = await embed(payload, {
-                apiConfig: vectorConfig.embeddingApi,
-                timeout: 30000,
-                signal,
-            });
-            if (isCancelled()) return cancelledResult();
+            phase = 'embedding';
+            activity.update({ state: 'embedding', activeUnits: atomBatch.length });
+            const vectors = await embedForStorage(payload, vectorConfig, { chatId: receiptChatId, signal, retryFailed });
+            if (!isCurrent()) return cancelledResult();
             const split = semBatch.length;
             const expectedVectorCount = split * 2;
             if (
@@ -480,74 +511,47 @@ async function vectorizeMissingStateAtomsInner(chatId, onProgress, options, acti
             }
             const semVectors = vectors.slice(0, split);
             const rVectors = vectors.slice(split, split + split);
+            const items = atomBatch.map((atom, j) => ({
+                atomId: atom.atomId,
+                floor: atom.floor,
+                vector: semVectors[j],
+                rVector: rVectors[j] || semVectors[j],
+                sourceHash: inputDigest('state', semBatch[j]),
+                relationHash: inputDigest('relation', rBatch[j]),
+            }));
 
-            for (let j = 0; j < split; j++) {
-                const atom = atomBatch[j];
-                allItems.push({
-                    atomId: atom.atomId,
-                    floor: atom.floor,
-                    vector: semVectors[j],
-                    rVector: rVectors[j] || semVectors[j],
-                    sourceHash: inputDigest('state', semBatch[j]),
-                    relationHash: inputDigest('relation', rBatch[j]),
-                });
-            }
-
-            onProgress?.(allItems.length, atoms.length);
-            activity.update({ completed: allItems.length, activeUnits: 0 });
+            phase = 'write';
+            activity.update({ state: 'saving', activeUnits: 0 });
+            const saved = await recordCurrent(() => saveStateVectors(chatId, items, fingerprint));
+            if (!saved) return cancelledResult();
+            acknowledgeStoredEmbeddings(payload, vectorConfig, { chatId: receiptChatId });
+            vectorized += items.length;
+            onProgress?.(vectorized, atoms.length);
+            activity.update({ completed: vectorized });
         }
-
-        if (isCancelled()) return cancelledResult();
-        if (
-            getContext()?.chatId !== chatId
-            || getEngineFingerprint(getVectorConfig()) !== fingerprint
-        ) return cancelledResult();
     } catch (error) {
-        if (isCancelled()) return cancelledResult();
-        const failure = getEmbeddingFailureDetails(error);
-        xbLog.error(MODULE_ID, `L0 Embedding 失败: ${failure.code}`, error);
+        if (!isCurrent()) return cancelledResult();
+        const failure = phase === 'embedding'
+            ? getEmbeddingFailureDetails(error)
+            : { code: 'state_vector_write_failed' };
+        xbLog.error(MODULE_ID, `L0 向量补齐失败: ${failure.code}`, error);
         return {
             success: false,
             status: 'failed',
-            vectorized: 0,
-            failed: atoms.length,
-            vectorFailed: atoms.length,
+            vectorized,
+            failed: atoms.length - vectorized,
+            vectorFailed: atoms.length - vectorized,
             code: failure.code,
-            httpStatus: failure.httpStatus,
+            ...(failure.httpStatus ? { httpStatus: failure.httpStatus } : {}),
             error,
         };
     }
 
-    try {
-        if (isCancelled()) return cancelledResult();
-        const saved = await commit(async () => {
-            await waitForMemoryCommit(signal);
-            assertMemoryWritable(chatId);
-            const currentAtoms = new Map(getStateAtoms().map(atom => [atom.atomId, atom]));
-            if (isCancelled() || atoms.some(atom => !sameMemory(atom, currentAtoms.get(atom.atomId)))) return false;
-            await saveStateVectors(chatId, allItems, fingerprint);
-            return true;
-        });
-        if (!saved) return cancelledResult();
-    } catch (error) {
-        if (isCancelled()) return cancelledResult();
-        xbLog.error(MODULE_ID, 'L0 StateVector 写入失败', error);
-        return {
-            success: false,
-            status: 'failed',
-            vectorized: 0,
-            failed: atoms.length,
-            vectorFailed: atoms.length,
-            code: 'state_vector_write_failed',
-            error,
-        };
-    }
-
-    xbLog.info(MODULE_ID, `L0 向量补齐完成: ${allItems.length} 条`);
+    xbLog.info(MODULE_ID, `L0 向量补齐完成: ${vectorized} 条`);
     return {
         success: true,
         status: 'built',
-        vectorized: allItems.length,
+        vectorized,
         failed: 0,
         vectorFailed: 0,
     };
@@ -560,8 +564,4 @@ async function vectorizeMissingStateAtomsInner(chatId, onProgress, options, acti
 export async function clearAllAtomsAndVectors(chatId) {
     await invalidateSummaryAnchors(chatId, 0, 'anchors_cleared');
     xbLog.info(MODULE_ID, '已清空所有记忆锚点');
-}
-
-async function handleStateRollback(floor) {
-    await invalidateSummaryAnchors(getContext().chatId, floor);
 }

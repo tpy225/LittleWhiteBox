@@ -16,3 +16,9 @@ export const DRAW_CAPSULE_COPY = Object.freeze({
     legacy: '兼容',
     error: '失败',
 });
+
+// 随上游 3.3.0 渲染链路恢复：规划进度文案投影。
+export function formatScenePlannerProgress(progress = {}) {
+    if (progress?.phase === 'retry') return formatPlannerRetryProgress(progress.retry?.current, progress.retry?.total);
+    return DRAW_CAPSULE_COPY[progress?.phase === 'correction' ? 'correction' : 'analysis'];
+}

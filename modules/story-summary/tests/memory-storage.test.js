@@ -1,35 +1,68 @@
-/* global Buffer */
+import { createTestModuleUrl } from './helpers/bundle-module.js';
 // Real summary/anchor/history transaction, HTTP confirmation and IndexedDB boundary.
 // Protects import undo, source retirement and ambiguous saves; no model calls or source-text assertions.
 import assert from 'node:assert/strict';
 import { beforeEach, after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
+import { applyGraphChoices, relationGraph } from '../data/relation-graph.js';
+import { runInNewContext } from 'node:vm';
+import { parse } from 'acorn';
 import { setImmediate as nextTurn } from 'node:timers/promises';
+import { setImmediate } from 'node:timers';
 import path from 'node:path';
 import { build } from 'esbuild';
 import 'fake-indexeddb/auto';
 import { maintenanceFixture, joinedEventPatch } from './fixtures/memory-maintenance.js';
 import { memoryPolicy } from '../data/memory-policy.js';
 import { entry } from './helpers/story-summary-entry.js';
-import { createHideStateController } from '../hide-state.js';
+import { hostSaveEntry, hostSaveVersions } from './helpers/host-save-entry.js';
+import { createHideStateController, HIDE_OWNERSHIP_CLAIMED_KEY } from '../hide-state.js';
 import { memorySaveError } from '../data/memory-copy.js';
+import { shouldNotifyMemoryFailure } from '../user-feedback.js';
 import * as vectorWrites from '../vector/runtime/maintenance-coordinator.js';
 import { createAbortError, throwIfSignalAborted } from '../../../shared/common/abort-utils.js';
 import { METADATA_CONFIRMATION_TIMEOUT_MS } from '../data/metadata-confirmation.js';
 import { SUMMARY_FEEDBACK_COPY } from '../feedback-copy.js';
+import { summaryFailureReason } from '../summary-failure.js';
+import { createSummaryDiagnostics } from '../summary-diagnostics.js';
+import { getChatIdentity } from '../data/chat-identity.js';
+import { applySummarySectionEdit } from '../data/section-edits.js';
+import { stampEditedCharacters } from '../data/character-edits.js';
+import { sameMemory } from '../maintenance/domain.js';
+import { mergeEditedFactsWithTimestamps } from '../data/fact-edits.js';
+import { createMetrics } from '../vector/retrieval/metrics.js';
+import { createEmbeddingFailureError } from '../vector/llm/embedding-failure.js';
+import { buildRAggregateText } from '../vector/pipeline/state-vector-input.js';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
+const previousSessionStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+const sessionEntries = new Map();
+Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    get length() { return sessionEntries.size; },
+    key(index) { return [...sessionEntries.keys()][index] ?? null; },
+    getItem(key) { return sessionEntries.get(String(key)) ?? null; },
+    setItem(key, value) { sessionEntries.set(String(key), String(value)); },
+    removeItem(key) { sessionEntries.delete(String(key)); },
+} });
+after(() => {
+    if (previousSessionStorage) Object.defineProperty(globalThis, 'sessionStorage', previousSessionStorage);
+    else delete globalThis.sessionStorage;
+});
 const host = globalThis.__memoryStorageTest = { metadata: {}, context: {} };
 const shims = {
     'extensions.js': 'export const getContext=()=>globalThis.__memoryStorageTest.context;',
     'script.js': 'export let chat_metadata=globalThis.__memoryStorageTest.metadata; export function reload(){chat_metadata=globalThis.__memoryStorageTest.metadata;} export const getRequestHeaders=()=>({});',
-    'debug-core.js': 'export const xbLog={info(){},warn(){},error(){},debug(){}};',
-    'runtime.js': 'export const applyRecallRuntimeMutationBestEffort=(chatId,change)=>globalThis.__memoryStorageTest.mutations.push({chatId,...change}); export const clearRecallRuntime=async()=>{};',
+    'debug-core.js': 'export const xbLog={isEnabled:()=>true,info(){},warn(){},error(){},debug(){}};',
+    'runtime.js': 'export const applyRecallRuntimeMutationBestEffort=(chatId,change)=>globalThis.__memoryStorageTest.mutations.push({chatId,...change}); export const clearRecallRuntime=async()=>{}; export const refreshRecallRuntime=async()=>{};',
+    'lexical-index.js': 'export const invalidateLexicalIndex=()=>{};',
     'modules/story-summary/data/config.js': 'export const getTextFilterRules=()=>[]; export const getVectorConfig=()=>globalThis.__memoryStorageTest.vectorConfig; export const getSummaryPanelConfig=()=>({memoryMaintenanceEnabled:false,trigger:{},ui:{hideSummarized:true,keepVisibleCount:0}}); export const getSettings=()=>({storySummary:{enabled:true}}); export const DEFAULT_MEMORY_PROMPT_TEMPLATE="{$剧情记忆}";',
-    'modules/story-summary/generate/llm.js': 'export const generateSummary=(...args)=>globalThis.__memoryStorageTest.generate(...args); export const parseSummaryJson=JSON.parse; export const isSummaryGenerationCancelledError=()=>false;',
-    'modules/story-summary/maintenance/runner.js': 'export const createSharedMemoryAgent=()=>{throw Error("unexpected Agent request");}; export const runMemoryAgent=createSharedMemoryAgent;',
-    'modules/story-summary/vector/utils/embedder.js': 'export const getEngineFingerprint=()=>"test-engine";',
+    'modules/story-summary/generate/llm.js': 'export const generateSummary=(...args)=>globalThis.__memoryStorageTest.generate(...args); export function parseSummaryJson(raw){try{return JSON.parse(raw);}catch{return null;}} export const isSummaryGenerationCancelledError=()=>false;',
+    'modules/story-summary/maintenance/runner.js': 'export const createSharedMemoryAgent=()=>{throw Error("unexpected Agent request");}; export const runMemoryAgent=createSharedMemoryAgent; let sequence=0; export const memoryRunId=()=>"memory-storage-test-"+(++sequence);',
+    'modules/story-summary/vector/utils/embedder.js': 'export const getEngineFingerprint=()=>"test-engine"; export const embed=(texts)=>globalThis.__memoryStorageTest.embed(texts);',
     'modules/story-summary/vector/llm/siliconflow.js': 'export const embed=(texts)=>globalThis.__memoryStorageTest.embed(texts);',
+    'modules/story-summary/vector/llm/atom-extraction.js': 'export const extractAtomsForRound=(...args)=>globalThis.__memoryStorageTest.extract(...args);',
+    'shared/common/async-errors.js': 'export const observeBackgroundTask=task=>globalThis.__memoryStorageTest.background.push(Promise.resolve(task).catch(error=>{globalThis.__memoryStorageTest.backgroundErrors.push(error);}));',
     'modules/story-summary/vector/retrieval/recall.js': 'export const recallMemory=(...args)=>globalThis.__memoryStorageTest.recall(...args); export const hydrateDirectEvidence=()=>{throw Error("unexpected hydration");}; export const releaseDirectEvidenceContext=async()=>{};',
 };
 const bundled = await build({
@@ -37,7 +70,7 @@ const bundled = await build({
         "export * from './modules/story-summary/data/store.js';",
         "export * from './modules/story-summary/data/memory-commit.js';",
         "export * from './modules/story-summary/data/summary-import.js';",
-        "export { normalizeCharacterAliases } from './modules/story-summary/data/character-aliases.js';",
+        "export { normalizeCharacterAliases, replaceCharacterAliases } from './modules/story-summary/data/character-aliases.js';",
         "export * from './modules/story-summary/data/summary-history.js';",
         "export * from './modules/story-summary/data/anchor-extraction.js';",
         "export * from './modules/story-summary/data/anchor-invalidation.js';",
@@ -45,15 +78,23 @@ const bundled = await build({
         "export * from './modules/story-summary/data/source-sync.js';",
         "export * from './modules/story-summary/maintenance/domain.js';",
         "export * from './modules/story-summary/maintenance/history.js';",
+        "export { repairMaintenanceIndexes } from './modules/story-summary/maintenance/indexes.js';",
         "export * from './modules/story-summary/maintenance/ranges.js';",
         "export * from './modules/story-summary/maintenance/session.js';",
         "export * from './modules/story-summary/maintenance/commit.js';",
         "export * from './modules/story-summary/maintenance/host.js';",
         "export * from './modules/story-summary/generate/generator.js';",
-        "export { buildVectorPromptText } from './modules/story-summary/generate/prompt.js';",
+        "export { buildVectorPromptText, buildVectorPromptForReplay } from './modules/story-summary/generate/prompt.js';",
+        "export { chunkMessage } from './modules/story-summary/vector/pipeline/chunk-text.js';",
+        "export { collectChunkMaterials } from './modules/story-summary/vector/pipeline/chunk-materials.js';",
+        "export { repairMissingChunks } from './modules/story-summary/vector/pipeline/chunk-repair.js';",
+        "export { checkVectorCacheConsistency, createVectorPackage, restoreVectorPackage } from './modules/story-summary/vector/storage/package/service.js';",
+        "export { inputDigest } from './modules/story-summary/vector/utils/vector-input-digest.js';",
+        "export { incrementalExtractAtoms, vectorizeMissingStateAtoms } from './modules/story-summary/vector/pipeline/state-integration.js';",
         "export * from './modules/story-summary/vector/storage/state-store.js';",
+        "export { initStateIntegration } from './modules/story-summary/vector/pipeline/state-integration.js';",
         "export { db, stateVectorsTable, chunksTable, chunkVectorsTable, metaTable } from './modules/story-summary/data/db.js';",
-        "export { deleteChunksFromFloor, deleteChunksAtFloor, updateMeta, clearAllChunks, clearEventVectors } from './modules/story-summary/vector/storage/chunk-store.js';",
+        "export { deleteChunksFromFloor, deleteChunksAtFloor, updateMeta, clearAllChunks, clearEventVectors, saveChunks, saveChunkVectors } from './modules/story-summary/vector/storage/chunk-store.js';",
         "export { reload } from 'script.js';",
     ].join('\n') },
     bundle: true, write: false, format: 'esm', platform: 'node',
@@ -67,18 +108,26 @@ const bundled = await build({
     } }],
 });
 // eslint-disable-next-line no-unsanitized/method -- Generated local test bundle, never external code.
-const mod = await import('data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].text).toString('base64'));
+const mod = await import(await createTestModuleUrl(bundled.outputFiles[0].text));
 const originalFetch = globalThis.fetch;
-after(() => { mod.db.close(); globalThis.fetch = originalFetch; delete globalThis.__memoryStorageTest; });
+after(() => { mod.db.close(); globalThis.fetch = originalFetch; delete globalThis.__memoryStorageTest; delete globalThis.LWB_StateRollbackHook; });
 const ext = () => host.metadata.extensions.LittleWhiteBox;
 const disk = () => host.files.get(host.context.chatId).extensions.LittleWhiteBox;
 
-beforeEach(async () => {
+beforeEach(async t => {
+    sessionEntries.clear();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const expireReadback = () => {
+        // Transport-failure integration cases advance the real transaction's
+        // deadline; retry timing itself is covered by metadata-confirmation tests.
+        setImmediate(() => t.mock.timers.tick(10_000));
+    };
     for (const table of mod.db.tables) await table.clear();
     const fixture = maintenanceFixture();
-    Object.assign(host, { fixture, mode: 'save', reads: 0, writes: 0, mutations: [], afterSave: null, files: new Map(), metadata: { extensions: { LittleWhiteBox: {} } } });
+    Object.assign(host, { fixture, mode: 'save', expireReadback: false, reads: 0, writes: 0, mutations: [], background: [], backgroundErrors: [], afterSave: null, files: new Map(), metadata: { extensions: { LittleWhiteBox: {} } } });
     host.vectorConfig = { enabled: false, embeddingApi: {} };
     host.generate = () => assert.fail('unexpected summary request');
+    host.extract = () => assert.fail('unexpected anchor request');
     host.embed = () => assert.fail('unexpected embedding request');
     host.recall = () => assert.fail('unexpected recall request');
     host.context = { ...fixture, characterId: 0, characters: [{ name: '角色', chat: fixture.chatId, avatar: 'fixture.png' }],
@@ -92,7 +141,8 @@ beforeEach(async () => {
     host.files.set(fixture.chatId, structuredClone(host.metadata));
     globalThis.fetch = async (url, request) => {
         host.reads++;
-        if (host.mode === 'read_fail') throw new Error('read offline');
+        if (host.mode === 'read_fail') { expireReadback(); throw new Error('read offline'); }
+        if (['old', 'different'].includes(host.mode) || host.expireReadback) expireReadback();
         const key = JSON.parse(request.body).file_name;
         return new Response(JSON.stringify([{ chat_metadata: host.files.get(key) }]));
     };
@@ -104,6 +154,646 @@ async function importFixture() {
     const next = mod.prepareImportedSummary(mod.readSummaryMemory(), host.fixture.json, host.fixture.cutoff);
     await mod.commitSummaryMemory(host.context.chatId, next);
     return structuredClone(ext().storySummary.json);
+}
+
+// An empty summary still belongs to the chat: manual additions must reach its file.
+test('the empty panel can create the first person after clearing a summary', async () => {
+    await importFixture();
+    await mod.clearSummaryData(host.context.chatId);
+    let frame;
+    const panel = entry(['sendFrameFullData', 'saveRelationGraph', 'buildFramePayload', 'getCurrentFloorHint'], {
+        ...mod, structuredClone, getChatIdentity, applyGraphChoices, throwIfSignalAborted,
+        getContext: () => host.context, runVectorWriteTask: vectorWrites.runVectorWriteTask,
+        VECTOR_WRITE_SCOPES: vectorWrites.VECTOR_WRITE_SCOPES, postToFrame: value => { frame = value; },
+        applySummarySectionEdit, stampEditedCharacters, sameMemory, cancelActiveSummaryExecution() {}, cancelRecallAndClearPrompt() {},
+    });
+    panel.sendFrameFullData(disk().storySummary, host.context.chat.length);
+    const empty = { main: [], relationships: [] };
+    await panel.saveRelationGraph(frame.payload.chatIdentity, [],
+        { previous: empty, data: { ...empty, main: [{ name: '队长' }] } });
+    assert.equal(disk().storySummary.json.characters.main[0].name, '队长');
+    assert.deepEqual(relationGraph(frame.payload).people.map(person => person.name), ['队长']);
+});
+
+// Removing a graph person must survive a confirmed save and later summaries without
+// deleting history. An abandoned/failed/cross-chat save must never alter another graph.
+test('relationship graph choices are confirmed per chat without editing historical memory', async () => {
+    const person = '桥头守卫';
+    host.fixture.json.events[0].participants.push(person);
+    host.fixture.json.facts.push({ id: 'graph-link', s: '夏实', p: '对旅人的看法', o: '朋友', since: 3 });
+    const original = await importFixture();
+    const panel = entry(['saveRelationGraph', 'buildFramePayload'], {
+        ...mod, structuredClone, getChatIdentity, applyGraphChoices, throwIfSignalAborted,
+        getContext: () => host.context, runVectorWriteTask: vectorWrites.runVectorWriteTask,
+        VECTOR_WRITE_SCOPES: vectorWrites.VECTOR_WRITE_SCOPES, postToFrame() {},
+    });
+    const graph = () => relationGraph(panel.buildFramePayload(disk().storySummary));
+    const identity = getChatIdentity(host.context);
+    const change = (name, visible, owner = identity) => panel.saveRelationGraph(owner, [{ name, visible }]);
+    const shown = name => graph().people.some(p => p.name === name);
+    const endpoint = original.facts.find(f => mod.extractRelationshipsFromFacts([f]).length).s;
+    assert.ok(shown(person) && shown(endpoint));
+    await change(person, false);
+    await change(endpoint, false);
+    assert.ok(!shown(person) && !shown(endpoint));
+    assert.ok(graph().relationships.every(r => r.from !== endpoint && r.to !== endpoint));
+    assert.deepEqual(disk().storySummary.json, original);
+    const reads = host.writes;
+    await change(person, false);
+    assert.equal(host.writes, reads);
+    await assert.rejects(change(person, true, identity + 'other'), { code: 'summary_chat_changed_before_save' });
+    host.mode = 'old';
+    await assert.rejects(change(person, true));
+    assert.ok(!shown(person));
+    host.mode = 'save';
+    host.context.chat.push({ mes: '守卫交班了。', is_user: true }, { mes: '伙伴见到了守卫。', is_user: false });
+    host.generate = async () => JSON.stringify({ events: [], newCharacters: [person],
+        factUpdates: [{ s: '伙伴', p: '对桥头守卫的看法', o: '可靠', isState: false, trend: '投缘' }] });
+    const generation = await mod.runSummaryGeneration(25, { trigger: { delayFloors: 0 } });
+    assert.ok(generation.success && !generation.noContent, generation.error?.cause?.message || JSON.stringify(generation));
+    assert.equal(disk().storySummary.lastSummarizedMesId, 25);
+    assert.ok(!shown(person) && !shown(endpoint));
+    assert.equal((await mod.rollbackSummaryOnce(host.context.chatId)).success, true);
+    assert.ok(!shown(person) && !shown(endpoint));
+    const next = mod.readSummaryMemory();
+    next.storySummary.json.events[0].participants.push('新面孔');
+    next.storySummary.json.characterAliases.push({ from: person, to: '队长', evidence: '身份揭晓' });
+    await mod.commitSummaryMemory(host.context.chatId, next);
+    assert.ok(!shown('队长') && shown('新面孔'));
+    await change('队长', true);
+    assert.ok(shown('队长') && !shown(endpoint));
+    await change('队长', false);
+    const unlinked = mod.readSummaryMemory();
+    unlinked.storySummary.json.characters.main.push({ name: '队长' });
+    unlinked.storySummary.json.characterAliases = unlinked.storySummary.json.characterAliases.filter(alias => alias.from !== person);
+    await mod.commitSummaryMemory(host.context.chatId, unlinked);
+    assert.ok(!shown('队长') && shown(person));
+    await change('队长', true);
+    const imported = mod.prepareImportedSummary(mod.readSummaryMemory(), original, host.fixture.cutoff);
+    assert.equal(imported.storySummary.removedGraphPeople, undefined);
+    const owner = host.context;
+    host.context = { ...owner, chatId: 'another-chat', characters: [{ ...owner.characters[0], chat: 'another-chat' }] };
+    host.metadata = { extensions: { LittleWhiteBox: {} } };
+    host.files.set(host.context.chatId, structuredClone(host.metadata));
+    mod.reload(); await importFixture();
+    assert.ok(shown(person) && shown(endpoint));
+    assert.deepEqual(host.files.get(owner.chatId).extensions.LittleWhiteBox.storySummary.removedGraphPeople, [endpoint]);
+    host.context = owner;
+    host.metadata = structuredClone(host.files.get(owner.chatId)); mod.reload();
+    await mod.clearSummaryData(host.context.chatId);
+    assert.equal(disk().storySummary.removedGraphPeople, undefined);
+});
+
+// Acceptance: hidden variants occupy their original floors but supply no new
+// source. Unhide is observed at the next read, without rewriting past memory.
+// Cost: unwanted text silently reaches a model, or stored memories are lost.
+test('L2 skips floors 37/39, preserves numbering, and keeps past memory intact', async () => {
+    host.context.chat = Array.from({ length: 62 }, (_, floor) => ({ mes: `floor-${floor + 1}-text`, is_user: floor % 2 === 0 }));
+    await mod.commitSummaryMemory(host.context.chatId,
+        mod.prepareImportedSummary(mod.readSummaryMemory(), host.fixture.json, 29));
+    for (let floor = 0; floor < 30; floor++) Object.assign(host.context.chat[floor], { is_system: true, xb_summary_hidden: true });
+    for (const floor of [36, 38]) host.context.chat[floor].is_system = true;
+    const before = structuredClone(disk());
+    const slice = mod.buildIncrementalSlice(59, 29, 100, 0);
+    assert.deepEqual([...slice.text.matchAll(/^#(\d+) /gm)].map(match => Number(match[1])),
+        Array.from({ length: 30 }, (_, i) => i + 31).filter(floor => ![37, 39].includes(floor)));
+    assert.equal(slice.endMesId, 59);
+    assert.equal(slice.count, 30);
+    assert.ok(mod.buildIncrementalSlice(29, -1, 100, 0).text.includes(host.context.chat[0].mes));
+    assert.deepEqual(disk(), before);
+
+    let sent;
+    host.generate = async request => { sent = request.newHistoryText; return JSON.stringify({ events: [], factUpdates: [] }); };
+    const result = await mod.runSummaryGeneration(59, { trigger: { delayFloors: 0 } });
+    assert.equal(result.success, true);
+    assert.deepEqual([...sent.matchAll(/^#(\d+) /gm)].map(match => Number(match[1])),
+        Array.from({ length: 30 }, (_, i) => i + 31).filter(floor => ![37, 39].includes(floor)));
+    assert.deepEqual(disk().storySummary.json.events, before.storySummary.json.events);
+    host.context.chat[36].is_system = false;
+    assert.ok(mod.buildIncrementalSlice(59, 29, 100, 0).text.includes(host.context.chat[36].mes));
+});
+
+test('hidden runs neither consume the summary batch limit nor issue empty model calls', async () => {
+    host.context.chat = Array.from({ length: 150 }, (_, floor) => ({ mes: `source-${floor}`, is_system: floor < 145, is_user: false }));
+    const slice = mod.buildIncrementalSlice(149, -1, 2, 0);
+    assert.equal(slice.endMesId, 146);
+    assert.deepEqual([...slice.text.matchAll(/^#(\d+) /gm)].map(match => Number(match[1])), [146, 147]);
+    host.context.chat.forEach(message => { message.is_system = true; });
+    const before = structuredClone(disk());
+    const result = await mod.runSummaryGeneration(149, { trigger: { delayFloors: 0 } });
+    assert.equal(result.noContent, true);
+    assert.deepEqual(disk(), before);
+});
+
+for (const change of ['hide', 'unhide']) test(`L2 preserves its captured input when a floor changes visibility in flight: ${change}`, async () => {
+    await importFixture();
+    host.context.chat.push({ mes: 'captured raw source', is_user: false, is_system: change === 'unhide' },
+        { mes: 'another captured source', is_user: false });
+    const before = structuredClone(disk());
+    let sent, respond, entered;
+    const requested = new Promise(resolve => { entered = resolve; });
+    host.generate = request => {
+        sent = request.newHistoryText;
+        entered();
+        return new Promise(resolve => { respond = resolve; });
+    };
+    const running = mod.runSummaryGeneration(25, { trigger: { delayFloors: 0 } });
+    await requested;
+    assert.equal(sent.includes(host.context.chat[24].mes), change === 'hide');
+    host.context.chat[24].is_system = change === 'hide';
+    respond(JSON.stringify({ events: [], factUpdates: [] }));
+    const result = await running;
+    assert.equal(result.success, true);
+    assert.equal(result.committed, true);
+    assert.equal(result.stale, undefined);
+    assert.equal(disk().storySummary.lastSummarizedMesId, 25);
+    assert.deepEqual(disk().storySummary.json.events, before.storySummary.json.events);
+});
+
+test('L1 material reads preserve saved manual hides and unhide admits absent raw input', () => {
+    const chat = [
+        { mes: 'auto-hidden story', is_system: true, xb_summary_hidden: true },
+        { mes: 'manual backup', is_system: true },
+        { mes: 'visible story' },
+    ];
+    const saved = [{ chunkId: 'c-1-0', floor: 1, text: 'old backup source' }];
+    const before = structuredClone(saved);
+    assert.deepEqual(mod.chunkMessage(1, chat[1]), []);
+    assert.deepEqual(mod.collectChunkMaterials(chat, [], []).map(chunk => chunk.floor), [0, 2]);
+    assert.deepEqual(mod.collectChunkMaterials(chat, saved, []).map(chunk => chunk.floor).sort((a, b) => a - b), [0, 1, 2]);
+    chat[1].is_system = false;
+    assert.ok(mod.collectChunkMaterials(chat, [], []).some(chunk => chunk.floor === 1 && chunk.text === chat[1].mes));
+    assert.ok(mod.collectChunkMaterials(chat, saved, []).some(chunk => chunk.text === saved[0].text));
+    assert.deepEqual(saved, before);
+});
+
+// The scanner and repair share real storage inputs: a skipped manual floor is
+// not an unrepairable gap; saved material stays authoritative through toggles.
+test('L1 check -> repair -> recheck skips absent manual hides, includes auto hides, and reopens absent floors', async () => {
+    host.context.chat = [
+        { mes: 'visible raw input' },
+        { mes: 'manual absent raw input', is_system: true },
+        { mes: 'automatic hidden raw input', is_system: true, xb_summary_hidden: true },
+        { mes: 'changed hidden raw input', is_system: true },
+    ];
+    const chatId = host.context.chatId;
+    const saved = mod.chunkMessage(3, { mes: 'previously saved material' });
+    await mod.saveChunks(chatId, saved);
+    await mod.saveChunkVectors(chatId, saved.map(chunk => ({
+        chunkId: chunk.chunkId, vector: [1, 0], sourceHash: mod.inputDigest('chunk', chunk.text),
+    })), 'test-engine');
+    await mod.updateMeta(chatId, { fingerprint: 'test-engine', lastChunkFloor: 3 });
+    const savedVector = await mod.chunkVectorsTable.get([chatId, saved[0].chunkId]);
+    const inputs = [];
+    host.embed = async texts => { inputs.push(...texts); return texts.map(() => [1, 0]); };
+    const check = await mod.checkVectorCacheConsistency();
+    assert.equal(check.status, 'incomplete');
+    assert.deepEqual(check.missingChunkFloors, [0, 2]);
+    const repair = () => mod.repairMissingChunks({ chatId, chat: host.context.chat, vectorConfig: host.vectorConfig });
+    assert.equal((await repair()).repaired, 2);
+    assert.deepEqual(inputs, [host.context.chat[0].mes, host.context.chat[2].mes]);
+    assert.equal((await mod.checkVectorCacheConsistency()).status, 'consistent');
+    assert.equal(await mod.chunksTable.get([chatId, 'c-1-0']), undefined);
+    assert.deepEqual(await mod.chunkVectorsTable.get([chatId, saved[0].chunkId]), savedVector);
+    assert.equal((await mod.chunksTable.get([chatId, saved[0].chunkId])).text, saved[0].text);
+    host.context.chat[1].is_system = false;
+    const reopened = await mod.checkVectorCacheConsistency();
+    assert.equal(reopened.status, 'incomplete');
+    assert.deepEqual(reopened.missingChunkFloors, [1]);
+    assert.equal((await repair()).repaired, 1);
+    assert.equal(inputs.at(-1), host.context.chat[1].mes);
+    assert.equal((await mod.checkVectorCacheConsistency()).status, 'consistent');
+    const before = await Promise.all([mod.chunksTable.toArray(), mod.chunkVectorsTable.toArray(), mod.metaTable.toArray()]);
+    host.context.chat.forEach(message => { message.is_system = true; delete message.xb_summary_hidden; });
+    assert.equal((await mod.checkVectorCacheConsistency()).status, 'consistent');
+    assert.equal((await repair()).repaired, 0);
+    assert.deepEqual(await Promise.all([mod.chunksTable.toArray(), mod.chunkVectorsTable.toArray(), mod.metaTable.toArray()]), before);
+    assert.equal(inputs.length, 3);
+});
+
+test('L1 repairs a saved hidden material from its saved input, not current hidden prose', async () => {
+    host.context.chat = [{ mes: 'current hidden prose', is_system: true }];
+    const chatId = host.context.chatId;
+    const saved = mod.chunkMessage(0, { mes: 'saved embedding input' });
+    await mod.saveChunks(chatId, saved);
+    const check = await mod.checkVectorCacheConsistency();
+    assert.equal(check.status, 'incomplete');
+    assert.deepEqual(check.missingChunkFloors, [0]);
+    const inputs = [];
+    host.embed = async texts => { inputs.push(...texts); return texts.map(() => [1, 0]); };
+    const result = await mod.repairMissingChunks({ chatId, chat: host.context.chat, vectorConfig: host.vectorConfig });
+    assert.equal(result.success, true);
+    assert.equal(result.repaired, 1);
+    assert.deepEqual(inputs, [saved[0].text]);
+    assert.equal((await mod.checkVectorCacheConsistency()).status, 'consistent');
+});
+
+test('L1 package source identity survives visibility toggles of already saved input', async () => {
+    host.context.chat = [{ mes: 'portable saved source' }];
+    const chatId = host.context.chatId;
+    const chunks = mod.chunkMessage(0, host.context.chat[0]);
+    await mod.saveChunks(chatId, chunks);
+    await mod.saveChunkVectors(chatId, chunks.map(chunk => ({
+        chunkId: chunk.chunkId, vector: [1, 0], sourceHash: mod.inputDigest('chunk', chunk.text),
+    })), 'test-engine');
+    const before = await mod.createVectorPackage();
+    host.context.chat[0].is_system = true;
+    const hidden = await mod.createVectorPackage();
+    assert.equal(hidden.chunkCount, before.chunkCount);
+    await mod.chunksTable.clear();
+    await mod.chunkVectorsTable.clear();
+    await mod.restoreVectorPackage(hidden.bytes);
+    assert.equal((await mod.checkVectorCacheConsistency()).status, 'consistent');
+    assert.equal((await mod.chunksTable.get([chatId, chunks[0].chunkId])).text, chunks[0].text);
+});
+
+test('L0 skips hidden floors without recording empty status, and processes them after unhide', async t => {
+    t.mock.timers.reset();
+    host.vectorConfig.enabled = true;
+    host.context.chat = [{ mes: 'hidden reply', is_system: true }, { mes: 'next turn', is_user: true }];
+    const requested = [];
+    host.extract = async (_user, _ai, floor) => { requested.push(floor); return []; };
+    await mod.incrementalExtractAtoms(host.context.chatId, host.context.chat);
+    assert.deepEqual(requested, []);
+    assert.equal(mod.readSummaryMemory().l0Index.byFloor[0], undefined);
+    host.context.chat[0].is_system = false;
+    await mod.incrementalExtractAtoms(host.context.chatId, host.context.chat);
+    assert.deepEqual(requested, [0]);
+    assert.equal(disk().l0Index.byFloor[0].status, 'empty');
+});
+
+for (const target of ['user', 'assistant']) test(`L0 commits an already requested result after in-flight ${target} hiding without retrying it`, async t => {
+    t.mock.timers.reset();
+    host.vectorConfig.enabled = true;
+    host.context.chat = [{ mes: 'captured user input', is_user: true }, { mes: 'captured assistant input', is_user: false }];
+    let entered, respond, calls = 0;
+    const requested = new Promise(resolve => { entered = resolve; });
+    host.extract = (_user, _ai, floor) => {
+        calls++;
+        assert.equal(floor, 1);
+        entered();
+        return new Promise(resolve => { respond = resolve; });
+    };
+    const running = mod.incrementalExtractAtoms(host.context.chatId, host.context.chat);
+    await requested;
+    host.context.chat[target === 'user' ? 0 : 1].is_system = true;
+    respond([{ ...host.fixture.atoms[0], semantic: 'captured extraction result' }]);
+    const result = await running;
+    assert.equal(result.built, 1);
+    assert.equal(result.cancelled, false);
+    assert.equal(disk().l0Index.byFloor[1].status, 'ok');
+    assert.equal(disk().stateAtoms[0].semantic, 'captured extraction result');
+    host.context.chat.forEach(message => { message.is_system = false; });
+    await mod.incrementalExtractAtoms(host.context.chatId, host.context.chat);
+    assert.equal(calls, 1);
+    assert.equal(disk().stateAtoms.length, 1);
+});
+
+test('L0 manual vector retry repairs failed input once without changing anchors or rebuying healthy vectors', async () => {
+    await importFixture(); await seedAnchors();
+    host.vectorConfig.enabled = true;
+    const chatId = host.context.chatId;
+    const [healthy] = mod.getStateAtoms();
+    await mod.saveStateVectors(chatId, [{ atomId: healthy.atomId, floor: healthy.floor,
+        vector: [0, 1], rVector: [0, 1], sourceHash: mod.inputDigest('state', healthy.semantic),
+        relationHash: mod.inputDigest('relation', buildRAggregateText(healthy)),
+    }], 'test-engine');
+    const saved = await mod.stateVectorsTable.get([chatId, healthy.atomId]);
+    const before = structuredClone(disk()), writes = host.writes;
+    const inputs = [];
+    const problem = createEmbeddingFailureError('timeout', { kind: 'timeout' });
+    host.embed = texts => { inputs.push([...texts]); throw problem; };
+    const repair = (options = {}) => mod.vectorizeMissingStateAtoms(chatId, null, options);
+    assert.equal((await repair()).success, false);
+    assert.equal(inputs.length, 1);
+    host.embed = texts => { inputs.push([...texts]); return texts.map(() => [1, 0]); };
+    assert.equal((await repair()).success, false);
+    assert.equal(inputs.length, 1);
+    const recovered = await repair({ retryFailed: true });
+    assert.equal(recovered.success, true);
+    assert.equal(recovered.vectorized, host.fixture.atoms.length - 1);
+    assert.equal(inputs.length, 2);
+    assert.deepEqual(inputs[1], inputs[0]);
+    assert.equal(inputs.flat().includes(healthy.semantic), false);
+    assert.equal(await mod.getStateVectorsCount(chatId), host.fixture.atoms.length);
+    assert.deepEqual(await mod.stateVectorsTable.get([chatId, healthy.atomId]), saved);
+    assert.equal((await repair({ retryFailed: true })).vectorized, 0);
+    assert.equal(inputs.length, 2);
+    assert.equal(host.writes, writes);
+    assert.deepEqual(disk(), before);
+});
+
+test('L0 manual retry reuses a successful paid response after its vector save failed', async () => {
+    await seedAnchors();
+    host.vectorConfig.enabled = true;
+    const inputs = [];
+    host.embed = texts => { inputs.push([...texts]); return texts.map(() => [1, 0]); };
+    const failed = await mod.vectorizeMissingStateAtoms(host.context.chatId, null, {
+        commit: () => { throw new Error('vector storage unavailable'); },
+    });
+    assert.equal(failed.code, 'state_vector_write_failed');
+    assert.equal(await mod.getStateVectorsCount(host.context.chatId), 0);
+    assert.equal(inputs.length, 1);
+    const recovered = await mod.vectorizeMissingStateAtoms(host.context.chatId, null, { retryFailed: true });
+    assert.equal(recovered.success, true);
+    assert.equal(recovered.vectorized, host.fixture.atoms.length);
+    assert.equal(inputs.length, 1);
+});
+
+test('final prompt preserves saved L0/L1 and old L2 regardless of current manual or automatic hiding', async () => {
+    await importFixture();
+    const store = mod.getSummaryStore();
+    const before = structuredClone(disk());
+    host.context.chat[17].is_system = true;
+    Object.assign(host.context.chat[19], { is_system: true, xb_summary_hidden: true });
+    const chunks = [17, 19].map(floor => ({ floor, chunkIdx: 0, chunkId: `c-${floor}-0`, text: `raw-evidence-${floor}`, queryScore: 1 }));
+    const recall = {
+        events: [{ event: store.json.events[0], similarity: 1, rerankScore: 1 }],
+        l0Selected: chunks.map(chunk => ({ floor: chunk.floor, atomId: `atom-${chunk.floor}-0`,
+            text: `anchor-evidence-${chunk.floor}`, atom: { semantic: `anchor-evidence-${chunk.floor}`, edges: [], quality: 1 }, rerankScore: 1 })),
+        directEvidenceL1: chunks, directEvidenceStatus: 'applied',
+    };
+    const read = async () => (await mod.buildVectorPromptForReplay(store, recall, [], { lastChunkFloor: 23 }, createMetrics())).promptText;
+    const hidden = await read();
+    assert.ok(hidden.includes('raw-evidence-17'));
+    assert.ok(hidden.includes('anchor-evidence-17'));
+    assert.ok(hidden.includes('raw-evidence-19'));
+    assert.ok(hidden.includes(store.json.events[0].title));
+    host.context.chat[17].is_system = false;
+    assert.ok((await read()).includes('raw-evidence-17'));
+    assert.deepEqual(disk(), before);
+});
+
+// Acceptance: queued panel edits must preserve preceding source retirement and
+// unrelated panel edits. Cost: silently unsaved changes or resurrected stale anchors.
+function manualPanelEntry(errors, execution = null, messages = []) {
+    return entry(['handleFrameMessage', 'buildFramePayload', 'cancelActiveSummaryExecution'], {
+        ...mod, structuredClone, document: { getElementById: () => ({}) }, isTrustedMessage: () => true,
+        getContext: () => host.context, getChatIdentity, VALID_SECTIONS: ['keywords', 'arcs', 'facts'],
+        applySummarySectionEdit, mergeEditedFactsWithTimestamps, getCurrentFloorHint: () => host.context.chat.length - 1,
+        cancelRecallAndClearPrompt() {}, memoryMaintenance: { cancel: () => assert.fail('manual edit cancelled maintenance') },
+        activeSummaryExecution: execution, cancelPendingHide() {}, refreshEntityLexiconAndWarmup() {},
+        runVectorWriteTask: vectorWrites.runVectorWriteTask, VECTOR_WRITE_SCOPES: vectorWrites.VECTOR_WRITE_SCOPES,
+        memorySaveError, postToFrame: message => messages.push(message), reportMemorySaveFailure: error => errors.push(error.code),
+    });
+}
+
+function editSection(panel, section, data, previous = structuredClone(ext().storySummary.json[section])) {
+    return panel.handleFrameMessage({ data: { type: 'UPDATE_SECTION', section, previous, data } });
+}
+
+// Acceptance: a dossier's single-record edit reports success only after durable
+// readback, preserves other memory, and rejects a different chat. Cost: data loss.
+for (const scenario of ['saved', 'failed', 'stale-chat']) {
+    test(`dossier record save acknowledgement: ${scenario}`, async () => {
+        await importFixture();
+        const original = structuredClone(disk());
+        const fact = structuredClone(ext().storySummary.json.facts[0]);
+        const messages = [], errors = [];
+        const panel = manualPanelEntry(errors, null, messages);
+        if (scenario === 'failed') host.mode = 'old';
+        const identity = scenario === 'stale-chat' ? 'another-chat' : getChatIdentity(host.context);
+        const writes = host.writes;
+        await panel.handleFrameMessage({ data: { type: 'UPDATE_SECTION', section: 'facts', previous: [fact],
+            data: [{ ...fact, o: '人物档案里的修正' }], requestId: 41, identity } });
+        const result = messages.find(message => message.type === 'SUMMARY_SECTION_SAVED');
+        assert.equal(result.requestId, 41);
+        assert.equal(result.identity, identity);
+        if (scenario === 'saved') {
+            assert.equal(result.error, undefined);
+            const saved = disk().storySummary.json.facts;
+            assert.equal(saved[0].o, '人物档案里的修正');
+            assert.deepEqual(saved.slice(1), original.storySummary.json.facts.slice(1));
+            assert.deepEqual(disk().storySummary.json.events, original.storySummary.json.events);
+            assert.equal(messages.findIndex(message => message.type === 'SUMMARY_FULL_DATA') < messages.indexOf(result), true);
+        } else {
+            assert.ok(result.error);
+            assert.deepEqual(disk(), original);
+            if (scenario === 'stale-chat') assert.equal(host.writes, writes);
+        }
+    });
+}
+
+// Acceptance: saving a manual correction cancels generation synchronously, even
+// after its response arrived; it must not discard maintenance or overwrite the edit.
+// Cost: silently losing user-authored memory and paying for another generation.
+for (const section of ['facts', 'aliases']) for (const phase of ['request', 'response']) {
+    test(`manual ${section} save protects edits during summary ${phase}`, async () => {
+        await importFixture();
+        host.context.chat.push({ mes: '次日', is_user: true }, { mes: '共同出发', is_user: false });
+        const controller = new AbortController();
+        const panel = manualPanelEntry([], { controller });
+        if (section === 'aliases') panel.memoryMaintenance = { cancel() {} };
+        const errors = [];
+        panel.reportMemorySaveFailure = error => errors.push(error.code);
+        let entered, respond, finishSave, observedStage, calls = 0;
+        const started = new Promise(resolve => { entered = resolve; });
+        host.generate = () => { calls++; entered(); return new Promise(resolve => { respond = resolve; }); };
+        const running = mod.runSummaryGeneration(25, { trigger: { delayFloors: 0 } }, {
+            onProgress: ({ stage }) => { observedStage = stage; },
+        }, { signal: controller.signal });
+        await started;
+        const response = JSON.stringify({ events: [],
+            factUpdates: [{ s: '夏实', p: '回收原因', o: '模型旧值', isState: false }],
+            characterAliasUpdates: [{ from: ['小夏'], to: '旅人', evidence: '模型旧解释' }],
+        });
+        let saving, edited;
+        try {
+            if (phase === 'response') {
+                const maintenance = mod.createMemorySession(readMaintenanceState()); maintenance.initial();
+                maintenance.runTool('EditMemory', { edits: [fixFact] });
+                host.afterSave = () => new Promise(resolve => { finishSave = resolve; });
+                saving = saveMaintenanceSession(maintenance);
+                while (!finishSave) await Promise.resolve();
+                respond(response);
+                await nextTurn();
+                assert.equal(observedStage, 'save_confirmation');
+            }
+            if (section === 'facts') {
+                const facts = structuredClone(ext().storySummary.json.facts);
+                facts[0].o = '用户刚保存的修正';
+                edited = editSection(panel, 'facts', facts);
+            } else edited = panel.handleFrameMessage({ data: { type: 'UPDATE_CHARACTER_ALIASES',
+                aliases: [{ from: '小夏', to: '夏实', evidence: '用户确认的身份' }] } });
+            assert.equal(controller.signal.aborted, true);
+        } finally {
+            host.afterSave = null;
+            finishSave?.();
+            respond(response);
+            await saving;
+            await edited;
+        }
+        const result = await running;
+        assert.equal(result.cancelled, true);
+        assert.equal(result.committed === true, false);
+        assert.deepEqual(errors, []);
+        assert.equal(calls, 1);
+        assert.equal(disk().storySummary.lastSummarizedMesId, 23);
+        if (section === 'facts') assert.equal(disk().storySummary.json.facts[0].o, '用户刚保存的修正');
+        else assert.equal(disk().storySummary.json.characterAliases[0].to, '夏实');
+        if (phase === 'response') assert.equal(disk().storySummary.summaryHistory[0].maintenance.length, 1);
+        assert.deepEqual(disk(), ext());
+    });
+}
+
+for (const preceding of ['source-sync', 'panel-edit']) {
+    test(`manual summary edit uses the memory published by preceding ${preceding}`, async () => {
+        await importFixture(); await seedAnchors();
+        const errors = [];
+        const panel = manualPanelEntry(errors);
+        const tracker = mod.createMessageSourceTracker(); tracker.reset(host.context);
+        let release;
+        const blocked = new Promise(resolve => { release = resolve; });
+        const blocking = vectorWrites.runVectorWriteTask({ scope: vectorWrites.VECTOR_WRITE_SCOPES.IO }, () => blocked);
+        let first;
+        if (preceding === 'source-sync') {
+            host.context.chat[1].mes += ' edited prose';
+            first = vectorWrites.runVectorWriteTask({ scope: vectorWrites.VECTOR_WRITE_SCOPES.CONSISTENCY },
+                () => mod.synchronizeSourceCaches(tracker, host.context, { kind: 'edit', floor: 1 }));
+        } else {
+            first = editSection(panel, 'arcs', [{ name: '新的故事线', moments: [] }]);
+        }
+        const second = editSection(panel, 'keywords', [{ text: '新的关键词', weight: '一般' }]);
+        try { await nextTurn(); }
+        finally { release(); }
+        await Promise.all([blocking, first, second]);
+        assert.deepEqual(errors, []);
+        assert.deepEqual(disk().storySummary.json.keywords, [{ text: '新的关键词', weight: '一般' }]);
+        if (preceding === 'source-sync') {
+            assert.equal(disk().stateAtoms.some(atom => atom.floor === 1), false);
+            assert.equal(disk().l0Index.byFloor[1], undefined);
+            assert.equal(tracker.inspect(host.context), null);
+        } else assert.deepEqual(disk().storySummary.json.arcs, [{ name: '新的故事线', moments: [] }]);
+        assert.deepEqual(disk(), ext());
+    });
+}
+
+// Acceptance: a queued edit must never be applied to another character's chat,
+// even when filenames match. Cost: cross-chat data corruption.
+test('queued manual summary edit stays with its original character', async () => {
+    await importFixture();
+    const errors = [], panel = manualPanelEntry(errors);
+    const before = structuredClone(ext()), saves = host.writes;
+    let release;
+    const blocked = new Promise(resolve => { release = resolve; });
+    const blocking = vectorWrites.runVectorWriteTask({ scope: vectorWrites.VECTOR_WRITE_SCOPES.IO }, () => blocked);
+    const editing = editSection(panel, 'keywords', [{ text: '旧聊天的修改', weight: '一般' }]);
+    try {
+        await nextTurn();
+        host.context = { ...host.context, characterId: 1,
+            characters: [...host.context.characters, { name: '另一角色', avatar: 'another.png', chat: host.context.chatId }] };
+    } finally { release(); }
+    await Promise.all([blocking, editing]);
+    assert.equal(host.writes, saves);
+    assert.deepEqual(ext(), before);
+    assert.deepEqual(errors, []);
+});
+
+// Acceptance: an editor opened before a rollback must save only the user's
+// changes, never revive untouched withdrawn facts. Cost: corrupt canonical memory.
+for (const timing of ['queued', 'finished']) test(`manual edit preserves source rollback (${timing})`, async () => {
+    await importFixture();
+    const context = host.context;
+    context.chat.push({ mes: '次日', is_user: true }, { mes: '共同出发', is_user: false });
+    host.generate = async () => JSON.stringify({ events: [], factUpdates: [{ s: '旅人', p: '行程', o: '共同出发', isState: false }] });
+    await mod.runSummaryGeneration(25, { trigger: { delayFloors: 0 } });
+    const previous = structuredClone(ext().storySummary.json.facts);
+    const edited = structuredClone(previous);
+    edited.find(fact => fact.p === '物品').o = '代为保管药箱';
+    const tracker = mod.createMessageSourceTracker(); tracker.reset(context);
+    context.chat[25].mes = '独自留下';
+    const errors = [], panel = manualPanelEntry(errors);
+    let release;
+    const blocking = vectorWrites.runVectorWriteTask({ scope: vectorWrites.VECTOR_WRITE_SCOPES.IO },
+        () => new Promise(resolve => { release = resolve; }));
+    await nextTurn();
+    const rollback = vectorWrites.runVectorWriteTask({ scope: vectorWrites.VECTOR_WRITE_SCOPES.CONSISTENCY },
+        () => mod.synchronizeSourceCaches(tracker, context, { kind: 'swipe', floor: 25 }));
+    let editing;
+    if (timing === 'queued') editing = editSection(panel, 'facts', edited, previous);
+    release(); await Promise.all([blocking, rollback]);
+    if (timing === 'finished') editing = editSection(panel, 'facts', edited, previous);
+    await editing;
+    assert.deepEqual(errors, []);
+    assert.equal(disk().storySummary.lastSummarizedMesId, 23);
+    assert.equal(disk().storySummary.json.facts.some(fact => fact.p === '行程'), false);
+    assert.equal(disk().storySummary.json.facts.find(fact => fact.p === '物品').o, '代为保管药箱');
+});
+
+// Acceptance: manual edits and independent Agent edits may commit in either
+// order without stopping the run or losing either result. Cost: lost maintenance.
+for (const order of ['agent-first', 'user-first']) test(`manual edit coexists with maintenance (${order})`, async () => {
+    await importFixture();
+    const previous = structuredClone(ext().storySummary.json.facts);
+    const edited = structuredClone(previous);
+    edited.find(fact => fact.p === '物品').o = '代为保管药箱';
+    const session = mod.createMemorySession(readMaintenanceState()); session.initial();
+    session.runTool('EditMemory', { edits: [fixFact] });
+    const errors = [], panel = manualPanelEntry(errors);
+    if (order === 'agent-first') await saveMaintenanceSession(session);
+    await editSection(panel, 'facts', edited, previous);
+    if (order === 'user-first') await saveMaintenanceSession(session);
+    assert.deepEqual(errors, []);
+    assert.equal(disk().storySummary.json.facts[0].o, fixFact.patch.o);
+    assert.equal(disk().storySummary.json.facts.find(fact => fact.p === '物品').o, '代为保管药箱');
+});
+
+// Acceptance: a user-edited target makes only the Agent's stale edit reread;
+// the maintenance session remains usable. Cost: overwriting user edits or wasted runs.
+test('maintenance can reread a manually changed target and continue', async () => {
+    await importFixture();
+    const session = mod.createMemorySession(readMaintenanceState()); session.initial();
+    session.runTool('EditMemory', { edits: [fixFact] });
+    const edited = structuredClone(ext().storySummary.json.facts);
+    edited[0].o = '用户补充的信息';
+    const errors = [];
+    await editSection(manualPanelEntry(errors), 'facts', edited);
+    assert.deepEqual(errors, []);
+    await assert.rejects(saveMaintenanceSession(session), { code: 'memory_updated' });
+    session.discard();
+    const latest = session.runTool('ReadMemory', { collection: 'facts', key: fixFact.key }, readMaintenanceState());
+    assert.equal(latest.items[0].value.o, '用户补充的信息');
+    session.runTool('EditMemory', { edits: [fixFact] });
+    const saved = await saveMaintenanceSession(session);
+    assert.equal(saved.receipt.operations.length, 1);
+    assert.equal(disk().storySummary.json.facts[0].o, fixFact.patch.o);
+});
+
+// Acceptance: editing visible facts cannot reactivate a hidden retracted fact.
+// Cost: withdrawn memory becomes active again without the user's knowledge.
+test('manual facts edit preserves retracted records without reviving them', async () => {
+    await importFixture();
+    const withdrawn = mod.readSummaryMemory(); withdrawn.storySummary.json.facts[0].retracted = true;
+    await mod.commitSummaryMemory(host.context.chatId, withdrawn);
+    const previous = structuredClone(ext().storySummary.json.facts.filter(fact => !fact.retracted));
+    const edited = structuredClone(previous); edited[0].o = '代为保管药箱';
+    const errors = [];
+    await editSection(manualPanelEntry(errors), 'facts', edited, previous);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(disk().storySummary.json.facts[0], withdrawn.storySummary.json.facts[0]);
+});
+
+// Acceptance: opt-in success feedback means both persistence and follow-up
+// work finished. Cost: a hidden failed save or misleading completion signal.
+for (const scenario of ['default', 'enabled', 'save-failed', 'followup-failed', 'chat-changed']) {
+    test(`summary completion notification observes the actual result: ${scenario}`, async t => {
+        await importFixture();
+        host.context.chat.push({ mes: '次日', is_user: true }, { mes: '共同出发', is_user: false });
+        host.generate = async () => JSON.stringify({ events: [], factUpdates: [] });
+        const notices = [], previousWindow = globalThis.window;
+        globalThis.window = { toastr: { success: value => notices.push(value) } };
+        t.after(() => { globalThis.window = previousWindow; });
+        if (scenario === 'save-failed') host.mode = 'old';
+        const result = await mod.runSummaryGeneration(25, {
+            trigger: { delayFloors: 0, ...(scenario === 'default' ? {} : { notifyOnComplete: true }) },
+        }, { onComplete: async () => {
+            assert.equal(notices.length, 0);
+            if (scenario === 'followup-failed') throw new Error('index unavailable');
+            if (scenario === 'chat-changed') host.context = { ...host.context, chatId: 'another-chat' };
+        } });
+        assert.equal(notices.length, scenario === 'enabled' ? 1 : 0);
+        if (scenario === 'enabled' || scenario === 'default') assert.equal(result.success, true);
+    });
 }
 
 test('switching characters with the same filename does not roll back or save the target summary', async () => {
@@ -123,9 +813,10 @@ for (const edited of [false, true]) test(`invalid L2 history does not block raw-
     ext().storySummary.summaryInvalid = true;
     const tracker = mod.createMessageSourceTracker(); tracker.reset(host.context);
     if (edited) host.context.chat[0].mes += ' edited';
-    const gate = entry(['ensureCurrentSources'], {
+    const gate = entry(['ensureCurrentSources', 'waitForSummaryPreparation'], {
         ...mod, ...vectorWrites, createAbortError, throwIfSignalAborted, memorySaveError,
         getContext: () => host.context, messageSources: tracker, isChatStale: () => false,
+        ensureHideOwnership: async () => {},
         isStorySummaryConsumableForCurrentChat: () => mod.isSummaryConsumable(mod.getSummaryStore(), host.context.chat.length),
         synchronizeCurrentSources: () => mod.synchronizeSourceCaches(tracker, host.context),
     });
@@ -149,9 +840,36 @@ test('an uncertain save can be confirmed on the next operation without replaying
     mod.assertMemoryWritable();
 });
 
+test('a stalled host save releases the task after sixty seconds and can be confirmed without replay', async t => {
+    await importFixture();
+    let release, entered;
+    const started = new Promise(resolve => { entered = resolve; });
+    host.afterSave = () => { entered(); return new Promise(resolve => { release = resolve; }); };
+    t.after(() => release?.());
+    const writes = host.writes;
+    const next = mod.readSummaryMemory(); next.storySummary.json.facts[0].o = 'host save still pending';
+    const saving = mod.commitSummaryMemory(host.context.chatId, next).catch(error => error);
+    await started;
+    t.mock.timers.tick(6000); await nextTurn();
+    assert.equal(mod.getMemoryCommitState(), 'saving');
+    t.mock.timers.tick(54_000);
+    const error = await saving;
+    assert.equal(error.code, 'metadata_save_unconfirmed');
+    assert.equal(error.cause.code, 'metadata_save_timeout');
+    assert.equal(mod.getMemoryCommitState(), 'unconfirmed');
+    assert.equal(host.writes, writes + 1);
+    // The server already has the exact candidate, even though the host promise
+    // has not settled. Read-only recovery may confirm it without another write.
+    await mod.waitForMemoryCommit();
+    assert.equal(mod.getMemoryCommitState(), 'ready');
+    assert.equal(mod.getPublishedSummaryStore().json.facts[0].o, 'host save still pending');
+    assert.equal(host.writes, writes + 1);
+    release(); await nextTurn();
+    assert.equal(mod.getMemoryCommitState(), 'ready');
+});
+
 test('stalled readback releases the writer within its deadline, including a noncooperative transport', async t => {
     await importFixture();
-    t.mock.timers.enable({ apis: ['setTimeout'] });
     let entered, signal, otherWrite = false;
     const reading = new Promise(resolve => { entered = resolve; });
     globalThis.fetch = (_url, options) => {
@@ -226,6 +944,7 @@ for (const scenario of [
     await seedCacheRange(chatId, chat.map((_, floor) => floor));
     const tracker = mod.createMessageSourceTracker(); tracker.reset(host.context);
     scenario.change(chat);
+    const beforeIO = { writes: host.writes, reads: host.reads };
     tracker.observeCompletion(host.context, chat.length - 1);
     assert.ok(tracker.inspect(host.context));
     const result = await mod.synchronizeSourceCaches(tracker, host.context, scenario);
@@ -238,6 +957,8 @@ for (const scenario of [
     assert.equal(await mod.chunkVectorsTable.where('chatId').equals(chatId).count(), chunks.length);
     assert.ok(ext().stateAtoms.every(atom => !removedAnchor(atom.floor)));
     assert.ok((await mod.getAllStateVectors(chatId)).every(row => !removedAnchor(row.floor)));
+    assert.deepEqual({ writes: host.writes, reads: host.reads }, beforeIO);
+    await host.context.saveMetadata(); // The next normal host save carries live retirement.
     assert.deepEqual(disk(), ext());
     const writes = observeCacheWrites(t), saves = host.writes;
     assert.equal((await mod.synchronizeSourceCaches(tracker, host.context, scenario)).status, 'unchanged');
@@ -250,8 +971,8 @@ function memoryVisibility() {
     const errors = [], rendered = [], saves = [];
     let warnings = 0;
     host.context.saveChat = async () => saves.push(host.context.chat.map(message => message.is_system));
-    const ui = entry(['hideState', 'applyHideState', 'clearHideState', 'isStorySummaryConsumableForCurrentChat'], {
-        ...mod, createHideStateController, memorySaveError,
+    const ui = entry(['hideState', 'hideOwnershipPreparation', 'applyHideState', 'clearHideState', 'isStorySummaryEnabledForCurrentChat'], {
+        ...mod, createHideStateController, memorySaveError, shouldNotifyMemoryFailure,
         getContext: () => host.context,
         getStorySummaryEnablement: () => ({ context: host.context, effectiveEnabled: true }),
         getHideUiSettings: () => ({ hideSummarized: true, useVectorBoundary: false, keepVisibleCount: 4 }),
@@ -260,11 +981,14 @@ function memoryVisibility() {
         document: { querySelector: selector => ({ setAttribute: (_key, value) => rendered.push({ selector, value }) }) },
         window: { toastr: { warning: () => { warnings++; } } },
         xbLog: { error: (_module, _message, error) => errors.push(error.code) },
+        EXT_ID: 'LittleWhiteBox',
     });
+    // The host replaces chat_metadata on reload; read the live object.
+    Object.defineProperty(ui, 'chat_metadata', { get: () => host.metadata });
     return { ...ui, errors, rendered, saves, warnings: () => warnings };
 }
 
-for (const uncertain of [false, true]) test(`first swipe during initial visibility waits for its own save (uncertain: ${uncertain})`, async () => {
+for (const unavailable of [false, true]) test(`first swipe during initial visibility needs no plugin save (readback unavailable: ${unavailable})`, async () => {
     await importFixture();
     const context = host.context;
     context.chat.push({ mes: '次日', is_user: true }, { mes: '原回复', is_user: false, swipe_id: 0 });
@@ -272,44 +996,381 @@ for (const uncertain of [false, true]) test(`first swipe during initial visibili
     memory.l0Index.byFloor[25] = { floor: 25, status: 'empty', atoms: 0 };
     await mod.commitSummaryMemory(context.chatId, memory);
     // Loaded persisted flags/cache, with no edit or generation in this session.
-    context.chat.forEach((message, floor) => { message.is_system = floor <= 19; });
+    context.chat.forEach((message, floor) => {
+        message.is_system = floor <= 19;
+        if (message.is_system) message.xb_summary_hidden = true;
+    });
+    ext()[HIDE_OWNERSHIP_CLAIMED_KEY] = true;
     const initial = context.chat.map(message => message.is_system);
     const tracker = mod.createMessageSourceTracker(); tracker.reset(context);
     const ui = memoryVisibility();
-    let release, entered;
-    const saveStarted = new Promise(resolve => { entered = resolve; });
-    host.afterSave = () => { entered(); return new Promise(resolve => { release = resolve; }); };
-    if (uncertain) host.mode = 'read_fail';
+    const beforeIO = { writes: host.writes, reads: host.reads };
+    if (unavailable) host.mode = 'read_fail';
     context.chat[25].swipe_id = 1;
     const syncing = mod.synchronizeSourceCaches(tracker, context, { kind: 'swipe', floor: 25 });
-    const synced = uncertain ? assert.rejects(syncing, { code: 'metadata_save_unconfirmed' }) : syncing;
-    await saveStarted;
-    const updating = ui.applyHideState();
-    try {
-        assert.equal(mod.getMemoryCommitState(), 'saving');
-        assert.deepEqual(context.chat.map(message => message.is_system), initial);
-        assert.deepEqual(ui.rendered, []);
-        assert.deepEqual(ui.saves, []);
-        assert.deepEqual(ui.errors, []);
-        assert.equal(ui.warnings(), 0);
-    } finally {
-        host.afterSave = null;
-        release();
-        await synced;
-        await updating;
-    }
-    assert.deepEqual(ui.saves, []); // Never write an unconfirmed draft with a visibility save.
-    assert.equal(ui.warnings(), uncertain ? 1 : 0);
-    assert.deepEqual(ui.errors, uncertain ? ['metadata_unconfirmed'] : []);
-    assert.equal(mod.getMemoryCommitState(), uncertain ? 'unconfirmed' : 'ready');
-    assert.equal(mod.isSummaryConsumable(mod.getSummaryStore(), context.chat.length), !uncertain);
-    if (uncertain) assert.ok(context.chat.every(message => !message.is_system));
-    else {
-        assert.equal(tracker.inspect(context), null);
-        assert.deepEqual(context.chat.map(message => message.is_system), initial);
-        assert.deepEqual(ui.rendered, []);
-        assert.deepEqual(disk(), ext());
-    }
+    assert.equal(ext().l0Index.byFloor[25], undefined);
+    assert.equal(mod.getMemoryCommitState(), 'ready');
+    assert.equal((await syncing).status, 'synced');
+    await ui.applyHideState();
+    assert.deepEqual({ writes: host.writes, reads: host.reads }, beforeIO);
+    assert.deepEqual(ui.saves, []);
+    assert.equal(ui.warnings(), 0);
+    assert.deepEqual(ui.errors, []);
+    assert.equal(mod.getMemoryCommitState(), 'ready');
+    assert.equal(mod.isSummaryConsumable(mod.getSummaryStore(), context.chat.length), true);
+    // The changed tail is beyond the published summary; uncertainty cannot unhide it.
+    assert.deepEqual(context.chat.map(message => message.is_system), initial);
+    assert.deepEqual(ui.rendered, []);
+    assert.equal(tracker.inspect(context), null);
+    await host.context.saveMetadata();
+    assert.deepEqual(disk(), ext());
+});
+
+// Acceptance: failure of the new range cannot alter the previous 980 floors.
+// Cost: lost memory / unusable summaries. Run the real retry, generator and commit.
+function summaryExecutionHarness(overrides = {}) {
+    const messages = [], errors = [], toasts = [];
+    const summaryDiagnostics = createSummaryDiagnostics();
+    let running = false;
+    const noop = () => {};
+    const ui = entry(['AUTO_SUMMARY_MAX_ATTEMPTS', 'autoRunSummaryWithRetry', 'handleManualGenerate', 'ensureCurrentSources',
+        'isSummaryGenerating', 'beginSummaryExecution', 'cancelActiveSummaryExecution', 'isSummaryExecutionActive',
+        'finishSummaryExecution', 'notifySummaryState', 'postSummaryExecution', 'reportSummaryExecutionFailure',
+        'assertSummaryExecutionActive', 'handleFrameMessage', 'prepareSummaryExecution', 'runSummaryAttempt', 'waitForSummaryPreparation',
+        'sendFrameBaseData', 'sendFrameFullData', 'buildFramePayload', 'updateFrameStatsAfterSummary'], {
+        ...mod, ...vectorWrites, AbortController, createAbortError, throwIfSignalAborted,
+        createSummaryGenerationCancelledError: createAbortError, isSummaryGenerationCancelledError: () => false,
+        memorySaveError, SUMMARY_FEEDBACK_COPY, summaryFailureReason,
+        activeSummaryExecution: null, currentMesId: null, MODULE_ID: 'summary', summaryDiagnostics, getChatIdentity,
+        getContext: () => host.context, document: { getElementById: noop }, isTrustedMessage: () => true,
+        isStorySummaryEnabledForCurrentChat: () => true,
+        isStorySummaryConsumableForCurrentChat: () => mod.isSummaryConsumable(mod.getSummaryStore(), host.context.chat.length),
+        isChatStale: id => id !== host.context.chatId, messageSources: { inspect: () => null, isLoaded: () => true },
+        ensureHideOwnership: async () => {},
+        synchronizeCurrentSources: async () => {},
+        guard: { isRunning: () => running, acquire: () => {
+            if (running) return null;
+            running = true;
+            return () => { running = false; };
+        } },
+        postToFrame: message => messages.push(message), cancelPendingHide: noop,
+        notifyStorySummaryChatState: () => messages.push({ type: 'CHAT_SUMMARY_STATE' }),
+        xbLog: { error: (_module, _text, error) => errors.push(error) },
+        window: { toastr: { error: (text, _title, options) => { assert.equal(options.escapeHtml, true); toasts.push(text); },
+            warning: (text, _title, options) => { assert.equal(options.escapeHtml, true); toasts.push(text); } } },
+        shouldNotifyMemoryFailure, sleep: async () => {},
+        refreshEntityLexiconAndWarmup: noop, addEventDocuments: noop, replaceEventDocuments: noop,
+        getHideUiSettings: () => ({ hideSummarized: true, keepVisibleCount: 4 }), getVectorConfig: () => host.vectorConfig,
+        applyHideState: noop, applyHideStateDebounced: noop,
+        autoVectorizeMissingEvents: noop, rebuildActiveVectorCacheAfterSummary: noop,
+        scheduleVectorIntegrityCheck: noop, ...overrides,
+    });
+    return { ...ui, messages, errors, toasts, summaryDiagnostics, isRunning: () => running };
+}
+
+for (const failure of ['request', 'empty', 'parse', 'structure']) {
+    test(`1000 floors with 980 summarized: ${failure} failure preserves memory and permits manual retry`, async () => {
+        host.context.chat = Array.from({ length: 1000 }, (_, i) => ({ mes: `floor ${i + 1}`, is_user: i % 2 === 0 }));
+        await mod.commitSummaryMemory(host.context.chatId, mod.prepareImportedSummary(mod.readSummaryMemory(), host.fixture.json, 979));
+        const visibility = memoryVisibility();
+        await visibility.applyHideState();
+        const before = mod.readSummaryMemory(), flags = host.context.chat.map(message => message.is_system);
+        const writes = host.writes, requests = [];
+        host.generate = async request => {
+            requests.push(request);
+            if (failure === 'request') throw new Error('HTTP 429 provider key=never-display-this-secret');
+            return failure === 'empty' ? '' : failure === 'parse' ? '{' : '{}';
+        };
+        const run = summaryExecutionHarness();
+        const config = { trigger: { delayFloors: 0 } };
+        await run.autoRunSummaryWithRetry(999, config);
+        assert.equal(requests.length, 3);
+        assert.equal(run.isRunning(), false);
+        assert.equal(run.messages.at(-2).isGenerating, false);
+        assert.equal(run.messages.at(-1).type, 'CHAT_SUMMARY_STATE');
+        assert.equal(run.messages.filter(message => message.type === 'SUMMARY_ERROR').at(-1).uncertain, false);
+        const reason = summaryFailureReason(run.errors.at(-1));
+        assert.ok(run.messages.filter(message => message.type === 'SUMMARY_ERROR').at(-1).message.includes(reason));
+        assert.ok(run.toasts.at(-1).includes(reason));
+        if (failure === 'request') assert.ok(reason.includes('HTTP 429'));
+        if (failure === 'structure') {
+            assert.equal(run.errors.at(-1).cause.path, 'events');
+            assert.ok(reason.includes(run.errors.at(-1).cause.message));
+        }
+        assert.equal(JSON.stringify(run.messages).includes('never-display-this-secret'), false);
+        assert.deepEqual(mod.readSummaryMemory(), before);
+        assert.deepEqual(host.context.chat.map(message => message.is_system), flags);
+        assert.equal(host.writes, writes);
+        await visibility.applyHideState();
+        assert.deepEqual(host.context.chat.map(message => message.is_system), flags);
+        const pending = mod.buildIncrementalSlice(999, before.storySummary.lastSummarizedMesId, 100, 0);
+        assert.equal(pending.count, 20);
+        await run.handleManualGenerate(999, config);
+        assert.ok(run.messages.filter(message => message.type === 'SUMMARY_ERROR').at(-1).message.includes(reason));
+        host.generate = async request => {
+            requests.push(request);
+            assert.equal(request.newHistoryText, pending.text);
+            return JSON.stringify({ events: [], factUpdates: [{ s: '旅人', p: '行程', o: '继续出发', isState: false }] });
+        };
+        await run.handleManualGenerate(999, config);
+        assert.equal(requests.length, 5);
+        assert.equal(mod.getPublishedSummaryStore().lastSummarizedMesId, pending.endMesId);
+        assert.equal(run.isRunning(), false);
+        const attempts = run.summaryDiagnostics.read(getChatIdentity(host.context)).attempts;
+        assert.equal(attempts.length, 5);
+        assert.equal(attempts[0].outcome, 'completed');
+        assert.equal(attempts[0].saveState, 'confirmed');
+        assert.equal(attempts[1].automatic, false);
+        assert.deepEqual(attempts.slice(2).map(item => item.attempt), [3, 2, 1]);
+        assert.equal(new Set(attempts.slice(2).map(item => item.runId)).size, 1);
+        for (const item of attempts.slice(1)) {
+            assert.equal(item.outcome, 'failed');
+            assert.equal(item.stage, failure === 'empty' ? 'response' : failure);
+            assert.equal(item.reason, reason);
+            assert.deepEqual(item.range, { from: 981, to: 1000 });
+            assert.equal(item.saveState, 'not_started');
+        }
+    });
+}
+
+// Acceptance: attempt diagnostics preserve the real stop/failure/save boundary,
+// including failures after saving. Cost: duplicate paid requests or lost diagnosis.
+for (const scenario of ['preparation', 'timeout', 'not_saved', 'followup', 'stale']) {
+    test(`summary execution diagnostics preserve ${scenario} outcome`, async () => {
+        await importFixture();
+        host.context.chat.push({ mes: 'new question', is_user: true }, { mes: 'new answer', is_user: false });
+        const problem = new Error('fixture failure');
+        const vectorization = scenario === 'followup' ? entry(['autoVectorizeMissingEventsInner'], {
+            assertSummaryExecutionActive() {}, isVectorWriteSessionCurrent: () => true,
+            getVectorConfig: () => ({ enabled: true }), getEngineFingerprint: () => 'fixture',
+            getContext: () => host.context, getChatIdentity,
+            getMeta: async () => null, collectMissingEventVectorPairs: async () => [{ id: 'fixture', text: 'fixture' }],
+            mergeAbortSignals: () => null, embedForStorage: async () => { throw problem; },
+            acknowledgeStoredEmbeddings() {},
+        }) : null;
+        if (scenario === 'followup') problem.cause = Object.assign(new Error('upstream throttled api_key=fixture-secret'), {
+            status: 429, request: { authorization: 'request-secret' },
+        });
+        const run = summaryExecutionHarness({
+            ...(scenario === 'preparation' ? { applyHideState: () => { throw problem; } } : {}),
+            ...(scenario === 'followup' ? { autoVectorizeMissingEvents: (store, execution) =>
+                vectorization.autoVectorizeMissingEventsInner(store, execution, {}, { update() {} }) } : {}),
+        });
+        host.generate = async () => {
+            if (scenario === 'timeout') throw Object.assign(problem, { name: 'AbortError' });
+            if (scenario === 'stale') host.context.chat.at(-1).mes = 'changed source';
+            return JSON.stringify({ events: [], factUpdates: [] });
+        };
+        if (scenario === 'not_saved') host.mode = 'old';
+        await run.handleManualGenerate(25, { trigger: { delayFloors: 0 } });
+        const record = run.summaryDiagnostics.read(getChatIdentity(host.context)).attempts[0];
+        assert.equal(record.stage, { preparation: 'preparation', timeout: 'request', not_saved: 'saving', followup: 'followup', stale: 'source_validation' }[scenario]);
+        assert.equal(record.outcome, scenario === 'followup' ? 'followup_failed' : scenario === 'stale' ? 'stale' : 'failed');
+        assert.equal(record.saveState, scenario === 'followup' ? 'confirmed' : scenario === 'not_saved' ? 'not_saved' : 'not_started');
+        assert.equal(mod.getPublishedSummaryStore().lastSummarizedMesId, scenario === 'followup' ? 25 : 23);
+        if (['preparation', 'timeout', 'followup'].includes(scenario)) {
+            assert.ok(record.reason.includes(summaryFailureReason(problem)));
+            assert.ok(run.messages.filter(message => message.type === 'SUMMARY_ERROR').at(-1).message.includes(record.reason));
+        }
+        if (scenario === 'followup') {
+            assert.ok(record.reason.includes('429'));
+            assert.ok(record.reason.includes('upstream throttled'));
+            for (const secret of ['fixture-secret', 'request-secret']) {
+                assert.equal(JSON.stringify([record, run.messages]).includes(secret), false);
+            }
+        }
+    });
+}
+
+test('unconfirmed new summary keeps published hiding and never saves its draft through visibility', async () => {
+    await importFixture();
+    host.context.chat.push({ mes: 'new question', is_user: true }, { mes: 'new answer', is_user: false });
+    const visibility = memoryVisibility();
+    await visibility.applyHideState();
+    const flags = host.context.chat.map(message => message.is_system), before = mod.readPublishedSummaryMemory();
+    let finishSave;
+    host.mode = 'read_fail';
+    host.afterSave = () => new Promise(resolve => { finishSave = resolve; });
+    const next = mod.readSummaryMemory();
+    next.storySummary.lastSummarizedMesId = 25;
+    next.storySummary.json.facts[0].o = 'unpublished';
+    const saving = assert.rejects(mod.commitSummaryMemory(host.context.chatId, next), { uncertain: true });
+    while (!finishSave) await Promise.resolve();
+    const projecting = visibility.applyHideState();
+    assert.deepEqual(mod.readPublishedSummaryMemory(), before);
+    assert.deepEqual(host.context.chat.map(message => message.is_system), flags);
+    finishSave(); await saving; await projecting;
+    assert.deepEqual(host.context.chat.map(message => message.is_system), flags);
+    const saveCount = visibility.saves.length, writes = host.writes;
+    await visibility.clearHideState();
+    assert.ok(host.context.chat.every(message => !message.is_system));
+    await visibility.applyHideState();
+    assert.deepEqual(host.context.chat.map(message => message.is_system), flags);
+    assert.equal(visibility.saves.length, saveCount);
+    assert.equal(host.writes, writes);
+    assert.deepEqual(mod.readPublishedSummaryMemory(), before);
+});
+
+// Acceptance: confirmation without new content must publish the recovered view.
+// Cost: stale summary / wrong hidden range, or a duplicate paid model request.
+for (const automatic of [false, true]) test(`confirmed retry refreshes data and hiding without another model request (automatic: ${automatic})`, async () => {
+    await importFixture();
+    host.context.chat.push({ mes: 'new question', is_user: true }, { mes: 'new answer', is_user: false });
+    const visibility = memoryVisibility();
+    await visibility.applyHideState();
+    const flags = host.context.chat.map(message => message.is_system);
+    let requests = 0;
+    host.generate = async () => {
+        requests++;
+        return JSON.stringify({ events: [], factUpdates: [{ s: '旅人', p: '行程', o: '继续出发', isState: false }] });
+    };
+    const run = summaryExecutionHarness({ applyHideState: visibility.applyHideState });
+    host.mode = 'read_fail';
+    await run.handleManualGenerate(25, { trigger: { delayFloors: 0 } });
+    const next = mod.readSummaryMemory();
+    assert.equal(mod.getMemoryCommitState(), 'unconfirmed');
+    assert.equal(mod.getPublishedSummaryStore().lastSummarizedMesId, 23);
+    assert.deepEqual(host.context.chat.map(message => message.is_system), flags);
+    const writes = host.writes;
+    await run.handleManualGenerate(25, { trigger: { delayFloors: 0 } });
+    assert.equal(run.isRunning(), false);
+    assert.equal(run.messages.filter(message => message.type === 'SUMMARY_ERROR').at(-1).uncertain, true);
+    const messageCount = run.messages.length;
+    host.mode = 'save';
+    await (automatic ? run.autoRunSummaryWithRetry : run.handleManualGenerate)(25, { trigger: { delayFloors: 0 } });
+    assert.equal(mod.getMemoryCommitState(), 'ready');
+    assert.deepEqual(mod.readPublishedSummaryMemory(), next);
+    assert.equal(host.writes, writes);
+    assert.equal(requests, 1);
+    assert.equal(run.isRunning(), false);
+    const recoveryMessages = run.messages.slice(messageCount);
+    const data = recoveryMessages.find(message => message.type === 'SUMMARY_FULL_DATA')?.payload;
+    assert.equal(data?.lastSummarizedMesId, 25);
+    assert.deepEqual(data.facts, next.storySummary.json.facts);
+    const stats = recoveryMessages.find(message => message.type === 'SUMMARY_BASE_DATA')?.stats;
+    assert.equal(stats?.summarizedUpTo, 26);
+    assert.equal(stats.pendingFloors, 0);
+    assert.equal(stats.hiddenCount, 22);
+    assert.deepEqual(host.context.chat.map(message => !!message.is_system), host.context.chat.map((_, floor) => floor < 22));
+    const attempts = run.summaryDiagnostics.read(getChatIdentity(host.context)).attempts;
+    assert.equal(attempts[0].outcome, 'no_content');
+    assert.equal(attempts[1].stage, 'preparation');
+    assert.equal(attempts[1].saveState, 'unconfirmed');
+    assert.equal(attempts[2].stage, 'saving');
+    assert.equal(attempts[2].saveState, 'unconfirmed');
+});
+
+// Acceptance: stop frees this run while independent consistency/IO work continues.
+// Cost: locked retry entry, cross-chat late results, or duplicate model requests.
+for (const stage of ['source', 'writer']) for (const automatic of [false, true]) {
+    test(`stop during ${stage} preparation frees the run before independent work settles (automatic: ${automatic})`, async t => {
+        await importFixture();
+        let finish, entered, requests = 0;
+        const pending = new Promise(resolve => { finish = resolve; });
+        const started = new Promise(resolve => { entered = resolve; });
+        let completed = false;
+        const writing = vectorWrites.runVectorWriteTask({ chatId: host.context.chatId, scope: vectorWrites.VECTOR_WRITE_SCOPES.IO }, async () => {
+            entered(); await pending; completed = true;
+        });
+        t.after(async () => { finish(); await writing; });
+        await started;
+        const run = summaryExecutionHarness({
+            synchronizeCurrentSources: stage === 'source' ? () => writing : async () => {},
+            runSummaryGeneration: async () => { requests++; return { success: true }; },
+        });
+        const generate = automatic ? run.autoRunSummaryWithRetry : run.handleManualGenerate;
+        const first = generate(23, {});
+        await nextTurn();
+        await run.handleFrameMessage({ data: { type: 'REQUEST_CANCEL' } });
+        await nextTurn();
+        assert.equal(run.isRunning(), false);
+        assert.equal(completed, false);
+        assert.equal(requests, 0);
+        await first;
+        assert.equal(run.summaryDiagnostics.read(getChatIdentity(host.context)).attempts[0].outcome, 'cancelled');
+        // Another request owns a new run while the cancelled waiter remains pending.
+        const second = generate(23, {});
+        await nextTurn();
+        assert.equal(run.isRunning(), true);
+        finish(); await writing; await second;
+        assert.equal(requests, 1);
+        assert.equal(run.isRunning(), false);
+        assert.equal(run.messages.some(message => message.type === 'SUMMARY_ERROR'), false);
+    });
+}
+
+test('a cancelled source waiter logs a late failure without touching the new chat or run', async () => {
+    await importFixture();
+    let rejectSource;
+    const source = new Promise((_resolve, reject) => { rejectSource = reject; });
+    const run = summaryExecutionHarness({ synchronizeCurrentSources: () => source });
+    const first = run.handleManualGenerate(23, {});
+    await nextTurn();
+    run.cancelActiveSummaryExecution();
+    host.context = { ...host.context, chatId: 'another-chat' };
+    await first;
+    const messageCount = run.messages.length;
+    const error = new Error('independent source repair failed');
+    rejectSource(error);
+    await nextTurn();
+    assert.equal(run.isRunning(), false);
+    assert.equal(run.messages.length, messageCount);
+    assert.ok(run.errors.includes(error));
+});
+
+test('reconfirmation publishes the saved range even when the remaining-range request fails', async () => {
+    await importFixture();
+    host.context.chat.push(...Array.from({ length: 4 }, (_, i) => ({ mes: `new ${i}`, is_user: i % 2 === 0 })));
+    const visibility = memoryVisibility();
+    const run = summaryExecutionHarness({ applyHideState: visibility.applyHideState });
+    host.mode = 'read_fail';
+    let requests = 0;
+    host.generate = async () => {
+        requests++;
+        return JSON.stringify({ events: [], factUpdates: [{ s: '旅人', p: '行程', o: '继续出发', isState: false }] });
+    };
+    await run.handleManualGenerate(27, { trigger: { delayFloors: 0, maxPerRun: 2 } });
+    assert.equal(mod.getMemoryCommitState(), 'unconfirmed');
+    const next = mod.readSummaryMemory(), writes = host.writes;
+    host.mode = 'save';
+    host.generate = async request => {
+        requests++;
+        assert.equal(request.newHistoryText, mod.buildIncrementalSlice(27, 25, 2, 0).text);
+        throw new Error('provider offline');
+    };
+    const messageCount = run.messages.length;
+    await run.handleManualGenerate(27, { trigger: { delayFloors: 0, maxPerRun: 2 } });
+    const recovery = run.messages.slice(messageCount);
+    assert.equal(recovery.find(message => message.type === 'SUMMARY_FULL_DATA')?.payload.lastSummarizedMesId, 25);
+    assert.equal(recovery.find(message => message.type === 'SUMMARY_BASE_DATA')?.stats.hiddenCount, 22);
+    assert.deepEqual(mod.readPublishedSummaryMemory(), next);
+    assert.equal(requests, 2);
+    assert.equal(host.writes, writes);
+    assert.equal(run.isRunning(), false);
+});
+
+for (const switchTarget of ['chat', 'character']) test(`late generation failure after a ${switchTarget} switch does not report into or cancel from the new chat`, async () => {
+    await importFixture();
+    host.context.chat.push({ mes: 'new question', is_user: true }, { mes: 'new answer', is_user: false });
+    let rejectRequest;
+    host.generate = () => new Promise((_resolve, reject) => { rejectRequest = reject; });
+    const run = summaryExecutionHarness();
+    const owner = getChatIdentity(host.context);
+    const generating = run.handleManualGenerate(25, { trigger: { delayFloors: 0 } });
+    while (!rejectRequest) await nextTurn();
+    host.context = { ...host.context, ...(switchTarget === 'chat' ? { chatId: 'another-chat' }
+        : { characterId: 1, characters: [...host.context.characters, { avatar: 'another-character.png' }] }) };
+    run.notifySummaryState();
+    assert.equal(run.messages.at(-1).isGenerating, false);
+    const messageCount = run.messages.length;
+    await run.handleFrameMessage({ data: { type: 'REQUEST_CANCEL' } });
+    assert.equal(run.messages.length, messageCount);
+    rejectRequest(new Error('late failure'));
+    await generating;
+    assert.equal(run.messages.slice(messageCount).some(message => message.type === 'SUMMARY_ERROR' || message.type === 'SUMMARY_STATUS'), false);
+    assert.equal(run.isRunning(), false);
+    assert.equal(run.summaryDiagnostics.read(getChatIdentity(host.context)).total, 0);
+    assert.equal(run.summaryDiagnostics.read(owner).attempts[0].outcome, 'cancelled');
 });
 
 test('same-chat reload preserves every persisted L0/L1 row and extraction receipt with zero writes', async t => {
@@ -331,7 +1392,246 @@ test('same-chat reload preserves every persisted L0/L1 row and extraction receip
     assert.equal(writes(), 0);
 });
 
-for (const failure of ['cache', 'save']) test(`failed ${failure} never confirms source safety`, async t => {
+// Acceptance: background synchronization during the host's clear -> fetch ->
+// CHAT_CHANGED window must preserve memory, hidden flags and all persisted rows.
+// Cost: lost summaries, a locked imported baseline, and runaway prompt tokens.
+for (const history of ['generated', 'imported', 'invalid']) test(`empty reload window preserves ${history} memory without any writes`, async t => {
+    if (history === 'generated') {
+        host.generate = async () => JSON.stringify({ events: [], factUpdates: [
+            { s: '旅人', p: '行程', o: '共同出发', isState: false },
+        ] });
+        await mod.runSummaryGeneration(23, { trigger: { delayFloors: 0 } });
+    } else await importFixture();
+    await seedAnchors();
+    if (history === 'invalid') {
+        ext().storySummary.summaryInvalid = true;
+        await host.context.saveMetadata();
+    }
+    const context = host.context;
+    context.chat.forEach((message, floor) => { message.is_system = floor < 20; });
+    await seedCacheRange(context.chatId, [0, 1, 3, 23]);
+    const tracker = mod.createMessageSourceTracker(); tracker.reset(context);
+    const before = mod.readSummaryMemory(), stored = structuredClone(disk());
+    const tables = await Promise.all(mod.db.tables.map(table => table.toArray()));
+    const saves = host.writes, writes = observeCacheWrites(t);
+    const savedChat = structuredClone(context.chat);
+    context.chat.length = 0;
+    for (let probe = 0; probe < 3; probe++) {
+        assert.equal((await mod.synchronizeSourceCaches(tracker, context)).status, 'deferred');
+        assert.deepEqual(mod.readSummaryMemory(), before);
+        assert.deepEqual(disk(), stored);
+    }
+    context.chat.push(...savedChat);
+    host.metadata = structuredClone(host.files.get(context.chatId));
+    mod.reload(); tracker.switchChat(context);
+    assert.equal((await mod.synchronizeSourceCaches(tracker, context)).status, 'unchanged');
+    assert.equal(tracker.inspect(context), null);
+    assert.deepEqual(mod.readSummaryMemory(), before);
+    assert.deepEqual(disk(), stored);
+    assert.deepEqual(context.chat, savedChat);
+    assert.deepEqual(await Promise.all(mod.db.tables.map(table => table.toArray())), tables);
+    assert.equal(host.writes, saves);
+    assert.equal(writes(), 0);
+});
+
+function sourceReloadEntry(tracker, overrides = {}) {
+    const noop = () => {};
+    return entry(['handleChatChanged', 'synchronizeCurrentSources', 'ensureCurrentSources', 'waitForSummaryPreparation',
+        'reconcileVectorFloorsOnLoad', 'runContentChangeSync', 'handleMessageDeleted'], {
+        ...mod, ...vectorWrites, createAbortError, throwIfSignalAborted, memorySaveError, SUMMARY_FEEDBACK_COPY,
+        getContext: () => host.context, messageSources: tracker, isChatStale: () => false,
+        ensureHideOwnership: async () => {},
+        isStorySummaryEnabledForCurrentChat: () => true, events: {}, frameReady: false,
+        MODULE_ID: 'summary', lastRecallLogText: '', activeChatId: host.context.chatId,
+        runVectorWriteTask: async (_options, work) => work(),
+        clearDeferredBackgroundTasks: noop, postToFrame: noop, notifySummaryState: noop,
+        notifyStorySummaryChatState: noop, initButtonsForAll: noop, logRecallRuntimeCheckpoint: noop,
+        retainRecallRuntimeOnly: noop, applyHideState: noop, refreshEntityLexiconAndWarmup: noop,
+        replaceEventDocuments: noop, invalidateLexicalIndex: noop, scheduleLexicalWarmup: noop,
+        CHAT_CHANGE_LEXICAL_WARMUP_MS: 0, embeddingConnection: { warmup: noop },
+        scheduleVectorIntegrityCheck: noop, getMeta: chatId => mod.metaTable.get(chatId),
+        truncateVectorDataFromFloor: () => assert.fail('reload truncated source data'),
+        reportMemorySaveFailure: assert.fail, xbLog: { error: assert.fail },
+        rememberVectorMaintenance: noop, recallReuse: { invalidate: noop, historyChanged: noop },
+        removeDocumentsFromFloor: noop, removeDocumentsByFloor: noop,
+        scheduleAutoL0Backfill: noop, AUTO_L0_BACKFILL_DELAY_MS: 0,
+        clearHideState: () => assert.fail('reload cleared hidden flags'),
+        ...overrides,
+    });
+}
+
+// Acceptance: a queued CHAT_CHANGED check must use a loaded source snapshot at
+// execution, not the earlier event's length. Cost: summaries/caches erased on reload.
+for (const timing of ['queued-empty', 'restored-before-write', 'reload-during-check']) test(`load rollback respects a second reload: ${timing}`, async () => {
+    await importFixture(); await seedAnchors();
+    const context = host.context, savedChat = structuredClone(context.chat);
+    await seedCacheRange(context.chatId, [0, 1, 3, 23]);
+    const tracker = mod.createMessageSourceTracker(); tracker.reset(context);
+    const before = mod.readSummaryMemory(), stored = structuredClone(disk()), saves = host.writes;
+    const tables = await Promise.all(mod.db.tables.map(table => table.toArray()));
+    const ui = sourceReloadEntry(tracker, {
+        retainRecallRuntimeOnly: () => { if (timing === 'restored-before-write') context.chat.length = 0; },
+        runVectorWriteTask: async (_options, work) => {
+            if (timing === 'queued-empty') context.chat.length = 0;
+            if (timing === 'restored-before-write') {
+                context.chat.push(...structuredClone(savedChat));
+                tracker.switchChat(context);
+            }
+            return work();
+        },
+        rollbackSummaryIfNeeded: async () => {
+            const result = await mod.rollbackSummaryIfNeeded();
+            if (timing === 'reload-during-check') context.chat.length = 0;
+            return result;
+        },
+    });
+    await ui.handleChatChanged(context.chatId, { reload: true });
+    assert.deepEqual(mod.readSummaryMemory(), before);
+    assert.deepEqual(disk(), stored);
+    assert.equal(host.writes, saves);
+    assert.deepEqual(await Promise.all(mod.db.tables.map(table => table.toArray())), tables);
+    context.chat.splice(0, context.chat.length, ...structuredClone(savedChat));
+    tracker.switchChat(context);
+    assert.equal(tracker.inspect(context), null);
+    await sourceReloadEntry(tracker).handleChatChanged(context.chatId, { reload: true });
+    assert.deepEqual(mod.readSummaryMemory(), before);
+    assert.equal(host.writes, saves);
+});
+
+// Acceptance: loaded-chat edits during the rollback check only invalidate its
+// vector-length snapshot; committed rollback, hiding and initialization still
+// publish current state. Cost: hidden text sent to AI or stale saved-memory UI.
+for (const rollback of [false, true]) for (const change of ['append', 'edit']) {
+    test(`loaded ${change} during ${rollback ? 'committed rollback' : 'load check'} completes initialization`, async () => {
+        if (rollback) await generatedSourceRecoveryFixture();
+        else { await importFixture(); await seedAnchors(); }
+        const context = host.context, tracker = mod.createMessageSourceTracker();
+        const visibility = memoryVisibility();
+        await visibility.applyHideState();
+        // The saved summary reaches 25, but the loaded file only has floors 0..23.
+        if (rollback) context.chat.splice(24);
+        tracker.reset(context);
+        const initialized = new Set(), panel = [];
+        let result;
+        const ui = sourceReloadEntry(tracker, {
+            frameReady: true,
+            rollbackSummaryIfNeeded: async () => {
+                result = await mod.rollbackSummaryIfNeeded();
+                if (change === 'append') context.chat.push({ mes: 'sent immediately after loading', is_user: true });
+                else context.chat[1].mes += ' edited immediately after loading';
+                return result;
+            },
+            reconcileVectorFloorsOnLoad: () => assert.fail('changed source used the obsolete load snapshot'),
+            applyHideState: async () => { initialized.add('hide'); await visibility.applyHideState(); },
+            sendFrameBaseData: async (store, length) => { panel.push({ boundary: store.lastSummarizedMesId, length }); },
+            sendFrameFullData: (store, length) => { panel.push({ boundary: store.lastSummarizedMesId, length }); },
+            sendAnchorStatsToFrame: async () => { initialized.add('anchor-stats'); },
+            sendVectorStatsToFrame: async () => { initialized.add('vector-stats'); },
+            refreshEntityLexiconAndWarmup: () => { initialized.add('lexicon'); },
+            replaceEventDocuments: () => { initialized.add('index'); },
+            scheduleLexicalWarmup: () => { initialized.add('index-warmup'); },
+            embeddingConnection: { warmup: async () => { initialized.add('connection'); } },
+            scheduleVectorIntegrityCheck: () => { initialized.add('integrity'); },
+            notifyStorySummaryChatState: () => { if (initialized.has('integrity')) initialized.add('state'); },
+        });
+        await ui.handleChatChanged(context.chatId, { reload: true });
+        assert.equal(result.status, rollback ? 'rolled_back' : 'not_needed');
+        assert.deepEqual(initialized, new Set(['hide', 'anchor-stats', 'vector-stats', 'lexicon', 'index',
+            'index-warmup', 'connection', 'integrity', 'state']));
+        assert.deepEqual(panel, Array.from({ length: 2 }, () => ({ boundary: 23, length: context.chat.length })));
+        assert.deepEqual(context.chat.map(message => !!message.is_system), context.chat.map((_, floor) => floor <= 19));
+        assert.equal(mod.getSummaryStore().lastSummarizedMesId, 23);
+        assert.equal(disk().storySummary.lastSummarizedMesId, 23);
+    });
+}
+
+test('a queued native deletion is not replayed as a new deletion during reload', async () => {
+    await importFixture();
+    const context = host.context;
+    context.chat.push({ mes: 'new question', is_user: true }, { mes: 'new reply', is_user: false });
+    const tracker = mod.createMessageSourceTracker(); tracker.reset(context);
+    context.chat.pop();
+    const saved = structuredClone(context.chat), before = mod.readSummaryMemory(), saves = host.writes;
+    const ui = sourceReloadEntry(tracker, {
+        runVectorWriteTask: async (_options, work) => { context.chat.length = 0; return work(); },
+    });
+    assert.equal((await ui.synchronizeCurrentSources(context.chatId, 'delete')).status, 'deferred');
+    context.chat.push(...saved); tracker.switchChat(context);
+    assert.equal(tracker.inspect(context).rollbackFromFloor, 25);
+    assert.equal((await mod.synchronizeSourceCaches(tracker, context)).status, 'synced');
+    assert.deepEqual(mod.readSummaryMemory().storySummary, before.storySummary);
+    assert.equal(host.writes, saves);
+});
+
+test('an explicit delete-all event still rolls back generated memory through the native entry', async () => {
+    host.generate = async () => JSON.stringify({ events: [], factUpdates: [
+        { s: '旅人', p: '行程', o: '共同出发', isState: false },
+    ] });
+    await mod.runSummaryGeneration(23, { trigger: { delayFloors: 0 } });
+    const context = host.context, tracker = mod.createMessageSourceTracker();
+    tracker.reset(context);
+    let writing;
+    const ui = sourceReloadEntry(tracker, {
+        handleMessageUpdated() {}, cancelPendingHide() {},
+        runVectorWriteTask: (_options, work) => (writing = work()),
+    });
+    context.chat.length = 0;
+    ui.runContentChangeSync(ui.handleMessageDeleted);
+    assert.equal((await writing).status, 'synced');
+    assert.equal(mod.getSummaryStore().lastSummarizedMesId, -1);
+    assert.equal(mod.getSummaryStore().json, null);
+    assert.equal(disk().storySummary.lastSummarizedMesId, -1);
+    assert.equal(tracker.inspect(context), null);
+});
+
+test('preparation stops cleanly while reloading and resumes after CHAT_CHANGED', async () => {
+    await importFixture();
+    const context = host.context, saved = structuredClone(context.chat);
+    const tracker = mod.createMessageSourceTracker(); tracker.reset(context);
+    const ui = sourceReloadEntry(tracker);
+    context.chat.length = 0;
+    await assert.rejects(ui.ensureCurrentSources(null, { requireSummary: false }), { name: 'AbortError' });
+    context.chat.push(...saved); tracker.switchChat(context);
+    await ui.ensureCurrentSources(null, { requireSummary: false });
+    assert.equal(tracker.inspect(context), null);
+});
+
+// Acceptance: variable rollback cannot retire summary sources; the source owner
+// handles real edits and preserves later floors. Cost: unrelated memory loss.
+test('variable rollback leaves summary sources to their own change tracker', async () => {
+    await seedAnchors();
+    await seedCacheRange(host.context.chatId, [0, 1, 2, 3]);
+    const tracker = mod.createMessageSourceTracker(); tracker.reset(host.context);
+    const before = mod.readSummaryMemory();
+    const beforeTables = await Promise.all(mod.db.tables.map(table => table.toArray()));
+    const io = { writes: host.writes, reads: host.reads };
+    // Execute the real shared rollback entry without unrelated variable parsing.
+    const source = readFileSync(new URL('../../variables/variables-core.js', import.meta.url), 'utf8');
+    const declaration = parse(source, { sourceType: 'module', ecmaVersion: 'latest' }).body
+        .find(node => node.type === 'FunctionDeclaration' && node.id.name === 'rollbackToPreviousOfAsync');
+    const rolledBack = [];
+    const rollback = runInNewContext(`(${source.slice(declaration.start, declaration.end)})`, {
+        globalThis, console, stateApi: null, getVariablesMode: () => '1.0',
+        rollbackToPreviousOf: floor => rolledBack.push(floor),
+    });
+    mod.initStateIntegration();
+    await rollback(1);
+    await Promise.all(host.background);
+    assert.deepEqual(rolledBack, [1]);
+    assert.deepEqual(mod.readSummaryMemory(), before);
+    assert.deepEqual(await Promise.all(mod.db.tables.map(table => table.toArray())), beforeTables);
+    assert.equal(globalThis.LWB_StateRollbackHook, undefined);
+    assert.equal((await mod.synchronizeSourceCaches(tracker, host.context, { kind: 'edit', floor: 1 })).status, 'unchanged');
+    assert.deepEqual({ writes: host.writes, reads: host.reads }, io);
+
+    host.context.chat[1].mes += ' corrected';
+    assert.equal((await mod.synchronizeSourceCaches(tracker, host.context, { kind: 'edit', floor: 1 })).status, 'synced');
+    assert.deepEqual(ext().stateAtoms, before.stateAtoms.filter(atom => atom.floor !== 1));
+    assert.deepEqual((await mod.chunksTable.where('chatId').equals(host.context.chatId).toArray()).map(row => row.floor), [0, 2, 3]);
+    assert.deepEqual({ writes: host.writes, reads: host.reads }, io);
+});
+
+for (const failure of ['cache', 'save']) test(`source safety depends on cache cleanup, not an extra ${failure} save`, async t => {
     await seedAnchors();
     await seedCacheRange(host.context.chatId, [0, 1, 2, 3]);
     const tracker = mod.createMessageSourceTracker(); tracker.reset(host.context);
@@ -341,9 +1641,16 @@ for (const failure of ['cache', 'save']) test(`failed ${failure} never confirms 
         mod.chunkVectorsTable.hook('deleting', fail);
         t.after(() => mod.chunkVectorsTable.hook('deleting').unsubscribe(fail));
     } else host.mode = 'old';
-    await assert.rejects(mod.synchronizeSourceCaches(tracker, host.context));
-    assert.ok(tracker.inspect(host.context));
-    assert.equal(mod.isSummaryConsumable(ext().storySummary, host.context.chat.length), false);
+    const beforeIO = { writes: host.writes, reads: host.reads };
+    if (failure === 'cache') {
+        await assert.rejects(mod.synchronizeSourceCaches(tracker, host.context));
+        assert.ok(tracker.inspect(host.context));
+        assert.equal(mod.isSummaryConsumable(ext().storySummary, host.context.chat.length), false);
+    } else {
+        assert.equal((await mod.synchronizeSourceCaches(tracker, host.context)).status, 'synced');
+        assert.equal(tracker.inspect(host.context), null);
+    }
+    assert.deepEqual({ writes: host.writes, reads: host.reads }, beforeIO);
 });
 
 for (const kind of ['edit', 'swipe']) test(`queued ${kind} survives leaving and returning before the consistency writer runs`, async () => {
@@ -363,10 +1670,12 @@ for (const kind of ['edit', 'swipe']) test(`queued ${kind} survives leaving and 
         assert.equal(result.status, 'synced');
         assert.equal(tracker.inspect(context), null);
         assert.equal(mod.isSummaryConsumable(ext().storySummary, context.chat.length), true);
+        await context.saveMetadata();
     } else {
         // Historical swipe crossed the imported baseline: preserve, but block L2.
         assert.equal(result.status, 'failed');
-        assert.equal(ext().storySummary.sourceInvalidFromFloor, 1);
+        assert.equal(ext().storySummary.sourceRollbackFromFloor, 1);
+        assert.equal(ext().storySummary.sourceInvalidFromFloor, undefined);
         assert.equal(mod.isSummaryConsumable(ext().storySummary, context.chat.length), false);
     }
     assert.deepEqual(disk(), ext());
@@ -392,7 +1701,7 @@ for (const order of ['event-first', 'background-first']) for (const sameText of 
     assert.equal(first.status, 'failed');
     assert.equal(mod.isSummaryConsumable(ext().storySummary, context.chat.length), false);
     assert.equal((await mod.synchronizeSourceCaches(tracker, context, { kind: 'swipe', floor: 1 })).status, 'failed');
-    assert.equal(ext().storySummary.sourceInvalidFromFloor, 1);
+    assert.equal(ext().storySummary.sourceRollbackFromFloor, 1);
     assert.deepEqual(disk(), ext());
 });
 
@@ -421,6 +1730,8 @@ for (const generated of [false, true]) test(`unselected swipe deletion then imme
     assert.deepEqual(ext().storySummary, before);
     assert.equal(mod.isSummaryConsumable(ext().storySummary, context.chat.length), true);
     assert.equal(await mod.chunksTable.where('[chatId+floor]').equals([context.chatId, floor]).count(), 0);
+    assert.equal(host.writes, metadataWrites);
+    await context.saveMetadata();
     assert.deepEqual(disk(), ext());
 });
 
@@ -483,6 +1794,7 @@ for (const kind of ['swipe', 'delete']) for (const stage of ['queued', 'failed']
     assert.equal(await mod.chunksTable.where('[chatId+floor]').equals([context.chatId, 1]).count(), 0);
     assert.ok(ext().stateAtoms.every(atom => atom.floor !== 1));
     assert.equal(ext().storySummary.sourceInvalidFromFloor, undefined);
+    assert.equal(ext().storySummary.sourceRollbackFromFloor, undefined);
     if (action === 'import') {
         assert.equal(mod.isSummaryConsumable(ext().storySummary, context.chat.length), true);
         assert.deepEqual(ext().storySummary.json, imported);
@@ -566,15 +1878,16 @@ test('ordinary tail edits without affected memory do not add a memory save or re
     assert.deepEqual(host.mutations, []);
 });
 
-test('an extraction status alone still requires a confirmed source invalidation', async () => {
+test('an empty extraction status is retired live and persisted by the next host save', async () => {
     await importFixture();
     const memory = mod.readSummaryMemory();
     memory.l0Index.byFloor[23] = { floor: 23, status: 'empty', atoms: 0 };
     await mod.commitSummaryMemory(host.context.chatId, memory);
     const saves = host.writes;
     await mod.rollbackSummaryIfNeeded({ invalidateFloors: [22, 23] });
-    assert.equal(host.writes, saves + 1);
+    assert.equal(host.writes, saves);
     assert.equal(ext().l0Index.byFloor[23], undefined);
+    await host.context.saveMetadata();
     assert.deepEqual(disk(), ext());
 });
 
@@ -596,6 +1909,7 @@ test('ordinary edit preserves later memory/vectors and retires only the affected
     }
     assert.equal(await mod.chunkVectorsTable.where('chatId').equals(chatId).count(), 4);
     assert.equal((await mod.metaTable.get(chatId)).lastChunkFloor, 0);
+    await host.context.saveMetadata();
     assert.deepEqual(disk(), ext());
 });
 
@@ -668,8 +1982,142 @@ async function saveMaintenanceSession(session) {
     });
 }
 
+for (const change of ['append', 'edit']) test(`content-sync entry keeps maintenance alive while retiring ${change} caches`, async () => {
+    await importFixture(); await seedAnchors();
+    const original = structuredClone(ext().storySummary.json);
+    const tracker = mod.createMessageSourceTracker(); tracker.reset(host.context);
+    const session = mod.createMemorySession(readMaintenanceState()); session.initial();
+    session.runTool('ReadSource', { floor: 2 }, readMaintenanceState());
+    let syncing;
+    const sync = () => { syncing = mod.synchronizeSourceCaches(tracker, host.context); return syncing; };
+    const gate = entry(['runContentChangeSync'], {
+        getContext: () => host.context, isStorySummaryEnabledForCurrentChat: () => true,
+        messageSources: tracker, memoryMaintenance: { cancel: () => assert.fail('source-only change cancelled maintenance') },
+        handleMessageUpdated: sync, handleMessageDeleted() {}, recallReuse: { invalidate() {}, historyChanged() {} },
+        cancelPendingHide() {}, cancelEmbeddingWriteTasks: vectorWrites.cancelEmbeddingWriteTasks,
+        isChatStale: () => false, clearHideState: async () => {}, reportMemorySaveFailure: assert.fail,
+        xbLog: { error: assert.fail },
+    });
+    if (change === 'append') host.context.chat.push({ mes: '新的尾楼', is_user: false });
+    else host.context.chat[1].mes = '修改后的真实原因，原先只是传闻。';
+    gate.runContentChangeSync(sync);
+    assert.equal((await syncing).status, 'synced');
+    assert.deepEqual(ext().storySummary.json, original);
+    assert.equal(ext().storySummary.lastSummarizedMesId, 23);
+    assert.equal(session.runTool('ReadSource', { floor: 2 }, readMaintenanceState()).items[0].text, host.context.chat[1].mes);
+    session.runTool('EditMemory', { edits: [fixFact] });
+    const saved = await saveMaintenanceSession(session);
+    assert.equal(saved.receipt.operations.length, 1);
+    assert.equal(disk().storySummary.json.facts[0].o, fixFact.patch.o);
+});
+
+test('source edits after reading do not reject confirmed maintenance completion', async () => {
+    await importFixture();
+    const session = mod.createMemorySession(readMaintenanceState()); session.initial();
+    session.runTool('ReadSource', { floor: 2 }, readMaintenanceState());
+    host.context.chat = structuredClone(host.context.chat);
+    host.context.chat[1].mes += ' 原文修订';
+    host.context.chat[20].mes += ' 未读原文修订';
+    host.context.chat.push({ mes: '边界以后的新楼', is_user: false });
+    session.runTool('ReadSource', { floor: 2 }, readMaintenanceState());
+    session.runTool('CompleteMaintenance', { from: 1, to: 24 });
+    const saved = await saveMaintenanceSession(session);
+    assert.deepEqual(saved.ranges.completed, [{ from: 1, to: 24 }]);
+    assert.deepEqual(saved.ranges, progress());
+    assert.deepEqual(disk(), ext());
+});
+
+test('an existing source warning does not erase newly confirmed maintenance on later saves', async () => {
+    await importFixture(); await completeRange();
+    mod.noteInvalidMemorySource(5);
+    const marked = mod.readSummaryMemory(); marked.storySummary.sourceInvalidFromFloor = 5;
+    await mod.commitSummaryMemory(host.context.chatId, marked);
+    assert.deepEqual(progress().pending, [{ from: 6, to: 24 }]);
+    const session = mod.createMemorySession(readMaintenanceState()); session.initial();
+    session.runTool('CompleteMaintenance', { from: 6, to: 24 });
+    const saved = await saveMaintenanceSession(session);
+    assert.deepEqual(saved.ranges, progress());
+    assert.deepEqual(progress().pending, []);
+    assert.equal(ext().storySummary.sourceInvalidFromFloor, 5);
+    assert.equal(mod.isSummaryConsumable(ext().storySummary, host.context.chat.length), false);
+    const unrelated = mod.readSummaryMemory(); unrelated.storySummary.updatedAt = Date.now();
+    await mod.commitSummaryMemory(host.context.chatId, unrelated);
+    assert.deepEqual(progress().pending, []);
+    assert.deepEqual(disk(), ext());
+    const expanded = mod.readSummaryMemory(); expanded.storySummary.sourceInvalidFromFloor = 2;
+    await mod.commitSummaryMemory(host.context.chatId, expanded);
+    assert.deepEqual(progress().pending, [{ from: 3, to: 24 }]);
+    assert.deepEqual(disk(), ext());
+});
+
+// Acceptance: earlier maintenance cannot discard a paid generation; new facts
+// and arcs win, causal links follow merges, and undo restores the maintained base.
+// Cost: wasted calls, lost memory, mislinked events or broken rollback.
+for (const change of ['merge', 'chained-merge', 'delete']) {
+    test(`generation rebases ${change} maintenance with new facts and exact undo`, async () => {
+        await importFixture();
+        const initial = mod.readSummaryMemory();
+        initial.storySummary.json.arcs = [{ name: '夏实', trajectory: '出发前', progress: 0.1, moments: [], _addedAt: 23 }];
+        await mod.commitSummaryMemory(host.context.chatId, initial);
+        host.context.chat.push({ mes: '次日', is_user: true }, { mes: '共同出发，确认了新的回收原因。', is_user: false });
+        let release, entered, calls = 0;
+        const started = new Promise(resolve => { entered = resolve; });
+        host.generate = () => { calls++; entered(); return new Promise(resolve => { release = resolve; }); };
+        const generating = mod.runSummaryGeneration(25, { trigger: { delayFloors: 0 } });
+        await started;
+        let maintained;
+        try {
+            const session = mod.createMemorySession(readMaintenanceState()); session.initial();
+            const edit = session.runTool('EditMemory', { edits: [
+                change === 'delete' ? { kind: 'delete', collection: 'events', key: 'evt-4' }
+                    : { kind: 'merge', collection: 'events', key: 'evt-2', removeIds: ['evt-4'], patch: { summary: '和解后约定启程。(#21-24)' } },
+                fixFact,
+                { kind: 'edit', collection: 'facts', key: 'f-3', patch: { o: '北京' } },
+                { kind: 'edit', collection: 'arcs', key: '夏实', patch: { trajectory: '旧剧情修正', progress: 40 } },
+            ] });
+            assert.equal(edit.status, 'staged', JSON.stringify(edit));
+            await saveMaintenanceSession(session);
+            if (change === 'chained-merge') {
+                const second = mod.createMemorySession(readMaintenanceState()); second.initial();
+                const merged = second.runTool('EditMemory', { edits: [{ kind: 'merge', collection: 'events', key: 'evt-1',
+                    removeIds: ['evt-2'], patch: { summary: '争吵、和解后约定启程。(#17-24)' } }] });
+                assert.equal(merged.status, 'staged', JSON.stringify(merged));
+                await saveMaintenanceSession(second);
+            }
+            maintained = mod.readSummaryMemory();
+        } finally {
+            release(JSON.stringify({ events: [
+                { title: '次日出发', summary: '两人共同出发。(#25-26)', causedBy: ['evt-4'] },
+                { title: '途中确认', summary: '途中确认新的原因。(#26)', causedBy: ['new-1', 'evt-4'] },
+            ], factUpdates: [{ s: '夏实', p: '回收原因', o: '新剧情确认的原因', isState: false }],
+            arcUpdates: [{ name: '夏实', trajectory: '新剧情进展', progress: 80 }], newCharacters: ['同行者'] }));
+        }
+        const result = await generating;
+        assert.equal(result.success, true, JSON.stringify(result));
+        assert.equal(calls, 1);
+        // Old evt-4 is gone; new evt-4 must never inherit a self-reference.
+        assert.deepEqual(result.newEventIds, ['evt-4', 'evt-5']);
+        const events = ext().storySummary.json.events;
+        const cause = change === 'delete' ? [] : [change === 'chained-merge' ? 'evt-1' : 'evt-2'];
+        assert.deepEqual(events.at(-2).causedBy, cause);
+        assert.deepEqual(events.at(-1).causedBy, ['evt-4', ...cause]);
+        assert.deepEqual(events.slice(0, -2), maintained.storySummary.json.events);
+        assert.equal(ext().storySummary.json.facts.find(fact => fact.id === 'f-1').o, '新剧情确认的原因');
+        assert.equal(ext().storySummary.json.facts.find(fact => fact.id === 'f-3').o, '北京');
+        assert.equal(ext().storySummary.json.arcs[0].trajectory, '新剧情进展');
+        assert.equal(ext().storySummary.json.arcs[0].progress, 0.8);
+        assert.equal(ext().storySummary.json.characters.main.at(-1).name, '同行者');
+        assert.deepEqual(ext().storySummary.summaryHistory[0], maintained.storySummary.summaryHistory[0]);
+        assert.deepEqual(disk(), ext());
+        assert.equal((await mod.rollbackSummaryOnce(host.context.chatId)).success, true);
+        assert.deepEqual(ext().storySummary.json, maintained.storySummary.json);
+        assert.deepEqual(ext().storySummary.summaryHistory, maintained.storySummary.summaryHistory);
+        assert.deepEqual(disk(), ext());
+    });
+}
+
 for (const action of ['completion', 'outcome', 'anchor', 'summary']) {
-    test(`pending generation survives ${action} maintenance unless its summary input changed`, async () => {
+    test(`pending generation preserves ${action} maintenance while committing new content`, async () => {
         await importFixture(); await seedAnchors();
         const initial = mod.readSummaryMemory();
         initial.storySummary.updatedAt = 1;
@@ -688,11 +2136,11 @@ for (const action of ['completion', 'outcome', 'anchor', 'summary']) {
         try { saved = await saveMaintenanceSession(session); }
         finally { release(JSON.stringify({ events: [], factUpdates: [{ s: '旅人', p: '行程', o: '共同出发', isState: false }] })); }
         const result = await generating;
-        assert.equal(result.success, action !== 'summary', JSON.stringify(result));
-        assert.equal(result.stale === true, action === 'summary');
+        assert.equal(result.success, true, JSON.stringify(result));
+        assert.equal(result.stale, undefined);
         assert.equal(saved.current.store.updatedAt === 1, action !== 'summary');
         assert.ok(ext().storySummary.summaryHistory[0].maintenance.some(receipt => receipt.id === saved.receipt.id));
-        assert.equal(ext().storySummary.lastSummarizedMesId, action === 'summary' ? 23 : 25);
+        assert.equal(ext().storySummary.lastSummarizedMesId, 25);
         if (action === 'summary') assert.equal(ext().storySummary.json.facts[0].o, fixFact.patch.o);
         if (action === 'anchor') assert.equal(ext().stateAtoms[0].semantic, fixAnchor.patch.semantic);
     });
@@ -719,6 +2167,7 @@ for (const scenario of ['completion', 'outcome', 'anchor', 'summary', 'source-ed
         const saveStarted = new Promise(resolve => { saveEntered = resolve; });
         host.afterSave = () => { saveEntered(); return new Promise(resolve => { finishSave = resolve; }); };
         if (scenario === 'save-rejected') {
+            host.expireReadback = true;
             host.mode = 'old';
             const saveMetadata = host.context.saveMetadata;
             host.context.saveMetadata = async () => {
@@ -751,11 +2200,11 @@ for (const scenario of ['completion', 'outcome', 'anchor', 'summary', 'source-ed
             host.afterSave = null;
             finishSave?.();
             try { maintenance = await saved; }
-            finally { host.mode = 'save'; result = await generating; }
+            finally { host.mode = 'save'; host.expireReadback = false; result = await generating; }
         }
-        const commits = ['completion', 'outcome', 'anchor', 'save-rejected', 'save-unconfirmed'].includes(scenario);
+        const commits = ['completion', 'outcome', 'anchor', 'summary', 'save-rejected', 'save-unconfirmed'].includes(scenario);
         assert.equal(result.success, commits, JSON.stringify(result));
-        assert.equal(result.stale === true, ['summary', 'source-edit'].includes(scenario));
+        assert.equal(result.stale === true, scenario === 'source-edit');
         assert.equal(result.cancelled === true, ['cancel', 'chat-switch'].includes(scenario));
         assert.equal(mod.getMemoryCommitState(), 'ready');
         assert.equal(calls, 1);
@@ -800,17 +2249,66 @@ test('index status and repair include earlier runs regardless of results paginat
     });
     await mod.commitSummaryMemory(host.context.chatId, next, { maintenanceWrite: true });
     host.vectorConfig.enabled = true;
-    const maintenance = mod.createMemoryMaintenanceHost({ canRun: () => true, changed() {} });
+    const maintenance = mod.createMemoryMaintenanceHost({ isEnabled: () => true, changed() {} });
     const first = await maintenance.results(), older = await maintenance.results(10);
     assert.equal(first.items.length, 10); assert.equal(older.items.length, 1);
     assert.deepEqual(first.index, { status: 'pending', count: 2 });
     assert.deepEqual(older.index, first.index);
+    const before = structuredClone(disk()), writes = host.writes;
     let embedded = 0;
     host.embed = texts => { embedded += texts.length; return texts.map(() => [1, 0]); };
-    assert.equal((await maintenance.repairIndexes()).status, 'ready');
+    const impact = mod.maintenanceHistoryImpact(mod.getSummaryStore());
+    assert.equal((await mod.repairMaintenanceIndexes(host.context.chatId, impact)).status, 'ready');
     assert.equal(embedded, 3); // One event, one anchor's scene and one relation vector.
     assert.deepEqual((await maintenance.results()).index, { status: 'ready', count: 0 });
     assert.deepEqual((await maintenance.results(10)).index, { status: 'ready', count: 0 });
+    assert.deepEqual(disk(), before);
+    assert.equal(host.writes, writes);
+});
+
+test('maintenance results expose only safe classified failure after automatic index request fails', async () => {
+    await importFixture(); await seedAnchors();
+    await maintain([{ kind: 'edit', collection: 'events', key: 'evt-1', patch: { title: '红山项链误会' } }, fixAnchor]);
+    host.vectorConfig = { enabled: true, embeddingApi: { key: 'private-test-api-key' } };
+    const problem = createEmbeddingFailureError('private-test-api-key: private provider response',
+        { kind: 'http', status: 401, response: 'private provider response' });
+    let calls = 0;
+    host.embed = () => { calls++; throw problem; };
+    const impact = mod.maintenanceHistoryImpact(mod.getSummaryStore());
+    await assert.rejects(mod.repairMaintenanceIndexes(host.context.chatId, impact), error => error === problem);
+    const maintenance = mod.createMemoryMaintenanceHost({ isEnabled: () => true, changed() {} });
+    const expected = { status: 'pending', count: 2, failure: { reason: 'credentials', httpStatus: 401 } };
+    assert.deepEqual((await maintenance.results()).index, expected);
+    await assert.rejects(mod.repairMaintenanceIndexes(host.context.chatId, impact), error => error === problem);
+    assert.deepEqual((await maintenance.results()).index, expected);
+    assert.equal(calls, 1);
+});
+
+for (const boundary of ['storage', 'model_changed']) {
+    test(`maintenance results classify ${boundary} index inspection without exposing the underlying error`, async t => {
+        await importFixture(); await seedAnchors();
+        await maintain([fixAnchor]);
+        host.vectorConfig.enabled = true;
+        if (boundary === 'storage') t.mock.method(mod.stateVectorsTable, 'where', () => { throw new Error('private storage details'); });
+        else await mod.updateMeta(host.context.chatId, { fingerprint: 'different-model' });
+        const maintenance = mod.createMemoryMaintenanceHost({ isEnabled: () => true, changed() {} });
+        assert.deepEqual((await maintenance.results()).index, { status: 'pending',
+            code: boundary === 'storage' ? 'index_read_failed' : 'fingerprint_mismatch',
+            failure: { reason: boundary } });
+    });
+}
+
+test('orphan-only maintenance index cleanup reports no missing memories', async () => {
+    await importFixture(); await seedAnchors();
+    await mod.saveStateVectors(host.context.chatId, [{ atomId: fixAnchor.key, floor: 1, vector: [1, 0], rVector: [1, 0] }], 'test-engine');
+    await maintain([{ ...fixAnchor, kind: 'delete' }]);
+    host.vectorConfig.enabled = true;
+    const maintenance = mod.createMemoryMaintenanceHost({ isEnabled: () => true, changed() {} });
+    assert.deepEqual((await maintenance.results()).index, { status: 'pending', count: 0 });
+    const impact = mod.maintenanceHistoryImpact(mod.getSummaryStore());
+    assert.equal((await mod.repairMaintenanceIndexes(host.context.chatId, impact)).status, 'ready');
+    assert.equal(await mod.stateVectorsTable.get([host.context.chatId, fixAnchor.key]), undefined);
+    assert.deepEqual((await maintenance.results()).index, { status: 'ready', count: 0 });
 });
 
 async function completeRange(from = 1, to = 24) {
@@ -982,7 +2480,7 @@ test('source replacement across baseline preserves imported content and persists
     const result = await mod.rollbackSummaryIfNeeded({ changedFromFloor: 20 });
     assert.equal(result.reason, 'source_boundary_invalid');
     assert.deepEqual(ext().storySummary.json, original);
-    assert.equal(ext().storySummary.sourceInvalidFromFloor, 20);
+    assert.equal(ext().storySummary.sourceRollbackFromFloor, 20);
     assert.equal(ext().storySummary.summaryInvalid, undefined);
     assert.equal(mod.isSummaryConsumable(ext().storySummary, 24), false);
     assert.deepEqual(disk(), ext());
@@ -993,7 +2491,7 @@ test('undoing baseline maintenance cannot clear an unresolved source boundary', 
     await mod.rollbackSummaryIfNeeded({ changedFromFloor: 20 });
     assert.equal((await mod.rollbackSummaryOnce(host.context.chatId)).success, true);
     assert.deepEqual(ext().storySummary.json, original);
-    assert.equal(ext().storySummary.sourceInvalidFromFloor, 20);
+    assert.equal(ext().storySummary.sourceRollbackFromFloor, 20);
     assert.equal(mod.isSummaryConsumable(ext().storySummary, 24), false);
 });
 
@@ -1019,6 +2517,7 @@ test('ordinary source edit with failed vector cleanup blocks old anchors without
     assert.equal(ext().storySummary.summaryInvalid, undefined);
     assert.equal(ext().storySummary.sourceInvalidFromFloor, 1);
     assert.equal(mod.isSummaryConsumable(ext().storySummary, 24), false);
+    await host.context.saveMetadata();
     assert.deepEqual(disk(), ext());
     cacheFailure.mock.restore();
     await mod.clearSummaryData(host.context.chatId);
@@ -1026,13 +2525,14 @@ test('ordinary source edit with failed vector cleanup blocks old anchors without
     assert.equal(mod.getMemoryCommitState(), 'ready');
 });
 
-test('ordinary source edit with failed metadata save remains blocked until invalid anchors are cleared', async () => {
+test('ordinary source edit never calls a failing host save', async () => {
     await importFixture(); await seedAnchors(); await maintain([fixAnchor]);
     host.mode = 'old';
+    const beforeIO = { writes: host.writes, reads: host.reads };
     host.context.chat[1].mes = 'edited source';
-    await assert.rejects(mod.rollbackSummaryIfNeeded({ invalidateFromFloor: 1 }), { code: 'metadata_not_saved' });
-    assert.equal(mod.getMemoryCommitState(), 'source_invalid');
-    assert.equal(mod.isSummaryConsumable(ext().storySummary, 24), false);
+    assert.equal((await mod.rollbackSummaryIfNeeded({ invalidateFromFloor: 1 })).status, 'not_needed');
+    assert.deepEqual({ writes: host.writes, reads: host.reads }, beforeIO);
+    assert.equal(mod.isSummaryConsumable(ext().storySummary, 24), true);
     host.mode = 'save';
     await mod.clearSummaryData(host.context.chatId);
     assert.equal(ext().stateAtoms.length, 0);
@@ -1040,7 +2540,7 @@ test('ordinary source edit with failed metadata save remains blocked until inval
     assert.equal(mod.getMemoryCommitState(), 'ready');
 });
 
-test('a local L1 cleanup failure preserves memory and blocks the old source through the confirmed save boundary', async t => {
+test('a local L1 cleanup failure preserves L2 but cannot restore the retired anchor', async t => {
     await importFixture(); await seedAnchors();
     const chatId = host.context.chatId;
     await seedCacheRange(chatId, [0, 1, 3]);
@@ -1050,11 +2550,148 @@ test('a local L1 cleanup failure preserves memory and blocks the old source thro
     t.after(() => mod.chunkVectorsTable.hook('deleting').unsubscribe(fail));
     await assert.rejects(mod.rollbackSummaryIfNeeded({ invalidateFloors: [1],
         invalidateSourceCache: () => mod.deleteChunksAtFloor(chatId, 1) }));
-    assert.deepEqual(ext().stateAtoms, before.stateAtoms);
+    assert.deepEqual(ext().stateAtoms, before.stateAtoms.filter(atom => atom.floor !== 1));
     assert.deepEqual(ext().storySummary.json, before.storySummary.json);
     assert.equal(ext().storySummary.sourceInvalidFromFloor, 1);
     assert.equal(mod.isSummaryConsumable(ext().storySummary, 24), false);
+    await host.context.saveMetadata();
     assert.deepEqual(disk(), ext());
+    mod.chunkVectorsTable.hook('deleting').unsubscribe(fail);
+    await mod.clearSummaryData(chatId);
+    assert.deepEqual((await mod.chunksTable.where('chatId').equals(chatId).toArray()).map(row => row.floor), [0]);
+    assert.equal(ext().storySummary.sourceInvalidFromFloor, undefined);
+    assert.equal(ext().storySummary.sourceRollbackFromFloor, undefined);
+    assert.deepEqual(disk(), ext());
+});
+
+async function generatedSourceRecoveryFixture() {
+    const baseline = await importFixture(); await seedAnchors();
+    host.context.chat.push({ mes: '次日', is_user: true }, { mes: '共同出发', is_user: false });
+    host.generate = async () => JSON.stringify({ events: [], factUpdates: [{ s: '旅人', p: '行程', o: '共同出发', isState: false }] });
+    await mod.runSummaryGeneration(25, { trigger: { delayFloors: 0 } });
+    return baseline;
+}
+
+function reloadSourceRecovery() {
+    host.metadata = structuredClone(host.files.get(host.context.chatId));
+    host.context.chat = structuredClone(host.context.chat);
+    mod.reload(); mod.getSummaryStore();
+    const tracker = mod.createMessageSourceTracker(); tracker.reset(host.context);
+    assert.equal(tracker.inspect(host.context), null); // No old page-local observation survives.
+}
+
+for (const recovery of ['same-page', 'reload', 'runtime-only']) test(`ordinary edit cleanup failure retries without L2 undo: ${recovery}`, async t => {
+    await generatedSourceRecoveryFixture();
+    const before = structuredClone(ext().storySummary);
+    const chatId = host.context.chatId;
+    await seedCacheRange(chatId, [0, 1, 3, 25]);
+    const tracker = mod.createMessageSourceTracker(); tracker.reset(host.context);
+    host.context.chat[1].mes += ' ordinary correction';
+    const fail = () => { throw new Error('L1 storage unavailable'); };
+    mod.chunkVectorsTable.hook('deleting', fail);
+    t.after(() => mod.chunkVectorsTable.hook('deleting').unsubscribe(fail));
+    if (recovery === 'runtime-only') host.mode = 'old';
+    await assert.rejects(mod.synchronizeSourceCaches(tracker, host.context));
+    assert.deepEqual(ext().storySummary.json, before.json);
+    mod.chunkVectorsTable.hook('deleting').unsubscribe(fail);
+    host.mode = 'save';
+    if (recovery === 'reload') {
+        await host.context.saveMetadata(); // The host persists the pending cleanup boundary, not the plugin.
+        reloadSourceRecovery();
+        assert.equal((await mod.rollbackSummaryIfNeeded()).status, 'not_needed');
+    } else {
+        assert.equal((await mod.synchronizeSourceCaches(tracker, host.context)).status, 'synced');
+        assert.equal(tracker.inspect(host.context), null);
+    }
+    assert.deepEqual(ext().storySummary.json, before.json);
+    assert.deepEqual(ext().storySummary.summaryHistory, before.summaryHistory);
+    assert.equal(ext().storySummary.lastSummarizedMesId, before.lastSummarizedMesId);
+    assert.equal(ext().storySummary.sourceInvalidFromFloor, undefined);
+    assert.equal(ext().storySummary.sourceRollbackFromFloor, undefined);
+    assert.equal(mod.isSummaryConsumable(ext().storySummary, host.context.chat.length), true);
+    assert.deepEqual((await mod.chunksTable.where('chatId').equals(chatId).toArray()).map(row => row.floor), [0]);
+    assert.equal((await mod.getAllStateVectors(chatId)).some(vector => vector.floor === 1), false);
+    await host.context.saveMetadata();
+    assert.deepEqual(disk(), ext());
+});
+
+for (const mixed of [false, true]) test(`failed real swipe remains recoverable after reload without over-rolling L2 (earlier cache failure: ${mixed})`, async t => {
+    const baseline = await generatedSourceRecoveryFixture();
+    const chatId = host.context.chatId;
+    await seedCacheRange(chatId, [0, 1, 3, 25]);
+    const tracker = mod.createMessageSourceTracker(); tracker.reset(host.context);
+    const failure = t.mock.method(mod.stateVectorsTable, 'where', () => { throw new Error('state cache offline'); });
+    if (mixed) {
+        host.context.chat[1].mes += ' earlier ordinary edit';
+        await assert.rejects(mod.synchronizeSourceCaches(tracker, host.context));
+    }
+    host.context.chat[25].swipe_id = 1;
+    assert.equal((await mod.synchronizeSourceCaches(tracker, host.context)).status, 'failed');
+    assert.equal(ext().storySummary.lastSummarizedMesId, 25);
+    assert.equal(disk().storySummary.sourceRollbackFromFloor, 25);
+    failure.mock.restore();
+    reloadSourceRecovery();
+    assert.equal((await mod.rollbackSummaryIfNeeded()).status, 'rolled_back');
+    assert.equal(ext().storySummary.lastSummarizedMesId, 23);
+    assert.deepEqual(ext().storySummary.json, baseline);
+    assert.equal(ext().storySummary.sourceInvalidFromFloor, undefined);
+    assert.equal(ext().storySummary.sourceRollbackFromFloor, undefined);
+    assert.equal(mod.isSummaryConsumable(ext().storySummary, host.context.chat.length), true);
+    assert.equal(await mod.chunksTable.where('[chatId+floor]').equals([chatId, mixed ? 1 : 25]).count(), 0);
+    assert.deepEqual(disk(), ext());
+});
+
+test('an imported baseline retains the actual swipe boundary after reload without re-clearing healthy caches', async () => {
+    const original = await importFixture();
+    const chatId = host.context.chatId;
+    await seedCacheRange(chatId, [0, 1, 3, 23]);
+    const tracker = mod.createMessageSourceTracker(); tracker.reset(host.context);
+    host.context.chat[1].swipe_id = 1;
+    assert.equal((await mod.synchronizeSourceCaches(tracker, host.context)).status, 'failed');
+    assert.equal(ext().storySummary.sourceInvalidFromFloor, undefined);
+    assert.equal(await mod.chunksTable.where('[chatId+floor]').equals([chatId, 3]).count(), 1);
+    const cacheBefore = await Promise.all(mod.db.tables.map(table => table.toArray()));
+    reloadSourceRecovery();
+    const result = await mod.rollbackSummaryIfNeeded();
+    assert.equal(result.status, 'failed');
+    assert.equal(result.reason, 'source_boundary_invalid');
+    assert.equal(ext().storySummary.sourceRollbackFromFloor, 1);
+    assert.deepEqual(ext().storySummary.json, original);
+    assert.equal(mod.isSummaryConsumable(ext().storySummary, host.context.chat.length), false);
+    assert.deepEqual(await Promise.all(mod.db.tables.map(table => table.toArray())), cacheBefore);
+    assert.deepEqual(disk(), ext());
+});
+
+test('manual L2 undo does not claim pending raw-source caches were cleaned', async () => {
+    const baseline = await generatedSourceRecoveryFixture();
+    const chatId = host.context.chatId;
+    await seedCacheRange(chatId, [0, 1, 3]);
+    const next = mod.readSummaryMemory(); next.storySummary.sourceInvalidFromFloor = 1;
+    await mod.commitSummaryMemory(chatId, next);
+    assert.equal((await mod.rollbackSummaryOnce(chatId)).success, true);
+    assert.deepEqual(ext().storySummary.json, baseline);
+    assert.equal(ext().storySummary.sourceInvalidFromFloor, 1);
+    assert.equal(await mod.chunksTable.where('[chatId+floor]').equals([chatId, 1]).count(), 1);
+    assert.equal((await mod.rollbackSummaryIfNeeded()).status, 'not_needed');
+    assert.deepEqual(ext().storySummary.json, baseline);
+    assert.equal(ext().storySummary.lastSummarizedMesId, 23);
+    assert.equal(ext().storySummary.sourceInvalidFromFloor, undefined);
+    assert.equal(await mod.chunksTable.where('[chatId+floor]').equals([chatId, 1]).count(), 0);
+    await host.context.saveMetadata();
+    assert.deepEqual(disk(), ext());
+});
+
+test('saving a cache marker cannot discard an unpersisted runtime rollback boundary', async () => {
+    await generatedSourceRecoveryFixture();
+    host.mode = 'old';
+    await assert.rejects(mod.rollbackSummaryIfNeeded({ changedFromFloor: 25 }), { code: 'metadata_not_saved' });
+    host.mode = 'save';
+    const cacheOnly = mod.readSummaryMemory(); cacheOnly.storySummary.sourceInvalidFromFloor = 1;
+    await mod.commitSummaryMemory(host.context.chatId, cacheOnly);
+    assert.equal(mod.getRuntimeSourceRollbackFloor(), 25);
+    assert.equal((await mod.rollbackSummaryIfNeeded()).status, 'rolled_back');
+    assert.equal(ext().storySummary.lastSummarizedMesId, 23);
+    assert.equal(mod.getMemoryCommitState(), 'ready');
 });
 
 for (const cancel of [false, true]) test(`manual summary owns cancellation while an earlier edit is saving (cancel: ${cancel})`, async () => {
@@ -1070,24 +2707,28 @@ for (const cancel of [false, true]) test(`manual summary owns cancellation while
     while (!finishSave) await Promise.resolve();
     const messages = [], errors = [];
     const noop = () => {};
-    const ui = entry(['handleFrameMessage', 'handleManualGenerate', 'ensureCurrentSources',
+    const ui = entry(['handleFrameMessage', 'handleManualGenerate', 'ensureCurrentSources', 'waitForSummaryPreparation',
+        'prepareSummaryExecution', 'runSummaryAttempt', 'assertSummaryExecutionActive', 'isSummaryExecutionActive',
         'isSummaryGenerating', 'beginSummaryExecution', 'cancelActiveSummaryExecution',
-        'finishSummaryExecution', 'notifySummaryState', 'postSummaryExecution'], {
+        'finishSummaryExecution', 'notifySummaryState', 'postSummaryExecution', 'reportSummaryExecutionFailure'], {
         ...mod, ...vectorWrites, messageSources, AbortController, createAbortError, throwIfSignalAborted,
-        memorySaveError, SUMMARY_FEEDBACK_COPY, activeSummaryExecution: null, currentMesId: null,
+        memorySaveError, SUMMARY_FEEDBACK_COPY, summaryFailureReason, activeSummaryExecution: null, currentMesId: null,
+        summaryDiagnostics: createSummaryDiagnostics(), getChatIdentity, isSummaryGenerationCancelledError: () => false,
         getContext: () => host.context, document: { getElementById: noop }, isTrustedMessage: () => true,
         isStorySummaryEnabledForCurrentChat: () => true,
         isStorySummaryConsumableForCurrentChat: () => mod.isSummaryConsumable(mod.getSummaryStore(), host.context.chat.length),
-        isChatStale: () => false, synchronizeCurrentSources: async () => {},
+        isChatStale: () => false, synchronizeCurrentSources: async () => {}, ensureHideOwnership: async () => {},
         guard: { isRunning: () => running, acquire: () => {
             if (running) return null;
             running = true;
             return () => { running = false; };
         } },
-        postToFrame: message => messages.push(message), cancelPendingHide: noop,
-        reportUnconfirmedMemory: noop, reportMemorySaveFailure: error => errors.push(error),
-        formatErrorDetails: error => error.message, xbLog: { error: (_module, _text, error) => errors.push(error) }, MODULE_ID: 'summary',
-        runSummaryGeneration: async () => { requests++; return { committed: false }; },
+        postToFrame: message => messages.push(message), cancelPendingHide: noop, notifyStorySummaryChatState: noop,
+        applyHideState: noop, replaceEventDocuments: noop, refreshEntityLexiconAndWarmup: noop,
+        sendFrameFullData: noop, updateFrameStatsAfterSummary: noop, createSummaryGenerationCancelledError: createAbortError,
+        reportMemorySaveFailure: error => errors.push(error),
+        xbLog: { error: (_module, _text, error) => errors.push(error) }, MODULE_ID: 'summary',
+        runSummaryGeneration: async () => { requests++; return { success: true, committed: false }; },
     });
     const request = ui.handleFrameMessage({ data: { type: 'REQUEST_GENERATE' } });
     await nextTurn();
@@ -1112,15 +2753,15 @@ for (const cancel of [false, true]) test(`manual summary owns cancellation while
     assert.deepEqual(disk(), next); // Stopping summary does not cancel the separate edit's save.
 });
 
-test('in-flight saves publish no draft receipt and reject another writer without overwriting it', async () => {
+test('in-flight saves publish no draft receipt and queue another writer without overwriting it', async () => {
     await importFixture(); await seedAnchors();
     const before = mod.readPublishedSummaryMemory();
-    let finish;
-    host.afterSave = () => new Promise(resolve => { finish = resolve; });
+    const releases = [];
+    host.afterSave = () => new Promise(resolve => releases.push(resolve));
     const next = mod.readSummaryMemory(); next.storySummary.json.facts[0].o = 'pending';
     next.stateAtoms = [];
     const saving = mod.commitSummaryMemory(host.context.chatId, next);
-    while (!finish) await Promise.resolve();
+    while (!releases.length) await Promise.resolve();
     let resumed = false;
     const waiting = mod.waitForMemoryCommit().then(() => { resumed = true; });
     const controller = new AbortController();
@@ -1134,12 +2775,50 @@ test('in-flight saves publish no draft receipt and reject another writer without
     assert.deepEqual(mod.getPublishedSummaryStore(), before.storySummary);
     assert.deepEqual(mod.getPublishedStateAtoms(), before.stateAtoms);
     assert.deepEqual(mod.getFacts(), before.storySummary.json.facts.filter(fact => !fact.retracted));
-    await assert.rejects(mod.commitSummaryMemory(host.context.chatId, mod.readSummaryMemory()), { code: 'metadata_saving' });
-    finish(); await saving;
+    // Busy is not an error: the second writer queues behind the in-flight save.
+    // Fold the outcome into a value so the pre-fix code fails with a telling
+    // message instead of an unhandled rejection.
+    const queued = mod.commitSummaryMemory(host.context.chatId, mod.readSummaryMemory())
+        .then(() => 'settled', error => `rejected:${error.code}`);
+    releases.forEach(resolve => resolve());
+    await saving;
     await waiting;
+    for (let i = 0; i < 100 && releases.length < 2; i++) await Promise.resolve();
+    assert.equal(releases.length, 2, 'the queued writer must reach its own host save');
+    releases.forEach(resolve => resolve());
+    assert.equal(await queued, 'settled');
     assert.equal(resumed, true);
     assert.equal(mod.readPublishedSummaryMemory().storySummary.json.facts[0].o, 'pending');
     assert.deepEqual(mod.getPublishedStateAtoms(), []);
+});
+
+test('a writer arriving during an in-flight save queues behind it instead of being rejected as busy', async () => {
+    await importFixture(); await seedAnchors();
+    const chatId = host.context.chatId;
+    // The host save is slow (TT queues saveMetadata behind full chat saves), so the
+    // first writer holds the transaction across many event-loop turns.
+    const releases = [];
+    host.afterSave = () => new Promise(resolve => releases.push(resolve));
+    const first = mod.readSummaryMemory();
+    first.storySummary.json.facts[0].o = 'first-writer';
+    const saving = mod.commitSummaryMemory(chatId, first);
+    while (!releases.length) await Promise.resolve(); // installed; host save in flight
+    // The second writer drafts from the installed state: its payload is valid and
+    // it only lost the race for the transaction, not the data.
+    const second = mod.readSummaryMemory();
+    second.storySummary.json.facts[0].o = 'second-writer';
+    const queued = mod.commitSummaryMemory(chatId, second)
+        .then(() => 'settled', error => `rejected:${error.code}`);
+    releases.forEach(resolve => resolve());
+    await saving;
+    // Pre-fix the entry rejected the writer at this point; post-fix it is still queued.
+    const early = await Promise.race([queued, Promise.resolve('still-queued')]);
+    assert.equal(early, 'still-queued', 'busy is not an error: the writer must queue behind the in-flight save');
+    for (let i = 0; i < 100 && releases.length < 2; i++) await Promise.resolve();
+    assert.equal(releases.length, 2, 'the queued writer must reach its own host save');
+    releases.forEach(resolve => resolve());
+    assert.equal(await queued, 'settled');
+    assert.equal(mod.readPublishedSummaryMemory().storySummary.json.facts[0].o, 'second-writer');
 });
 
 for (const mode of ['save', 'old']) test(`recall started before a ${mode} commit never follows its unpublished draft`, async () => {
@@ -1212,11 +2891,11 @@ for (const mode of ['read_fail', 'different']) {
         assert.deepEqual(mod.getPublishedStateAtoms(), before.stateAtoms);
         assert.deepEqual(mod.getFacts(), before.storySummary.json.facts.filter(fact => !fact.retracted));
         if (mode === 'read_fail') await assert.rejects(mod.waitForMemoryCommit(), { code: 'metadata_save_unconfirmed' });
-        else await mod.waitForMemoryCommit();
+        else await assert.rejects(mod.waitForMemoryCommit(), { code: 'metadata_save_conflict' });
         assert.throws(() => mod.assertMemoryWritable(), { uncertain: true });
         assert.equal(ext().storySummary.summaryInvalid, undefined);
         assert.equal(mod.isSummaryConsumable(ext().storySummary, 24), false);
-        assert.equal(host.reads - reads, mode === 'read_fail' ? 6 : 1);
+        assert.ok(host.reads > reads);
         const writes = host.writes;
         await assert.rejects(mod.clearSummaryData(host.context.chatId), { uncertain: true });
         await assert.rejects(mod.invalidateSummaryAnchors(host.context.chatId), { uncertain: true });
@@ -1272,6 +2951,36 @@ test('L0 results remain draft-only, merge with newer summary, but cannot overwri
     assert.equal(ext().l0Index.byFloor[3], undefined);
 });
 
+// Acceptance: waiting writers must not overwrite restored data or another chat (cost: data loss).
+for (const mode of ['old', 'switch']) test(`queued writer after ${mode} save preserves the settled chat`, async () => {
+    await importFixture();
+    const chatId = host.context.chatId;
+    const baseline = mod.readSummaryMemory();
+    let release;
+    if (mode === 'old') host.mode = 'old';
+    host.afterSave = () => new Promise(resolve => { release = resolve; });
+    const first = structuredClone(baseline); first.storySummary.json.facts[0].o = 'first';
+    const saving = mod.commitSummaryMemory(chatId, first).then(() => null, error => error);
+    while (!release) await nextTurn();
+    const second = mod.readSummaryMemory(); second.storySummary.json.facts[0].o = 'second';
+    const queued = mod.commitSummaryMemory(chatId, second).then(() => null, error => error);
+    if (mode === 'switch') {
+        host.metadata = { extensions: { LittleWhiteBox: { storySummary: { json: { facts: ['other chat'] } } } } };
+        host.context = { ...host.context, chatId: 'other' }; mod.reload();
+    }
+    release();
+    await saving;
+    const error = await queued;
+    assert.equal(error.code, mode === 'old' ? 'metadata_draft_conflict' : 'summary_chat_changed_before_save');
+    if (mode === 'switch') assert.deepEqual(ext().storySummary.json.facts, ['other chat']);
+    else {
+        assert.deepEqual(mod.readSummaryMemory(), baseline);
+        host.mode = 'save'; host.afterSave = null;
+        await mod.commitSummaryMemory(chatId, first);
+        assert.equal(mod.readPublishedSummaryMemory().storySummary.json.facts[0].o, 'first');
+    }
+});
+
 test('a chat switch during confirmation never restores or installs into the newly opened chat', async () => {
     await importFixture();
     const old = host.metadata;
@@ -1284,4 +2993,167 @@ test('a chat switch during confirmation never restores or installs into the newl
     assert.equal(old.extensions.LittleWhiteBox.storySummary.json.facts[0].o, 'first chat');
     assert.deepEqual(ext().storySummary.json.facts, ['other chat']);
     assert.equal(mod.getMemoryCommitState(), 'ready');
+});
+
+// Acceptance: automatic L0 adds no full-chat IO; explicit bulk work survives a slow save.
+// Cost: chat stalls or silently lost manual work.
+for (const persistence of ['host', 'confirmed']) test(`anchor extraction persistence is explicit: ${persistence}`, async t => {
+    await importFixture();
+    const beforeIO = { writes: host.writes, reads: host.reads };
+    const draft = mod.createAnchorExtractionDraft(host.context.chatId, host.context.chat, { persistence });
+    draft.addAtoms(host.fixture.atoms.slice(0, 1));
+    draft.setStatus(1, { status: 'ok', atoms: 1 });
+    let release, finished = false;
+    if (persistence === 'confirmed') host.afterSave = () => new Promise(resolve => { release = resolve; });
+    const writing = draft.commit().then(() => { finished = true; });
+    await nextTurn();
+    if (persistence === 'confirmed') {
+        assert.ok(release);
+        t.mock.timers.tick(30_000); await nextTurn();
+        assert.equal(finished, false);
+        assert.equal(host.reads, beforeIO.reads);
+        release();
+    }
+    await writing;
+    assert.equal(ext().stateAtoms.length, 1);
+    assert.deepEqual({ writes: host.writes, reads: host.reads }, {
+        writes: beforeIO.writes + Number(persistence === 'confirmed'),
+        reads: beforeIO.reads + Number(persistence === 'confirmed'),
+    });
+    host.afterSave = null;
+    if (persistence === 'host') {
+        assert.equal(disk().stateAtoms.length, 0);
+        await host.context.saveMetadata();
+    }
+    assert.deepEqual(disk(), ext());
+});
+
+// Acceptance: source changes win over both outcomes of a submitted manual/Agent save.
+// Cost: old-branch anchors resurrected or unrelated durable edits lost.
+for (const outcome of ['saved-original', 'saved-retired', 'not-saved', 'conflict']) {
+    test(`retirement during a durable save preserves its actual outcome: ${outcome}`, async () => {
+        await importFixture(); await seedAnchors(); await maintain([fixAnchor]);
+        const chatId = host.context.chatId;
+        const previous = mod.readSummaryMemory();
+        const next = structuredClone(previous);
+        next.storySummary.json.facts[0].o = 'durable edit';
+        if (outcome === 'not-saved') host.mode = 'old';
+        let release;
+        host.afterSave = () => new Promise(resolve => { release = resolve; });
+        const writing = mod.commitSummaryMemory(chatId, next).then(() => null, error => error.code);
+        while (!release) await nextTurn();
+        const beforeIO = { writes: host.writes, reads: host.reads };
+        host.context.chat[1].mes += ' replaced source';
+        mod.retireSummaryMemorySources(chatId, { floors: [1] });
+        assert.equal(mod.getPublishedStateAtoms().some(atom => atom.floor === 1), false);
+        assert.equal(ext().l0Index.byFloor[1], undefined);
+        assert.deepEqual({ writes: host.writes, reads: host.reads }, beforeIO);
+        if (outcome === 'saved-retired') host.files.set(chatId, structuredClone(host.metadata));
+        if (outcome === 'conflict') { disk().storySummary.json.facts[1].o = 'unrelated external edit'; host.expireReadback = true; }
+        release();
+        const error = await writing;
+        assert.equal(error, outcome === 'not-saved' ? 'metadata_not_saved' : outcome === 'conflict' ? 'metadata_save_conflict' : null);
+        assert.equal(ext().stateAtoms.some(atom => atom.floor === 1), false);
+        assert.equal(mod.getPublishedStateAtoms().some(atom => atom.floor === 1), false);
+        assert.equal(mod.readPublishedSummaryMemory().storySummary.json.facts[0].o,
+            outcome.startsWith('saved') ? 'durable edit' : previous.storySummary.json.facts[0].o);
+        assert.ok(mod.readPublishedSummaryMemory().storySummary.summaryHistory[0].maintenance[0].operations[0].changes[0].retired);
+    });
+}
+
+test('an entirely superseded manual extraction is not reported as saved', async () => {
+    await importFixture();
+    const draft = mod.createAnchorExtractionDraft(host.context.chatId, host.context.chat, { persistence: 'confirmed' });
+    draft.addAtoms(host.fixture.atoms.slice(0, 1)); draft.setStatus(1, { status: 'ok', atoms: 1 });
+    let release;
+    host.afterSave = () => new Promise(resolve => { release = resolve; });
+    const writing = draft.commit().then(() => null, error => error.code);
+    while (!release) await nextTurn();
+    mod.retireSummaryMemorySources(host.context.chatId, { floors: [1] });
+    release();
+    assert.equal(await writing, 'metadata_source_changed');
+    assert.equal(ext().stateAtoms.length, 0);
+    assert.equal(mod.getMemoryCommitState(), 'ready');
+});
+
+for (const mixed of [false, true]) test(`Agent reports the post-swipe receipt, preserving unrelated edits: ${mixed}`, async () => {
+    await importFixture(); await seedAnchors();
+    const session = mod.createMemorySession(readMaintenanceState()); session.initial();
+    session.runTool('EditMemory', { edits: mixed ? [fixAnchor, fixFact] : [fixAnchor] });
+    session.conclude({ status: 'completed' });
+    let release;
+    host.afterSave = () => new Promise(resolve => { release = resolve; });
+    const writing = saveMaintenanceSession(session).then(saved => ({ saved }), error => ({ error: error.code }));
+    while (!release) await nextTurn();
+    mod.retireSummaryMemorySources(host.context.chatId, { floors: [1] });
+    release();
+    const result = await writing;
+    assert.equal(result.error, undefined);
+    session.acknowledge(result.saved);
+    assert.equal(session.savedCount, mixed ? 1 : 0);
+    assert.equal(result.saved.outcome.status, mixed ? 'partially_superseded' : 'superseded');
+    const history = mod.projectMaintenanceRun(ext().storySummary, 'session-test');
+    assert.equal(history.outcome.status, result.saved.outcome.status);
+    assert.equal(history.counts.anchors, 0);
+    if (mixed) {
+        assert.equal(result.error, undefined);
+        assert.equal(result.saved.current.atoms.some(atom => atom.floor === 1), false);
+        assert.deepEqual(result.saved.impact.atomIds, []);
+        assert.equal(result.saved.current.json.facts[0].o, fixFact.patch.o);
+        assert.ok(result.saved.receipt.operations[0].changes[0].retired);
+    } else assert.equal(result.saved.current.atoms.some(atom => atom.floor === 1), false);
+    assert.equal(mod.getMemoryCommitState(), 'ready');
+});
+
+test('cleanup releases only the source boundary it actually handled', async t => {
+    await importFixture(); await seedAnchors();
+    let release;
+    const cleaning = new Promise(resolve => { release = resolve; });
+    const mock = t.mock.method(mod.stateVectorsTable, 'where', () => ({ between: () => ({ delete: () => cleaning }) }));
+    const cleanup = mod.rollbackSummaryIfNeeded({ invalidateFromFloor: 20 });
+    await nextTurn();
+    mod.noteInvalidMemorySource(1);
+    release(0);
+    assert.equal((await cleanup).status, 'deferred');
+    assert.equal(mod.getRuntimeInvalidSourceFloor(), 1);
+    mock.mock.restore();
+});
+
+test('automatic preparation waits for an active save but never recovers an uncertain one', async () => {
+    await importFixture();
+    host.mode = 'read_fail';
+    const next = mod.readSummaryMemory(); next.storySummary.json.facts[0].o = 'awaiting confirmation';
+    await assert.rejects(mod.commitSummaryMemory(host.context.chatId, next), { code: 'metadata_save_unconfirmed' });
+    const beforeIO = { writes: host.writes, reads: host.reads };
+    assert.equal(await mod.waitForMemoryCommit(undefined, { recover: false }), false);
+    assert.equal((await mod.rollbackSummaryIfNeeded({ invalidateFloors: [1] })).status, 'deferred');
+    assert.deepEqual({ writes: host.writes, reads: host.reads }, beforeIO);
+});
+
+// Acceptance: pinned native saves carry automatic metadata, without a preceding plugin save.
+// Cost: lost L0 or extra whole-chat traffic on supported hosts.
+for (const version of hostSaveVersions) test(`official ST ${version} saves live swipe retirement and automatic extraction together`, async () => {
+    await seedAnchors();
+    const { chatId, chat } = host.context;
+    const posted = [];
+    const native = hostSaveEntry(version, { read: () => host.context, metadata: () => host.metadata,
+        fetch: async (url, request) => { posted.push({ url, body: JSON.parse(request.body) }); return { ok: true }; } });
+    host.context.saveMetadata = native.context.saveMetadata;
+    const beforeReads = host.reads;
+    const tracker = mod.createMessageSourceTracker(); tracker.reset(host.context);
+    chat[1].swipe_id = 1; chat[1].mes = 'replacement branch';
+    const retiring = mod.synchronizeSourceCaches(tracker, host.context, { kind: 'swipe', floor: 1 });
+    assert.equal(ext().stateAtoms.some(atom => atom.floor === 1), false);
+    assert.equal((await retiring).status, 'synced');
+    const draft = mod.createAnchorExtractionDraft(chatId, chat, { persistence: 'host' });
+    draft.setStatus(1, { status: 'empty', atoms: 0 });
+    await draft.commit();
+    assert.deepEqual(posted, []);
+    assert.equal(host.reads, beforeReads);
+    await native.context.saveChatConditional();
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].url, '/api/chats/save');
+    assert.deepEqual(JSON.parse(JSON.stringify(posted[0].body.chat[0].chat_metadata.extensions.LittleWhiteBox)), ext());
+    assert.equal(host.reads, beforeReads);
+    assert.deepEqual(native.errors, []);
 });

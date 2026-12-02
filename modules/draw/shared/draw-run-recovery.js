@@ -15,17 +15,7 @@ export const DrawRunRecoveryAction = Object.freeze({
     REQUEST_CANCEL: 'request_cancel',
     CLEAR_MISSING_MARKER: 'clear_missing_marker',
     SETTLE_TERMINAL: 'settle_terminal',
-});
-
-export const DrawRunAdoptionRecoveryStatus = Object.freeze({
-    COMPLETED: 'completed',
-    LEASE_ACTIVE: 'lease_active',
-    BLOCKED: 'blocked',
-});
-
-export const DrawRunPendingAdoptionAction = Object.freeze({
-    WAIT_FOR_TARGET: 'wait_for_target',
-    FALLBACK_TO_GALLERY: 'fallback_to_gallery',
+    SETTLE_CANCELLATION: 'settle_cancellation',
 });
 
 export const DRAW_RUN_BLOCKED_RETRY_MS = 15_000;
@@ -74,6 +64,7 @@ export function planDrawRunRecovery({
     records = [],
     farewells = [],
     currentChatId = '',
+    acknowledgedRunIds = new Set(),
     now = Date.now(),
 } = {}) {
     const activeChatId = String(currentChatId || '');
@@ -97,6 +88,8 @@ export function planDrawRunRecovery({
             : null;
         if (run) claimedRuns.add(runId);
 
+        // Released upstream markers carried cancellation intent in the chat.
+        // Read it until that run is reconciled; new cancellations use the exact-set journal.
         const cancellationRequested = Number(markerEntry.marker?.cancelRequestedAt) > 0;
         const cancellationReachedBackend = Number(run?.cancelRequestedAt) > 0;
         if (cancellationRequested && run && !cancellationReachedBackend
@@ -140,6 +133,16 @@ export function planDrawRunRecovery({
                 ? planPendingAdoption({ markerEntry, run, record, runFarewell, now })
                 : { action: DrawRunRecoveryAction.RECOVER_ADOPTION };
             plan.push({ ...decision, markerEntry, run, record, runFarewell, jobFarewell });
+            continue;
+        }
+        // The atomic cancellation ACK fences late POSTs and future child creation.
+        // An undispatched run need not finish unwinding its Planner to release UI.
+        // Existing adoption/delivery records above still own every possible image.
+        if ((acknowledgedRunIds.has(runId) || cancellationReachedBackend)
+            && !run?.childJobId && !run?.handoffManifest
+            && !TERMINAL_STATES.has(run?.state) && !HANDOFF_STATES.has(run?.state)) {
+            plan.push({ action: DrawRunRecoveryAction.SETTLE_CANCELLATION,
+                markerEntry, run, record, runFarewell, jobFarewell });
             continue;
         }
         if (!run) {
@@ -228,29 +231,6 @@ export function planDrawRunRecovery({
         !claimedRuns.has(run.id) && !recordsByOrigin.has(run.id)
     ));
     return { plan, unclaimed };
-}
-
-export function planPendingAdoptionRecovery({ persistedMarkerPresent } = {}) {
-    if (typeof persistedMarkerPresent !== 'boolean') {
-        throw new TypeError('Draw Run pending adoption 缺少持久化 marker 判定');
-    }
-    return persistedMarkerPresent
-        ? { action: DrawRunPendingAdoptionAction.WAIT_FOR_TARGET, reason: 'marker_present' }
-        : {
-            action: DrawRunPendingAdoptionAction.FALLBACK_TO_GALLERY,
-            delivery: { mode: 'gallery', reason: 'target_missing' },
-        };
-}
-
-export function planDrawRunAdoptionRetry(outcome, { now = Date.now() } = {}) {
-    if (outcome?.status === DrawRunAdoptionRecoveryStatus.COMPLETED) return null;
-    if (outcome?.status === DrawRunAdoptionRecoveryStatus.LEASE_ACTIVE) {
-        const leaseExpiresAt = Number(outcome.leaseExpiresAt);
-        if (Number.isFinite(leaseExpiresAt) && leaseExpiresAt > now) {
-            return Math.max(100, leaseExpiresAt - now + 10);
-        }
-    }
-    return DRAW_RUN_BLOCKED_RETRY_MS;
 }
 
 export function planDrawRunPollDelay(plan = [], { now = Date.now() } = {}) {

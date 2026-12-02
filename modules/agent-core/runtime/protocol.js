@@ -1,4 +1,5 @@
-import { repairLooseToolArguments } from './loose-tool-arguments.js';
+import { hasTrailingArgumentData, repairLooseToolArguments } from './loose-tool-arguments.js';
+import { TOOL_ARGUMENTS_INVALID } from './tool-arguments.js';
 
 function normalizeToolCallArguments(toolCall = {}) {
     const name = String(toolCall?.name || '').trim();
@@ -96,11 +97,27 @@ export function extractGoogleProviderToolCalls(providerPayload, options = {}) {
 }
 
 export function resolveResultToolCalls(result = {}, providerConfig = {}, options = {}) {
+    // Neither a cut-off reply nor concatenated argument objects can authorize a
+    // repaired call (or reach callers that default failed JSON parsing to {}).
+    for (const call of Array.isArray(result.toolCalls) ? result.toolCalls : []) {
+        if (result.completion === 'incomplete'
+            || typeof call.arguments === 'string' && hasTrailingArgumentData(call.arguments.trim())) {
+            try {
+                const args = typeof call.arguments === 'string' ? JSON.parse(call.arguments) : call.arguments;
+                if (!args || typeof args !== 'object' || Array.isArray(args)) { throw new TypeError('Expected an argument object'); }
+            } catch (cause) {
+                const error = new Error('Model tool arguments are incomplete or invalid.', { cause });
+                error.code = TOOL_ARGUMENTS_INVALID;
+                error.toolCallId = call.id;
+                throw error;
+            }
+        }
+    }
     const directToolCalls = normalizeToolCalls(result?.toolCalls, options);
     if (directToolCalls.length) return directToolCalls;
 
     const provider = String(result?.provider || providerConfig?.provider || '').toLowerCase();
-    if (provider !== 'google') return [];
+    if (provider !== 'google' && provider !== 'google-vertex') return [];
     return normalizeToolCalls(extractGoogleProviderToolCalls(result?.providerPayload, options), options);
 }
 
@@ -123,6 +140,21 @@ export function buildProviderAssistantToolCallMessage(result = {}, toolCalls = [
                 arguments: toolCall.arguments,
             },
         })),
+    };
+}
+
+// A client-written summary changes the prefix bound into Anthropic signatures.
+// Apply only to turns carried across that edit; new and unedited turns keep all
+// thinking. Keep text/tool_use and other providers' native payloads untouched.
+// https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#custom-compaction-on-the-client
+export function dropInvalidatedThinkingFromMessage(message) {
+    const content = message?.providerPayload?.anthropicContent;
+    if (!Array.isArray(content)) return message;
+    return {
+        ...message,
+        providerPayload: { ...message.providerPayload,
+            anthropicContent: content.filter(block => !['thinking', 'redacted_thinking'].includes(block?.type)),
+        },
     };
 }
 

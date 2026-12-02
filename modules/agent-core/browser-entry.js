@@ -12,6 +12,7 @@ export {
 } from './provider-resolution.js';
 export { createAgentAdapter } from './provider-config.js';
 export { redactRequestSecrets } from './adapters/request-inspection.js';
+export { TOOL_PROTOCOL_MARKER } from './adapters/tool-protocol-marker.js';
 export {
     getReasoningEffortOptions,
     getReasoningModeOptions,
@@ -27,4 +28,5 @@ export {
     buildProviderToolResultMessage,
     resolveResultToolCalls,
 } from './runtime/protocol.js';
+export { createPublicAgentApi } from './public-api.js';
 export { setHostChatCompletionsRequestHeadersProvider } from '../../shared/host-llm/chat-completions/client.js';

@@ -274,3 +274,23 @@ export async function readChatAndConfirm({
     const confirmed = await verify(persistedChat, target);
     return { target, persistedChat, confirmed: confirmed === true };
 }
+
+// ─── 以下三个导出随上游 3.3.0 引入：对已保存聊天行的只读回放（恢复/整楼删除链路用）。
+// 与上方重量级保存确认机制并存：读侧不持锁、不写盘。
+
+export async function readSavedChatRows(target, headers) {
+    const response = await fetch(target.endpoint, { method: 'POST', headers, body: JSON.stringify(target.body) });
+    if (!response.ok) throw new Error(`Chat read failed (HTTP ${response.status})`);
+    return response.json();
+}
+
+export async function readSavedChatBranch(target, headers, messageId, swipe) {
+    return savedChatBranch(await readSavedChatRows(target, headers), messageId, swipe);
+}
+
+export function savedChatBranch(rows, messageId, swipe) {
+    const saved = Array.isArray(rows) && rows[messageId + (rows[0] && 'chat_metadata' in rows[0] ? 1 : 0)];
+    if (!saved) return null;
+    return (saved.swipe_id ?? 0) === swipe ? saved
+        : { mes: saved.swipes?.[swipe], extra: saved.swipe_info?.[swipe]?.extra };
+}

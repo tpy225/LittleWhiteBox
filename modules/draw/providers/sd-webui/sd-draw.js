@@ -1,3 +1,6 @@
+import { validateDrawInput } from '../../shared/public-api.js';
+import { runPublicImageJob } from '../../shared/public-image-job.js';
+import { MediaApiError } from '../../../../shared/media-api.js';
 import {
     getCardPreview,
     storePreview,
@@ -3966,3 +3969,39 @@ export function cleanupSdDraw() {
 }
 
 export { classifyError, findLastAIMessageId };
+
+// ═══ 对外公共生图适配器（供 plugin-entry 的 createDrawPublicApi 使用，随上游 3.2.x 引入）
+export const sdPublicGeneration = {
+    presetsKey: 'presets', selectedKey: 'selectedPresetId',
+    snapshot() {
+        return settingsLoaded && settingsCache ? structuredClone(settingsCache)
+            : SdDrawStorage.getStrict(SERVER_FILE_KEY, null).then(saved => normalizeSettings(saved || {}));
+    },
+    generate(request, settings, { signal, onProgress }) {
+        const defaults = getEffectiveParams(settings);
+        validateDrawInput(request, defaults);
+        if (!settings.host) throw new MediaApiError('not_configured');
+        const params = getEffectiveParams(settings, request.params || {});
+        const characters = request.characterPrompts || [];
+        const prompt = joinTags(request.positivePrefix ?? params.positivePrefix, request.prompt, ...characters.map(item => item.prompt));
+        const negativePrompt = request.negativePrompt ?? joinTags(params.negativePrefix, ...characters.map(item => item.uc));
+        let payload;
+        try { payload = buildSdImageRequest({ prompt, negativePrompt, params }); }
+        catch (cause) { throw new MediaApiError('invalid_request', { cause }); }
+        for (const [field, value] of Object.entries(request.params || {})) {
+            const compiled = field === 'clip_skip' ? payload.override_settings?.CLIP_stop_at_last_layers : payload[field];
+            if (typeof value === 'number' && compiled !== undefined && value !== compiled) throw new MediaApiError('invalid_request', { field: `params.${field}` });
+        }
+        return sdImageRequestQueue.enqueue(() => settings.useImageBackendJobs
+            ? runPublicImageJob(sdBackendJobsClient, {
+                provider: 'sd-webui', context: { url: settings.host, auth: settings.auth },
+                delay: { min: SD_REQUEST_DELAY_MS, max: SD_REQUEST_DELAY_MS },
+                items: [{ request: { payload, resultMode: 'all' }, timeout: settings.timeout }],
+            }, { signal, onProgress })
+            : requestSdImage({ payload, generationConfig: settings, signal, allResults: true }), {
+            signal, scope: 'public',
+            onQueued: data => onProgress?.({ state: 'queued', ...data }),
+            onStart: () => onProgress?.({ state: 'generating' }),
+        });
+    },
+};

@@ -1,4 +1,3 @@
-/* eslint-env node */
 import fs from 'node:fs';
 import path from 'node:path';
 import ignore from 'ignore';
@@ -22,4 +21,12 @@ export function collectWorkspaceFiles(root, extensions, ignoredDirectories = new
 
     walk(root);
     return files;
+}
+
+// The source boundary is shared by lint, tests, type checking and page discovery.
+export function collectSourceFiles(root, extensions) {
+    const matcher = ignore().add(fs.readFileSync(path.join(root, '.sourceignore'), 'utf8'));
+    return collectWorkspaceFiles(root, extensions)
+        .filter(file => !matcher.ignores(path.relative(root, file).split(path.sep).join('/')))
+        .sort();
 }

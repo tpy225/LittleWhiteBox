@@ -1,4 +1,5 @@
-import { requireResponseCompletion } from '../runtime/response-completion.js';
+import { readResponseCompletion } from '../runtime/response-completion.js';
+import { buildSamplingParameters } from '../sampling.js';
 import {
     assertHostChatCompletionsClient,
     browserHostChatCompletionsClient,
@@ -13,11 +14,11 @@ import {
     shouldOmitTemperatureForReasoning,
 } from '../reasoning-capabilities.js';
 import { isReasoningOutputVisible } from '../reasoning-config.js';
+import { prepareGeminiRelayRequest } from './gemini-relay.js';
 import {
     accumulateStreamedAssistantSnapshot,
     applyOpenAICompatibleReasoningControls,
     assertSignedToolCallsIntact,
-    buildTaggedToolCallDraft,
     buildToolCallResultsFromOpenAI,
     buildNativeMessages,
     buildProviderPayload,
@@ -25,12 +26,11 @@ import {
     buildTaggedMessages,
     captureRawAssistantMessage,
     extractResponseTaggedToolCalls,
-    extractThinkTaggedContent,
+    analyzeAssistantText,
     extractThoughtsFromMessage,
     flattenTextContent,
     getStreamedSnapshotText,
     getStreamedSnapshotToolCalls,
-    stripTaggedToolCallsForDisplay,
 } from './openai-compatible.js';
 
 function emitStreamProgress(task, payload, effectiveReasoning) {
@@ -46,16 +46,17 @@ function emitStreamProgress(task, payload, effectiveReasoning) {
 }
 
 function cleanTextForToolMode(content, standardToolCalls = [], streaming = false) {
-    const thinkTagged = extractThinkTaggedContent(content);
+    const thinkTagged = analyzeAssistantText(content, { streaming });
     return {
         thinkTagged,
         cleanedText: standardToolCalls.length
             ? thinkTagged.cleaned
-            : stripTaggedToolCallsForDisplay(thinkTagged.cleaned, { streaming }),
+            : thinkTagged.text,
     };
 }
 
 function isMalformedNativeToolHostError(error) {
+    if (error?.code === 'AGENT_PROVIDER_ERROR') return false;
     const message = String(error?.message || error || '');
     return /Cannot read properties of null \(reading ['"]function['"]\)/i.test(message)
         || /reading ['"]function['"]/i.test(message)
@@ -89,13 +90,16 @@ export class SillyTavernOpenAICompatibleAdapter {
         const messages = taggedMode
             ? buildTaggedMessages(task, this.config.model)
             : buildNativeMessages(task, this.config.model);
+        const prepared = prepareGeminiRelayRequest(this.config.model, task.tools, messages, taggedMode);
         const effectiveTask = {
             ...task,
+            tools: prepared.tools,
             temperature: shouldOmitTemperatureForReasoning(
                 { ...this.config, provider: 'sillytavern-openai-compatible' },
                 reasoning,
             ) ? undefined : task.temperature,
         };
+        const samplingParams = buildSamplingParameters('sillytavern-openai-compatible', this.config.sampling);
         const payload = buildHostOpenAICompatibleGeneratePayload(
             this.config,
             taggedMode
@@ -105,9 +109,10 @@ export class SillyTavernOpenAICompatibleAdapter {
                     toolChoice: undefined,
                 }
                 : effectiveTask,
-            messages,
+            prepared.messages,
             typeof task.onStreamProgress === 'function',
         );
+        Object.assign(payload, samplingParams);
         return applyOpenAICompatibleReasoningControls(payload, reasoning);
     }
 
@@ -183,7 +188,7 @@ export class SillyTavernOpenAICompatibleAdapter {
             );
             const progressToolCalls = standardToolCalls.length
                 ? standardToolCalls
-                : buildTaggedToolCallDraft(thinkTagged.cleaned);
+                : thinkTagged.draft;
             emitStreamProgress(task, {
                 text: cleanedText,
                 thoughts: isReasoningOutputVisible(effectiveReasoning)
@@ -198,7 +203,6 @@ export class SillyTavernOpenAICompatibleAdapter {
             onResponseAccepted: options.onResponseAccepted,
         });
 
-        requireResponseCompletion('openai', lastFinishReason, !!assistantSnapshot.refusal, extractThinkTaggedContent(getStreamedSnapshotText(assistantSnapshot)).cleaned);
         assertSignedToolCallsIntact(assistantSnapshot);
         const standardToolCalls = getStreamedSnapshotToolCalls(assistantSnapshot);
         const { thinkTagged, cleanedText } = cleanTextForToolMode(
@@ -207,13 +211,14 @@ export class SillyTavernOpenAICompatibleAdapter {
         );
         const thoughts = extractThoughtsFromMessage(assistantSnapshot, {});
         thinkTagged.thoughts.forEach((item) => thoughts.push(item));
-        const taggedToolCalls = standardToolCalls.length ? [] : extractResponseTaggedToolCalls(task, thinkTagged.cleaned, assistantSnapshot);
+        const taggedToolCalls = standardToolCalls.length ? [] : extractResponseTaggedToolCalls(task, thinkTagged, assistantSnapshot);
 
         return {
             text: cleanedText,
             toolCalls: [...standardToolCalls, ...taggedToolCalls],
+            toolCallsAreNative: !options.taggedMode && standardToolCalls.length > 0,
             thoughts: isReasoningOutputVisible(effectiveReasoning) ? thoughts : [],
-            finishReason: lastFinishReason,
+            ...readResponseCompletion('openai', lastFinishReason, !!assistantSnapshot.refusal, undefined, getStreamedSnapshotText(assistantSnapshot)),
             model: lastModel,
             provider: 'sillytavern-openai-compatible',
             providerPayload: buildProviderPayload(assistantSnapshot),
@@ -228,21 +233,21 @@ export class SillyTavernOpenAICompatibleAdapter {
         );
         const choice = response.choices?.[0] || {};
         const message = choice.message || {};
-        requireResponseCompletion('openai', choice.finish_reason, !!message.refusal, extractThinkTaggedContent(flattenTextContent(message.content)).cleaned);
         assertSignedToolCallsIntact(message);
         const thoughts = extractThoughtsFromMessage(message, choice);
         const standardToolCalls = buildToolCallResultsFromOpenAI(message.tool_calls || []);
         const contentText = flattenTextContent(message.content);
         const { thinkTagged, cleanedText } = cleanTextForToolMode(contentText, standardToolCalls);
         thinkTagged.thoughts.forEach((item) => thoughts.push(item));
-        const taggedToolCalls = standardToolCalls.length ? [] : extractResponseTaggedToolCalls(task, thinkTagged.cleaned, message);
+        const taggedToolCalls = standardToolCalls.length ? [] : extractResponseTaggedToolCalls(task, thinkTagged, message);
         const replayableMessage = buildReplayableAssistantMessage(message, choice);
 
         return {
             text: cleanedText,
             toolCalls: [...standardToolCalls, ...taggedToolCalls],
+            toolCallsAreNative: !options.taggedMode && standardToolCalls.length > 0,
             thoughts: isReasoningOutputVisible(effectiveReasoning) ? thoughts : [],
-            finishReason: choice.finish_reason,
+            ...readResponseCompletion('openai', choice.finish_reason, !!message.refusal, undefined, contentText),
             model: response.model || this.config.model,
             provider: 'sillytavern-openai-compatible',
             providerPayload: buildProviderPayload(replayableMessage),
@@ -260,6 +265,7 @@ export class SillyTavernOpenAICompatibleAdapter {
         const isTaggedMode = toolMode === 'tagged-json' && Array.isArray(task.tools) && task.tools.length > 0;
         const hasTools = Array.isArray(task.tools) && task.tools.length > 0;
         const run = async (payload, options = {}) => {
+            const { taggedMode } = options;
             let requestInspection = null;
             const onRequest = (request) => {
                 requestInspection = this.buildRequestInspection(request, task, effectiveReasoning);
@@ -269,8 +275,9 @@ export class SillyTavernOpenAICompatibleAdapter {
                     ? await this.streamChat(task, payload, effectiveReasoning, {
                         onRequest,
                         onResponseAccepted: options.onResponseAccepted,
+                        taggedMode,
                     })
-                    : await this.nonStreamingChat(task, payload, effectiveReasoning, { onRequest });
+                    : await this.nonStreamingChat(task, payload, effectiveReasoning, { onRequest, taggedMode });
                 return {
                     ...result,
                     requestInspection,
@@ -285,7 +292,7 @@ export class SillyTavernOpenAICompatibleAdapter {
         const payload = this.buildPayload(task, isTaggedMode, effectiveReasoning);
 
         try {
-            return await run(payload);
+            return await run(payload, { taggedMode: isTaggedMode });
         } catch (error) {
             if (task.allowToolProtocolFallback === false
                 || isTaggedMode
@@ -304,6 +311,6 @@ export class SillyTavernOpenAICompatibleAdapter {
             });
         }
         const fallbackPayload = this.buildPayload(task, true, effectiveReasoning);
-        return await run(fallbackPayload);
+        return await run(fallbackPayload, { taggedMode: true });
     }
 }

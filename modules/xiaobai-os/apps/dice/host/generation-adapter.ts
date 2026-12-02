@@ -23,6 +23,8 @@ import type { DiceRerollService } from '../application/reroll-service.js';
 import { jsonValuesEqual } from '../../../host/json-values-equal.js';
 import { holdDiceRecoverySave } from './recovery-save-gate.js';
 import { subscribeChatImagePlacement, rebaseImageOffset, rebaseImageText, restoreChatImagePlacements } from '../../../../draw/shared/chat-image-placement.js';
+import { observeBackgroundTask } from '../../../../../shared/common/async-errors.js';
+
 
 export type DiceCardAction = 'continue-check' | 'cancel-continue' | 'reroll-check' | 'retry-check';
 // A replacement gets a new in-memory identity even when the paid roll has identical values.
@@ -80,7 +82,7 @@ export function createDiceGenerationAdapter(enabled: () => boolean, frequency: (
         async ready(target, signal, inGroup, report) {
             // TT exposes the full native Promise boundary, including preparation and chat-history cleanup.
             let nativePending = !!native.waitForGenerationIdle;
-            void native.waitForGenerationIdle?.().then(() => { nativePending = false; });
+            observeBackgroundTask(native.waitForGenerationIdle?.().then(() => { nativePending = false; }), { source: import.meta.url, operation: "ready" });
             await waitForDiceHost(target, signal, inGroup,
                 () => nativeBlocker() ?? (intention || nativePending ? 'finalization' : null), report);
             if (!terminalCheck(target.body, target.records) && isDiceMessageBeingEdited()) { throw new DiceOperationError('dice_busy'); }
@@ -154,7 +156,9 @@ export function createDiceGenerationAdapter(enabled: () => boolean, frequency: (
                 try {
                     if (target.source.groupId && !is_group_generating) {
                         // Generate's outer group branch does not forward depth; the exported wrapper does.
-                        await generateGroupWrapper(false, 'continue', options);
+                        // ST 1.14 handles 'continue' explicitly, but its untyped default is inferred as null.
+                        const groupGenerate = generateGroupWrapper as (automatic: boolean, type: string | null, params: typeof options) => ReturnType<typeof generateGroupWrapper>;
+                        await groupGenerate(false, 'continue', options);
                     } else {
                         await diceHostContext().generate('continue', options);
                     }

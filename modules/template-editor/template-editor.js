@@ -9,9 +9,19 @@ import { createModuleEvents, event_types } from "../../core/event-manager.js";
 import { xbLog, CacheRegistry } from "../../core/debug-core.js";
 import { getIframeBaseScript, getWrapperScript, getTemplateExtrasScript } from "../../core/wrapper-inline.js";
 import { postToIframe, getIframeTargetOrigin } from "../../core/iframe-messaging.js";
+import { observeAsyncCallback, observeBackgroundTask } from '../../shared/common/async-errors.js';
+import { tryParseJson } from '../../shared/common/json-candidate.js';
+
+const openEditorEvent = observeAsyncCallback(openEditor, { source: import.meta.url, operation: "openEditor" });
+const checkEmbeddedTemplateEvent = observeAsyncCallback(checkEmbeddedTemplate, { source: import.meta.url, operation: "checkEmbeddedTemplate" });
+
 
 const TEMPLATE_MODULE_NAME = "xiaobaix-template";
 const events = createModuleEvents('templateEditor');
+
+export function createDefaultTemplateSettings() {
+    return { enabled: true, characterBindings: {} };
+}
 
 async function STscript(command) {
     if (!command) return { error: "命令为空" };
@@ -71,7 +81,7 @@ const utils = {
 class TemplateSettings {
     static get() {
         const settings = extension_settings[EXT_ID] = extension_settings[EXT_ID] || {};
-        settings.templateEditor = settings.templateEditor || { enabled: false, characterBindings: {} };
+        settings.templateEditor = settings.templateEditor || createDefaultTemplateSettings();
         return settings.templateEditor;
     }
 
@@ -241,7 +251,7 @@ class TemplateProcessor {
                         Object.assign(vars, jsonVars);
                         continue;
                     }
-                } catch {}
+                } catch (caughtError) { console.warn({ source: import.meta.url, operation: "extractJsonFromIncompleteXml" }, caughtError); }
             }
             if (this.isYamlFormat(innerContent)) {
                 try {
@@ -249,7 +259,7 @@ class TemplateProcessor {
                     if (yamlVars && Object.keys(yamlVars).length) {
                         Object.assign(vars, yamlVars);
                     }
-                } catch {}
+                } catch (caughtError) { console.warn({ source: import.meta.url, operation: "extractJsonFromIncompleteXml" }, caughtError); }
             }
         }
         return Object.keys(vars).length ? vars : null;
@@ -269,7 +279,7 @@ class TemplateProcessor {
                         Object.assign(vars, jsonVars);
                         continue;
                     }
-                } catch {}
+                } catch (caughtError) { console.warn({ source: import.meta.url, operation: "extractJsonFromXmlWrapper" }, caughtError); }
             }
             if (this.isYamlFormat(innerContent)) {
                 try {
@@ -277,7 +287,7 @@ class TemplateProcessor {
                     if (yamlVars && Object.keys(yamlVars).length) {
                         Object.assign(vars, yamlVars);
                     }
-                } catch {}
+                } catch (caughtError) { console.warn({ source: import.meta.url, operation: "extractJsonFromXmlWrapper" }, caughtError); }
             }
         }
         return Object.keys(vars).length ? vars : null;
@@ -302,7 +312,7 @@ class TemplateProcessor {
             try {
                 const parsed = parser.call(this, match[1].trim());
                 if (parsed) Object.assign(vars, parsed);
-            } catch {}
+            } catch (caughtError) { console.warn({ source: import.meta.url, operation: "extractFromCodeBlocks" }, caughtError); }
         }
         return Object.keys(vars).length ? vars : null;
     }
@@ -318,10 +328,8 @@ class TemplateProcessor {
     static parsePartialJsonDirect(jsonContent) {
         const vars = {};
         if (!jsonContent.startsWith('{')) return vars;
-        try {
-            const parsed = JSON.parse(jsonContent);
-            return parsed;
-        } catch {}
+        const candidate = tryParseJson(jsonContent);
+        if (candidate.ok) return candidate.value;
         const lines = jsonContent.split('\n');
         let currentKey = null;
         let objectContent = '';
@@ -352,7 +360,8 @@ class TemplateProcessor {
                 const closeBrackets = (arrayStartMatch[2].match(/\]/g) || []).length;
                 bracketLevel += openBrackets - closeBrackets;
                 if (bracketLevel === 0) {
-                    try { vars[currentKey] = JSON.parse(objectContent); } catch {}
+                    const candidate = tryParseJson(objectContent);
+                    if (candidate.ok) vars[currentKey] = candidate.value;
                     inArray = false;
                     currentKey = null;
                     objectContent = '';
@@ -369,7 +378,8 @@ class TemplateProcessor {
                 const closeBraces = (objStartMatch[2].match(/\}/g) || []).length;
                 braceLevel += openBraces - closeBraces;
                 if (braceLevel === 0) {
-                    try { vars[currentKey] = JSON.parse(objectContent); } catch {}
+                    const candidate = tryParseJson(objectContent);
+                    if (candidate.ok) vars[currentKey] = candidate.value;
                     inObject = false;
                     currentKey = null;
                     objectContent = '';
@@ -387,7 +397,8 @@ class TemplateProcessor {
                         try { vars[currentKey] = JSON.parse(cleaned); } catch {
                             const attempts = [cleaned + '"]', cleaned + ']'];
                             for (const attempt of attempts) {
-                                try { vars[currentKey] = JSON.parse(attempt); break; } catch {}
+                                const candidate = tryParseJson(attempt);
+                                if (candidate.ok) { vars[currentKey] = candidate.value; break; }
                             }
                         }
                     }
@@ -415,20 +426,18 @@ class TemplateProcessor {
             }
         }
         if (inArray && currentKey && objectContent) {
-            try {
-                const attempts = [objectContent + ']', objectContent.replace(/,\s*$/, '') + ']', objectContent + '"]'];
-                for (const attempt of attempts) {
-                    try { vars[currentKey] = JSON.parse(attempt); break; } catch {}
-                }
-            } catch {}
+            const attempts = [objectContent + ']', objectContent.replace(/,\s*$/, '') + ']', objectContent + '"]'];
+            for (const attempt of attempts) {
+                const candidate = tryParseJson(attempt);
+                if (candidate.ok) { vars[currentKey] = candidate.value; break; }
+            }
         }
         if (inObject && currentKey && objectContent) {
-            try {
-                const attempts = [objectContent + '}', objectContent.replace(/,\s*$/, '') + '}'];
-                for (const attempt of attempts) {
-                    try { vars[currentKey] = JSON.parse(attempt); break; } catch {}
-                }
-            } catch {}
+            const attempts = [objectContent + '}', objectContent.replace(/,\s*$/, '') + '}'];
+            for (const attempt of attempts) {
+                const candidate = tryParseJson(attempt);
+                if (candidate.ok) { vars[currentKey] = candidate.value; break; }
+            }
         }
         return vars;
     }
@@ -650,7 +659,7 @@ class IframeManager {
         try {
             const { substituteParams } = getContext() || {};
             if (typeof substituteParams === 'function') processed = substituteParams(content);
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "createWrapper" }, caughtError); }
 
         const iframeId = `xiaobaix-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         const wrapperHtml = `
@@ -674,7 +683,7 @@ class IframeManager {
             iframe.srcdoc = html;
             const probe = () => {
                 const targetOrigin = getIframeTargetOrigin(iframe);
-                try { postToIframe(iframe, { type: 'probe' }, null, targetOrigin); } catch {}
+                try { postToIframe(iframe, { type: 'probe' }, null, targetOrigin); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "probe" }, caughtError); }
             };
             if (iframe.complete) setTimeout(probe, 0);
             else iframe.addEventListener('load', () => setTimeout(probe, 0), { once: true });
@@ -742,6 +751,14 @@ class IframeManager {
 // ═══════════════════════════════════════════════════════════════════════════
 
 class MessageHandler {
+    static render(messageId, msg) {
+        // The host editor lives inside .mes_text. Replacing that element would
+        // discard its draft and make the host save rendered text back into mes.
+        // MESSAGE_UPDATED reapplies the template after save or cancellation.
+        if (document.querySelector(`#chat .mes[mesid="${messageId}"] .edit_textarea`)) return;
+        updateMessageBlock(messageId, msg, { rerenderMessage: true });
+    }
+
     static async process(messageId) {
         if (!TemplateSettings.get().enabled) return;
         const ctx = getContext();
@@ -771,9 +788,9 @@ class MessageHandler {
         if (displayText) {
             msg.extra = msg.extra || {};
             msg.extra.display_text = displayText;
-            updateMessageBlock(messageId, msg, { rerenderMessage: true });
+            this.render(messageId, msg);
         }
-        setTimeout(async () => { await IframeManager.sendUpdate(messageId, effectiveVars); }, 300);
+        setTimeout(observeAsyncCallback(async () => { await IframeManager.sendUpdate(messageId, effectiveVars); }, { source: import.meta.url, operation: "callback" }), 300);
     }
 
     static clearPreviousIframes(currentMessageId, currentAvatar) {
@@ -789,7 +806,7 @@ class MessageHandler {
             if (iframe) {
                 if (msg.extra?.display_text) {
                     delete msg.extra.display_text;
-                    updateMessageBlock(i, msg, { rerenderMessage: true });
+                    this.render(i, msg);
                 }
                 state.messageVariables.delete(i);
                 state.variableHistory.delete(i);
@@ -801,7 +818,7 @@ class MessageHandler {
     static clearTemplate(messageId, msg) {
         if (msg.extra?.display_text) {
             delete msg.extra.display_text;
-            updateMessageBlock(messageId, msg, { rerenderMessage: true });
+            this.render(messageId, msg);
         }
         state.messageVariables.delete(messageId);
         state.variableHistory.delete(messageId);
@@ -843,7 +860,7 @@ class MessageHandler {
     static processBatch(messageIds) {
         const processNextBatch = (deadline) => {
             while (messageIds.length > 0 && deadline.timeRemaining() > 0) {
-                this.process(messageIds.shift());
+                observeBackgroundTask(this.process(messageIds.shift()), { source: import.meta.url, operation: "processNextBatch" });
             }
             if (messageIds.length > 0) requestIdleCallback(processNextBatch);
         };
@@ -864,7 +881,7 @@ class MessageHandler {
         ctx.chat.forEach((msg, id) => {
             if (msg.extra?.display_text) {
                 delete msg.extra.display_text;
-                state.pendingUpdates.set(id, () => updateMessageBlock(id, msg, { rerenderMessage: true }));
+                state.pendingUpdates.set(id, () => this.render(id, msg));
             }
         });
         if (state.pendingUpdates.size > 0) {
@@ -888,7 +905,7 @@ class MessageHandler {
             if (lastMsg && !lastMsg.is_system && !lastMsg.is_user) {
                 const avatar = utils.getCharAvatar(lastMsg);
                 const tmplSettings = TemplateSettings.getCharTemplate(avatar);
-                if (tmplSettings) this.process(lastId);
+                if (tmplSettings) observeBackgroundTask(this.process(lastId), { source: import.meta.url, operation: "callback" });
             }
         }, 2000);
     }
@@ -971,12 +988,12 @@ const interceptor = {
 // ═══════════════════════════════════════════════════════════════════════════
 
 const eventHandlers = {
-    MESSAGE_UPDATED: id => setTimeout(() => MessageHandler.process(id), 150),
+    MESSAGE_UPDATED: id => setTimeout(observeAsyncCallback(() => MessageHandler.process(id), { source: import.meta.url, operation: "callback" }), 150),
     MESSAGE_SWIPED: id => {
         MessageHandler.stopStreamingCheck();
         state.isStreamingCheckActive = false;
         setTimeout(() => {
-            MessageHandler.process(id);
+            observeBackgroundTask(MessageHandler.process(id), { source: import.meta.url, operation: "callback" });
             const ctx = getContext();
             const msg = ctx.chat?.[id];
             if (msg && !msg.is_system && !msg.is_user) {
@@ -1001,7 +1018,7 @@ const eventHandlers = {
         state.isStreamingCheckActive = false;
         const ctx = getContext();
         const lastId = ctx.chat?.length - 1;
-        if (lastId >= 0) setTimeout(() => MessageHandler.process(lastId), 150);
+        if (lastId >= 0) setTimeout(observeAsyncCallback(() => MessageHandler.process(lastId), { source: import.meta.url, operation: "callback" }), 150);
     },
     CHAT_CHANGED: () => {
         state.clear();
@@ -1015,7 +1032,7 @@ const eventHandlers = {
         setTimeout(() => {
             updateStatus();
             MessageHandler.reapplyAll();
-            checkEmbeddedTemplate();
+            observeBackgroundTask(checkEmbeddedTemplate(), { source: import.meta.url, operation: "callback" });
         }, 300);
     }
 };
@@ -1067,10 +1084,11 @@ async function openEditor() {
             recentMessageCount: parseInt(String($html.find('#recent_message_count').val())) || 5,
             skipFirstMessage: $html.find('#skip_first_message').prop('checked')
         };
-        download(`xiaobai-template-${characters[this_chid].name}.json`, JSON.stringify(data, null, 2), 'text/plain');
+        download(JSON.stringify(data, null, 2), `xiaobai-template-${name}.json`, 'application/json');
         toastr.success('模板设置已导出');
     });
     
+    $html.find('#import_character_settings_button').on('click', () => $html.find('#import_character_settings').trigger('click'));
     $html.find('#import_character_settings').on('change', function(e) {
         const file = e.target?.files?.[0];
         if (!file) return;
@@ -1109,44 +1127,6 @@ async function openEditor() {
     }
 }
 
-function exportGlobal() {
-    // 导出时只导出有模板的角色（从角色卡读取）
-    const bindings = {};
-    for (const char of characters) {
-        const embedded = char.data?.extensions?.[TEMPLATE_MODULE_NAME];
-        if (embedded?.enabled && embedded?.template) {
-            bindings[char.avatar] = embedded;
-        }
-    }
-    const exportData = {
-        enabled: TemplateSettings.get().enabled,
-        characterBindings: bindings
-    };
-    download('xiaobai-template-global-settings.json', JSON.stringify(exportData, null, 2), 'text/plain');
-    toastr.success('全局模板设置已导出');
-}
-
-function importGlobal(event) {
-    const file = event.target.files[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = e => {
-        try {
-            const data = JSON.parse(typeof e.target.result === 'string' ? e.target.result : '');
-            // 只导入 enabled 状态
-            TemplateSettings.get().enabled = !!data.enabled;
-            saveSettingsDebounced();
-            $("#xiaobaix_template_enabled").prop("checked", data.enabled);
-            state.clear();
-            updateStatus();
-            setTimeout(() => MessageHandler.reapplyAll(), 150);
-            toastr.success('全局模板设置已导入（注：角色模板需在角色编辑器中单独导入）');
-        } catch { toastr.error('文件格式错误'); }
-    };
-    reader.readAsText(file);
-    event.target.value = '';
-}
-
 async function checkEmbeddedTemplate() {
     if (!this_chid || !characters[this_chid]) return;
     const embeddedSettings = characters[this_chid].data?.extensions?.[TEMPLATE_MODULE_NAME];
@@ -1163,7 +1143,7 @@ async function checkEmbeddedTemplate() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 function cleanup() {
-    try { xbLog.info('templateEditor', 'cleanup'); } catch {}
+    try { xbLog.info('templateEditor', 'cleanup'); } catch (error) { console.warn({ source: import.meta.url, operation: 'cleanup' }, error); }
     events.cleanup();
     MessageHandler.stopStreamingCheck();
     state.observers.message?.disconnect();
@@ -1193,7 +1173,7 @@ function hasCustomTemplateForMessage(messageId) {
 }
 
 function initTemplateEditor() {
-    try { xbLog.info('templateEditor', 'initTemplateEditor'); } catch {}
+    try { xbLog.info('templateEditor', 'initTemplateEditor'); } catch (error) { console.warn({ source: import.meta.url, operation: 'initTemplateEditor' }, error); }
     
     // 启动时执行一次数据迁移
     TemplateSettings.migrateAndCleanup();
@@ -1245,10 +1225,7 @@ function initTemplateEditor() {
         } else cleanup();
     });
     
-    $("#open_template_editor").on("click", openEditor);
-    $("#export_template_settings").on("click", exportGlobal);
-    $("#import_template_settings").on("click", () => $("#import_template_file").click());
-    $("#import_template_file").on("change", importGlobal);
+    $("#open_template_editor").on("click", openEditorEvent);
     $("#xiaobaix_template_enabled").prop("checked", TemplateSettings.get().enabled);
     
     updateStatus();
@@ -1265,7 +1242,7 @@ function initTemplateEditor() {
         }, 600);
     }
     
-    setTimeout(checkEmbeddedTemplate, 1200);
+    setTimeout(checkEmbeddedTemplateEvent, 1200);
 }
 
 export {

@@ -3,7 +3,10 @@ import { DRAW_CAPSULE_COPY } from './draw-capsule-copy.js';
 import {
     getDisplayPreviewForSlot,
     getPreviewsBySlot,
+    getPreview,
     getPreviewDisplayUrl,
+    storePreview,
+    deletePreview,
     subscribeGalleryCacheChanges,
     warmSlotPreviewNeighbors,
 } from "./gallery-cache.js";
@@ -16,6 +19,7 @@ import { getPendingImageJobSlots, PendingJobState } from './pending-image-jobs.j
 import { createDrawImageSlotRegex } from './image-marker-syntax.js';
 import { hasPreviewImage, PreviewStatus, DRAW_SLOT_COPY, DRAW_SLOT_ERRORS } from './image-record.js';
 import { getSlotActivity } from './slot-activity.js';
+import { findImageJobDeliverySlot } from './image-job-delivery-target.js';
 import { classifyScenePlannerErrorForUi } from "./scene-planner-error-ui.js";
 import { getSharedDrawSettings, normalizeImageTitleMode } from './draw-settings.js';
 import { isCharacterEnabled } from './character-selection.js';
@@ -509,6 +513,45 @@ export function getDrawSavedEntry(message, slotId) {
     const current = normalizeDrawSavedEntry(slotId, getSavedMap(message, DRAW_SAVED_EXTRA_KEY)?.[slotId]);
     if (current) return current;
     return normalizeDrawSavedEntry(slotId, getSavedMap(message, LEGACY_NOVEL_SAVED_EXTRA_KEY)?.[slotId]);
+}
+
+// 随上游 3.3.0 引入：把消息内已保存的图位快照读成一条可入库的预览记录。
+export function getDrawSavedPreview(message, slotId, messageId, chatId) {
+    const saved = getDrawSavedEntry(message, slotId);
+    return saved ? { ...saved, imgId: saved.imgId || `saved-${slotId}`,
+        messageId, chatId, characterName: message.name || '', status: PreviewStatus.SUCCESS } : null;
+}
+
+// A portable chat reference becomes a regular history version before an action
+// can replace it. Editors and redraw delivery share this one materialization.
+export async function materializeDrawSavedPreview(message, slotId, { messageId, chatId, expectedImgId } = {}) {
+    const saved = getDrawSavedPreview(message, slotId, messageId, chatId);
+    if (expectedImgId && saved?.imgId !== expectedImgId) throw new Error(DRAW_SLOT_COPY.missingRecord);
+    if (!saved) return null;
+    const sourceChat = getContext().chat;
+    const stillSaved = () => {
+        const current = getDrawSavedPreview(message, slotId, messageId, chatId);
+        // Saved metadata may outlive a deletion (notably when saving then
+        // switching chats). The original message/slot, including inactive
+        // branches, owns archival authority; a portable URL alone does not.
+        return sourceChat.includes(message) && findImageJobDeliverySlot([message], slotId)
+            && current?.imgId === saved.imgId && current.savedUrl === saved.savedUrl;
+    };
+    if (!stillSaved()) throw new Error(DRAW_SLOT_COPY.sourceChanged);
+    const existing = await getPreview(saved.imgId);
+    if (!stillSaved()) throw new Error(DRAW_SLOT_COPY.sourceChanged);
+    if (existing) {
+        if (existing.slotId !== slotId) throw new Error(DRAW_SLOT_COPY.missingRecord);
+        return existing;
+    }
+    await storePreview(saved);
+    // Explicit deletion can finish while IndexedDB is yielding. An archive is
+    // not an independent image purchase and must not resurrect that old image.
+    if (!stillSaved()) {
+        await deletePreview(saved.imgId);
+        throw new Error(DRAW_SLOT_COPY.sourceChanged);
+    }
+    return saved;
 }
 
 export async function setDrawSavedEntry(messageId, slotId, data) {
@@ -1113,8 +1156,13 @@ export function bindDrawCollapseTitleWidth() {
     else document.addEventListener('DOMContentLoaded', () => syncCollapseTitleWidths());
 }
 
-export function startSharedDrawPreviewRuntime() {
-    drawPreviewRuntimeRefs++;
+// 随上游 3.3.0 引入的设置注入接口：main 版渲染标题模式直接读共享设置，
+// 这里保留注入入口以兼容上游调用方（provider 暂不参与标题解析）。
+export function setImageTitleSettingsProvider(provider) {
+    void provider;
+}
+
+export function startSharedDrawPreviewRuntime() {    drawPreviewRuntimeRefs++;
     bindDrawImageTitleReveal();
     bindDrawCollapseTitleWidth();
     if (drawPreviewRuntimeEvents) return;
@@ -1151,4 +1199,80 @@ export function stopSharedDrawPreviewRuntime() {
     }
     rebuildNotifyState.clear();
     cleanupDrawPreviewMessageObserver();
+}
+
+// ─── 随上游 3.3.0 引入：TAG 编辑面板的 DOM 辅助（multimodal image-card-runtime 用）。
+
+export function appendTagEditGroup(container, { label, value, type, index = null }) {
+    const group = document.createElement('div');
+    group.className = 'xb-nd-edit-group';
+    const labelEl = document.createElement('div');
+    labelEl.className = 'xb-nd-edit-group-label';
+    labelEl.textContent = label;
+    const textarea = document.createElement('textarea');
+    textarea.className = 'xb-nd-edit-input';
+    textarea.setAttribute('aria-label', label);
+    textarea.setAttribute('data-autofit', '');
+    textarea.rows = 1;
+    textarea.dataset.type = type;
+    if (index !== null) textarea.dataset.index = String(index);
+    textarea.value = value || '';
+    group.append(labelEl, textarea);
+    container.appendChild(group);
+}
+
+const tagEditorAutofit = new WeakMap();
+
+// 面板展开 + 自动高度适配。main 版页面通过事件委托处理 [data-autofit]，
+// 这里只在面板首次展开时挂一次适配器，避免重复绑定。
+function installTextareaAutofit(panel) {
+    const refit = () => {
+        for (const textarea of panel.querySelectorAll('textarea[data-autofit]')) {
+            textarea.style.height = 'auto';
+            textarea.style.height = `${textarea.scrollHeight}px`;
+        }
+    };
+    panel.addEventListener('input', refit);
+    return { refit };
+}
+
+export function showDrawTagEditor(editPanel) {
+    editPanel.style.display = 'flex';
+    if (!tagEditorAutofit.has(editPanel)) tagEditorAutofit.set(editPanel, installTextareaAutofit(editPanel));
+    tagEditorAutofit.get(editPanel).refit();
+    editPanel.scrollIntoView({ block: 'nearest' });
+    editPanel.querySelector('[data-type="scene"]')?.focus({ preventScroll: true });
+}
+
+// 失效已渲染预览缓存：main 版渲染按楼层即时渲染，这里作为兼容出口，
+// 供设置变更等场景强制下一轮重读缓存。
+const deferredPreviewSlots = new WeakMap();
+let drawPreviewInvalidateHooks = [];
+
+export function onDrawPreviewInvalidate(hook) {
+    if (typeof hook === 'function') drawPreviewInvalidateHooks.push(hook);
+    return () => { drawPreviewInvalidateHooks = drawPreviewInvalidateHooks.filter(item => item !== hook); };
+}
+
+export function invalidateDrawPreviews({ slotIds = null } = {}) {
+    const ids = slotIds === null ? null : new Set(slotIds || []);
+    for (const hook of drawPreviewInvalidateHooks) {
+        try { hook({ slotIds: ids }); } catch (error) { console.warn('[LittleWhiteBox] 预览失效回调失败:', error); }
+    }
+}
+
+// 随上游 3.3.0 引入：把消息内指定槽位的已保存图位条目移除（卡片删除链路用）。
+export function removeDrawSavedEntry(message, slotId) {
+    if (!message?.extra || !slotId) return false;
+
+    let changed = false;
+    for (const key of [DRAW_SAVED_EXTRA_KEY, LEGACY_NOVEL_SAVED_EXTRA_KEY]) {
+        const savedMap = getSavedMap(message, key);
+        if (!savedMap?.[slotId]) continue;
+        delete savedMap[slotId];
+        changed = true;
+        if (Object.keys(savedMap).length === 0) delete message.extra[key];
+    }
+
+    return changed;
 }

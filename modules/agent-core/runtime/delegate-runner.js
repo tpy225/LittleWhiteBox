@@ -3,8 +3,8 @@ import {
     hasVisibleText,
     resolveResultToolCalls,
 } from './protocol.js';
+import { parseToolCallArguments } from './tool-arguments.js';
 
-const DEFAULT_MAX_DELEGATE_ROUNDS = 16;
 const RESULT_SUMMARY_LIMIT = 420;
 const TRACE_SUMMARY_LIMIT = 240;
 const MAX_TOOL_TRACE_ITEMS = 24;
@@ -85,7 +85,7 @@ function buildDelegateSystemPrompt(basePrompt = '') {
         [
             '# 子任务执行规则',
             ' - 只处理 [Task] 里的子任务；[Context] 和 [Expected deliverable] 是主助手显式交给你的背景和边界。',
-            ' - 不默认知道主对话、[Current context]、[Current plans] 或主助手未写出的推理。',
+            ' - 不默认知道主对话或主助手未写出的推理。',
             ' - 需要查证或改动时使用可用工具；不要和用户闲聊。',
             ' - 不创建或更新计划，也不再委派其他子任务。',
             ' - 最终回复给主助手，写清结论、依据、改动、风险和未解决点。',
@@ -115,9 +115,7 @@ function summarizeToolArguments(args = {}) {
             parts.push(`${key}: ${normalizeInlineText(args[key], 120)}`);
         }
     });
-    if (typeof args.patchText === 'string') {
-        parts.push(`patchLength: ${args.patchText.length}`);
-    }
+    if (Array.isArray(args.files)) parts.push(`files: ${args.files.length}`);
     return parts.join('; ');
 }
 
@@ -150,8 +148,8 @@ function emitDelegateProgress(parentRun = {}, event = {}) {
     if (typeof parentRun.onDelegateProgress !== 'function') return;
     try {
         parentRun.onDelegateProgress(event);
-    } catch {
-        // Progress is UI-only; never let it affect delegate execution.
+    } catch (caughtError) {
+        console.warn({ source: import.meta.url, operation: "emitDelegateProgress" }, caughtError);
     }
 }
 
@@ -168,19 +166,6 @@ function buildUnavailableToolResult(toolName = '') {
     };
 }
 
-function buildRoundLimitResult(rounds = 0, toolCallCount = 0, toolTrace = []) {
-    return {
-        ok: false,
-        status: 'round_limit',
-        result: '',
-        summary: '子任务达到工具轮次上限，已停止。',
-        rounds,
-        toolCallCount,
-        toolTrace: toolTrace.slice(-MAX_TOOL_TRACE_ITEMS),
-        error: 'delegate_round_limit',
-    };
-}
-
 export function createDelegateRunner(deps = {}) {
     const {
         createAdapter,
@@ -188,12 +173,13 @@ export function createDelegateRunner(deps = {}) {
         getActiveProviderConfig,
         getDelegateProviderConfig,
         getSystemPrompt,
+        getRequestContext = () => ({}),
         resolveToolDefinitions,
-        safeJsonParse,
         isAbortError,
         TOOL_NAMES,
+        prepareRequest,
+        createRequestRetry,
     } = deps;
-    const maxRounds = Math.max(1, Number(deps.maxRounds) || DEFAULT_MAX_DELEGATE_ROUNDS);
 
     async function runDelegate(args = {}, parentRun = {}) {
         const normalizedArgs = normalizeDelegateArgs(args);
@@ -214,11 +200,9 @@ export function createDelegateRunner(deps = {}) {
             ? getDelegateProviderConfig(parentRun)
             : getActiveProviderConfig({ role: 'delegate' });
         const adapter = createAdapter(providerConfig);
-        const systemPrompt = buildDelegateSystemPrompt(getSystemPrompt());
-        const tools = filterDelegateToolDefinitions(resolveToolDefinitions(), TOOL_NAMES);
-        const allowedToolNames = new Set(tools.map(getToolName).filter(Boolean));
+        const retry = createRequestRetry?.();
         const messages = [
-            { role: 'system', content: systemPrompt },
+            { role: 'system', content: '' },
             { role: 'user', content: buildDelegateUserPrompt(normalizedArgs) },
         ];
         const toolTrace = [];
@@ -228,24 +212,26 @@ export function createDelegateRunner(deps = {}) {
         let finalAnswerReminderSent = false;
         let pendingToolResponses = null;
         let pendingFinalAnswerReminderText = '';
+        let previousRequestSignature = '';
         const absorbStreamProgress = () => {};
         emitDelegateProgress(parentRun, {
             type: 'started',
             summary: '审稿分身已启动。',
         });
 
-        while (rounds < maxRounds) {
+        // A delegate runs until it answers or the parent run is stopped.
+        while (true) {
             if (parentRun?.controller?.signal?.aborted) {
                 throw new Error('assistant_aborted');
             }
 
-            rounds += 1;
-            emitDelegateProgress(parentRun, {
-                type: 'round_start',
-                round: rounds,
-                maxRounds,
-                summary: `第 ${rounds} 轮思考中。`,
-            });
+            const requestContext = getRequestContext();
+            const systemPrompt = buildDelegateSystemPrompt(getSystemPrompt(requestContext));
+            messages[0] = { role: 'system', content: systemPrompt };
+            const tools = filterDelegateToolDefinitions(resolveToolDefinitions({ ...requestContext, messages }), TOOL_NAMES);
+            const allowedToolNames = new Set(tools.map(getToolName).filter(Boolean));
+            const requestSignature = JSON.stringify({ requestContext, systemPrompt, toolNames: [...allowedToolNames].sort() });
+            const continueSession = adapter?.supportsSessionToolLoop && previousRequestSignature === requestSignature;
             const requestTask = {
                 systemPrompt,
                 tools,
@@ -258,18 +244,45 @@ export function createDelegateRunner(deps = {}) {
                 onStreamProgress: absorbStreamProgress,
             };
 
-            if (Array.isArray(pendingToolResponses) && pendingToolResponses.length && adapter?.supportsSessionToolLoop) {
+            if (Array.isArray(pendingToolResponses) && pendingToolResponses.length && continueSession) {
                 requestTask.toolResponses = pendingToolResponses;
-            } else if (pendingFinalAnswerReminderText && adapter?.supportsSessionToolLoop) {
+            } else if (pendingFinalAnswerReminderText && continueSession) {
                 requestTask.finalAnswerReminderText = pendingFinalAnswerReminderText;
-                pendingFinalAnswerReminderText = '';
             } else {
-                requestTask.messages = messages;
+                // The reminder trails the history; a system message would rewrite the cached request prefix.
+                requestTask.messages = pendingFinalAnswerReminderText
+                    ? [...messages, { role: 'user', content: pendingFinalAnswerReminderText }]
+                    : messages;
             }
 
             let result;
             try {
-                result = await adapter.chat(requestTask);
+                const preparedTask = typeof prepareRequest === 'function'
+                    ? await prepareRequest(requestTask, messages, parentRun, requestContext)
+                    : requestTask;
+                // Preparation may await a changing request context; retry without consuming this round.
+                if (preparedTask === null || JSON.stringify(requestContext) !== JSON.stringify(getRequestContext())) continue;
+                parentRun?.controller?.signal?.throwIfAborted();
+                if (!retry?.attempts) {
+                    rounds += 1;
+                    emitDelegateProgress(parentRun, {
+                        type: 'round_start',
+                        round: rounds,
+                        summary: `第 ${rounds} 轮思考中。`,
+                    });
+                }
+                try {
+                    result = await adapter.chat(preparedTask, retry?.transport);
+                } catch (error) {
+                    if (await retry?.wait(error, parentRun?.controller?.signal)) {
+                        previousRequestSignature = '';
+                        continue;
+                    }
+                    throw error;
+                }
+                retry?.reset();
+                pendingFinalAnswerReminderText = '';
+                previousRequestSignature = requestSignature;
             } catch (error) {
                 if (typeof isAbortError === 'function' && isAbortError(error)) {
                     throw error;
@@ -311,9 +324,11 @@ export function createDelegateRunner(deps = {}) {
                     if (parentRun?.controller?.signal?.aborted) {
                         throw new Error('assistant_aborted');
                     }
-                    const parsedArguments = safeJsonParse(toolCall.arguments, {});
+                    const { args: parsedArguments, failure } = parseToolCallArguments(toolCall);
                     let toolResult;
-                    if (!allowedToolNames.has(toolCall.name)) {
+                    if (failure) {
+                        toolResult = failure;
+                    } else if (!allowedToolNames.has(toolCall.name)) {
                         toolResult = buildUnavailableToolResult(toolCall.name);
                     } else {
                         emitDelegateProgress(parentRun, {
@@ -324,7 +339,7 @@ export function createDelegateRunner(deps = {}) {
                             argsSummary: summarizeToolArguments(parsedArguments),
                             summary: `${toolCall.name} ${summarizeToolArguments(parsedArguments) || ''}`.trim(),
                         });
-                        toolResult = await executeToolCall(toolCall, parsedArguments, parentRun);
+                        toolResult = await executeToolCall(toolCall, parsedArguments, parentRun, { messages });
                     }
                     messages.push({
                         role: 'tool',
@@ -402,8 +417,6 @@ export function createDelegateRunner(deps = {}) {
                 error: '',
             };
         }
-
-        return buildRoundLimitResult(rounds, toolCallCount, toolTrace);
     }
 
     return {

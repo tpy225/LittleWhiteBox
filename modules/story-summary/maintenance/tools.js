@@ -4,6 +4,7 @@ import { EVENT_MEMORY_ROLES } from '../data/events.js';
 import { RELATION_TRENDS } from '../data/fact-predicates.js';
 import { MEMORY_COLLECTIONS } from './domain.js';
 import { ARC_PROGRESS_MAX } from '../generate/arc-progress.js';
+import { SUMMARY_DIAGNOSTIC_LIMIT, SUMMARY_DIAGNOSTIC_REASON_CHARS } from '../summary-diagnostics.js';
 
 const string = { type: 'string' };
 const integer = { type: 'integer', minimum: 0 };
@@ -11,6 +12,12 @@ const strings = { type: 'array', items: string };
 const collection = { type: 'string', enum: MEMORY_COLLECTIONS, description: 'Memory section containing the record.' };
 const object = (properties, required = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const tool = (name, description, properties, required = []) => ({ type: 'function', function: { name, description, parameters: object(properties, required) } });
+export const GRAPH_VISIBILITY_TOOL = tool('SetRelationGraphVisibility', 'Remove named people from this chat’s relationship graph or restore them at the user’s request. Their memories, relationships and event history stay intact. Accepts known names or aliases. Returns status saved once confirmed, or unchanged when already in the requested state.', {
+    names: { type: 'array', items: string, minItems: 1 }, visible: { type: 'boolean', description: 'False removes from the graph; true restores.' },
+}, ['names', 'visible']);
+export function memoryChatTools(task, graphAvailable) {
+    return [...(task ? MEMORY_TOOLS : []), READ_MAINTENANCE_TOOL, ...(graphAvailable ? [GRAPH_VISIBILITY_TOOL] : [])];
+}
 const fields = {
     events: {
         title: { ...string, description: 'Recognizable episode title.' }, timeLabel: { ...string, description: 'Supported date or established event-relative time.' },
@@ -53,8 +60,21 @@ const edit = { anyOf: Object.entries(fields).map(([name, patch]) => object({
     patch: { ...object(patch), description: 'Only changed fields; omitted for a deletion. A merge carries the combined summary.' },
 }, ['collection', 'key'])) };
 
+export const READ_MAINTENANCE_TOOL = tool('ReadMaintenance', 'Read current maintenance state, saved maintenance runs and recent summary-generation attempts for this chat. Use it to investigate a failed summary or maintenance run. Without runId, returns current summary/completed/pending ranges and a page of maintenance runs, newest first. With runId, returns that maintenance run and pages its recorded calls and operations using offset/limit; next follows the larger total. The run overview is always included. '
+    + 'summaryGeneration is a separate page using the same offset/limit, with attempts, total and its own next offset. Each attempt has id, runId (grouping retries), automatic, attempt, startedAt/endedAt (epoch milliseconds), stage, inclusive one-based range or null, outcome, saveState and optional redacted reason/reasonTruncated. Stages identify preparation, history, request, save_confirmation, source_validation, response, parse, structure, merge, saving or followup. Outcomes are running, completed, failed, cancelled, stale (source changed), no_content or followup_failed. saveState is not_started, unconfirmed, not_saved or confirmed; a followup failure does not undo a confirmed summary. This is the save result observed at that attempt, not a later confirmation. '
+    + `Summary diagnostics have scope page_session, startedAt, retentionLimit (${SUMMARY_DIAGNOSTIC_LIMIT} attempts across chats) and historyMayBeTruncated. They survive notice dismissal and retries, but not refresh or module teardown. Reasons are limited to ${SUMMARY_DIAGNOSTIC_REASON_CHARS} characters. Empty or missing records do not establish that no failure occurred. `
+    + 'When this task starts with an unconfirmed save from an earlier task, the tool checks that save against the original chat without writing and includes saveState {state: confirmed|not_saved|unknown, error?}. This tool is read-only and does not start generation or maintenance.', {
+    runId: { ...string, minLength: 1, description: 'Maintenance run identifier from runs; omit to list runs. Summary-generation runId values are grouping labels, not lookup arguments.' },
+    offset: { ...integer, default: 0, description: 'Zero-based offset for both diagnostic pages. Default 0; each page returns its own next offset.' },
+    limit: { type: 'integer', minimum: 1, maximum: 20, default: 10, description: 'Page size for each diagnostic page. Default 10, maximum 20.' },
+});
+
+export const RECOVER_MAINTENANCE_SAVE_TOOL = tool('RecoverMaintenanceSave', 'Inspect or recover the final save of this task. check performs read-only confirmation against the original chat; it never sends another save. retry submits the retained draft only when the previous attempt is known not to have saved. Returns state confirmed, not_saved, unknown or not_needed, with saved (confirmed operation count), staged (pending operation count), receiptIds and error details when available. Unknown results keep writes paused; inspect with check rather than replaying edits. This tool is available during save recovery, after the task first attempts to finish.', {
+    action: { type: 'string', enum: ['check', 'retry'], description: 'check reads the save result; retry requires a previously confirmed not_saved state.' },
+}, ['action']);
+
 export const MEMORY_TOOLS = [
-    tool('ReadMemory', 'Read current memories. Returns items, total (matching record count) and next (complete arguments for continuation, or null). Items contain collection, key, value, maintenanceRange and generatedBy. One page holds up to '
+    tool('ReadMemory', 'Read current memories. Returns items, total (matching record count) and next (complete arguments for continuation, or null). Items contain collection, key, value and maintenanceRange. When a source summary batch is known, generatedBy contains its one-based floor range {from, to}. One page holds up to '
         + MEMORY_PAGE_SIZE + ' records and ' + MEMORY_PAGE_CHARS + ' characters; a longer item returns a serialized-item excerpt and nextTextOffset. Concatenate excerpts to recover the complete item. If a record changes between excerpts, memory_updated identifies it in records and the incomplete excerpts are not a complete current record.', {
         collection: { ...collection, description: 'Memory section to read; omit to search all sections.' },
         key: { ...string, description: 'One record in collection; with textOffset, continues from nextTextOffset.' },
@@ -76,11 +96,11 @@ export const MEMORY_TOOLS = [
         offset: { ...integer, description: 'Character offset within the first floor. Default 0.' },
         view: { type: 'string', enum: ['story', 'raw'], description: 'Default story.' },
     }, ['floor']),
-    tool('EditMemory', 'Validate and save one complete edit list atomically. Edits run in list order; a renamed record uses its new key in later edits, and keys stay unique so each edit has one target. References are checked on the final result, so a deletion and the corrections to its references can be submitted together in either order. Returns status saved, changed (operation count) and receiptId after confirmed persistence; status unchanged with changed: 0 means an empty list or unchanged values. On validation failure returns status needs_fix and rejected:[{entry,field,code,message,expected?}] for independent problems. expected gives accepted fields, values or type and bounds. unchecked lists dependent record or reference checks that need valid input first. Nothing in that list takes effect; correct and resubmit the list. A memory_updated error lists changed records as {collection,key} in records. Multiple calls execute in order and return their own save results.', {
+    tool('EditMemory', 'Validate and stage one complete edit list atomically for this task. Edits run in list order; a renamed record uses its new key in later edits, and keys stay unique so each edit has one target. References are checked on the final list, so a deletion and corrections to its references can be submitted together in either order. Returns status staged and changed (operation count); these changes are visible to later reads and tools in this task, but are not saved yet. status unchanged with changed: 0 means an empty list or unchanged values. On validation failure returns status needs_fix and rejected:[{entry,field,code,message,expected?}]. expected gives accepted fields, values or type and bounds; unchecked lists checks needing valid input first. The rejected list takes no effect; earlier valid lists remain staged. A memory_updated error lists conflicting records as {collection,key} in records. Read the current targets before correcting the affected edits. The application submits the accumulated valid work once when this task finishes.', {
         edits: { type: 'array', items: edit, description: 'Corrections, deletions and complete event merges; [] when no changes.' },
         note: { ...string, description: 'Optional brief explanation of changes or unresolved issues, in the dialogue language.' },
     }, ['edits']),
-    tool('CompleteMaintenance', 'Record that you have finished maintaining an inclusive floor range. Returns status saved, receiptId and task with current completed/pending ranges after confirmed persistence. Repeating a completed range returns unchanged without a new record. Completion records your declaration of work performed, not proof that every source floor was read or every memory is correct. Edits in the same response save before completion; a failed edit prevents that response from recording completion. This tool leaves the conversation open.', {
+    tool('CompleteMaintenance', 'Stage completion of an inclusive floor range. Returns status staged, changed: 0 and task including this task\'s staged completed/pending ranges. Repeating a completed or already staged range returns unchanged. Completion is your declaration of work performed, not proof that every floor was read or every memory is correct. Edits in the same response are validated first; a failed edit prevents that response from staging completion. The application saves completion with the valid edits when this task finishes. This tool leaves the conversation open.', {
         from: { type: 'integer', minimum: 1, description: 'First floor maintained, inclusive.' },
         to: { type: 'integer', minimum: 1, description: 'Last floor maintained, inclusive, through task.cutoff.' },
     }, ['from', 'to']),

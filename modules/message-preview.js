@@ -2,9 +2,12 @@ import { extension_settings, getContext } from "../../../../extensions.js";
 import { saveSettingsDebounced, eventSource, event_types } from "../../../../../script.js";
 import { EXT_ID } from "../core/constants.js";
 import { createMessageButtonOwnership } from "../core/message-button-ownership.js";
+import { observeAsyncCallback, observeBackgroundTask } from '../shared/common/async-errors.js';
 
-const C = { MAX_HISTORY: 10, CHECK: 200, DEBOUNCE: 300, CLEAN: 300000, TARGET: "/api/backends/chat-completions/generate", TIMEOUT: 30, ASSOC_DELAY: 1000, REQ_WINDOW: 30000 };
-const S = { active: false, isPreview: false, isLong: false, isHistoryUiBound: false, previewData: null, previewIds: new Set(), interceptedIds: [], history: [], listeners: [], resolve: null, reject: null, sendBtnWasDisabled: false, longPressTimer: null, longPressDelay: 1000, chatLenBefore: 0, restoreLong: null, cleanTimer: null, previewAbort: null, tailAPI: null, genEndedOff: null, cleanupFallback: null, pendingPurge: false };
+
+const C = { MAX_HISTORY: 10, CHECK: 200, DEBOUNCE: 300, CLEAN: 300000, TARGET: "/api/backends/chat-completions/generate", TIMEOUT: 30 };
+const REQUEST_ERRORS = { unsupportedBody: '无法只读获取此请求体', previewCancelled: '拦截已取消' };
+const S = { active: false, isPreview: false, isLong: false, isHistoryUiBound: false, previewData: null, previewIds: new Set(), interceptedIds: [], history: [], generation: null, listeners: [], resolve: null, reject: null, sendBtnWasDisabled: null, longPressTimer: null, longPressDelay: 1000, chatLenBefore: 0, restoreLong: null, cleanTimer: null, previewAbort: null, tailAPI: null, genEndedOff: null, pendingPurge: false };
 const historyButtonOwnership = createMessageButtonOwnership();
 const runtimeOptions = { supportsPreview: true };
 
@@ -18,21 +21,26 @@ function removeOwnedHistoryButtons() {
 }
 
 const $q = (sel) => $(sel);
-const ON = (e, c) => eventSource.on(e, c);
 const OFF = (e, c) => eventSource.removeListener(e, c);
 const now = () => Date.now();
 const geEnabled = () => { try { return ("isXiaobaixEnabled" in window) ? !!window.isXiaobaixEnabled : true; } catch { return true; } };
 const debounce = (fn, w) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), w); }; };
 const safeJson = (t) => { try { return JSON.parse(t); } catch { return null; } };
 
-const readText = async (b) => { try { if (!b) return ""; if (typeof b === "string") return b; if (b instanceof Blob) return await b.text(); if (b instanceof URLSearchParams) return b.toString(); if (typeof b === "object" && typeof b.text === "function") return await b.text(); } catch { } return ""; };
+async function readRequestBody(input, options) {
+  const body = options?.body;
+  // Fetch's non-null init.body overrides a Request's body. Clone before the
+  // original fetch can consume it; never read the caller's stream directly.
+  if (body == null) return input instanceof Request ? input.clone().text() : '';
+  if (typeof body === 'string') return body;
+  if (body instanceof Blob) return body.text();
+  if (body instanceof URLSearchParams) return body.toString();
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return new TextDecoder().decode(body);
+  throw new TypeError(REQUEST_ERRORS.unsupportedBody);
+}
 
-function isSafeBody(body) { if (!body) return true; return (typeof body === "string" || body instanceof Blob || body instanceof URLSearchParams || body instanceof ArrayBuffer || ArrayBuffer.isView(body) || (typeof FormData !== "undefined" && body instanceof FormData)); }
-
-async function safeReadBodyFromInput(input, options) { try { if (input instanceof Request) return await readText(input.clone()); const body = options?.body; if (!isSafeBody(body)) return ""; return await readText(body); } catch { return ""; } }
-
-const isGen = (u) => String(u || "").includes(C.TARGET);
-const isTarget = async (input, opt = {}) => { try { const url = input instanceof Request ? input.url : input; if (!isGen(url)) return false; const text = await safeReadBodyFromInput(input, opt); return text ? text.includes('"messages"') : true; } catch { return input instanceof Request ? isGen(input.url) : isGen(input); } };
+const requestUrl = input => input instanceof Request ? input.url : String(input);
+const isTarget = input => new URL(requestUrl(input), window.location.href).pathname === C.TARGET;
 const getSettings = () => { const d = extension_settings[EXT_ID] || (extension_settings[EXT_ID] = {}); d.preview = d.preview || { enabled: false, timeoutSeconds: C.TIMEOUT }; d.recorded = d.recorded || { enabled: true }; d.preview.timeoutSeconds = C.TIMEOUT; return d; };
 
 function injectPreviewModalStyles() {
@@ -139,18 +147,15 @@ function createMovableModal(title, content) {
   modal.className = 'mp-modal';
   const header = document.createElement('div');
   header.className = 'mp-header';
-  // Template-only UI markup (title is escaped by caller).
-  // eslint-disable-next-line no-unsanitized/property
+  // eslint-disable-next-line no-unsanitized/property -- Template-only UI markup (title is escaped by caller).
   header.innerHTML = `<span>${title}</span><span class="mp-close">✕</span>`;
   const body = document.createElement('div');
   body.className = 'mp-body';
-  // Content is already escaped before building the preview.
-  // eslint-disable-next-line no-unsanitized/property
+  // eslint-disable-next-line no-unsanitized/property -- Content is already escaped before building the preview.
   body.innerHTML = content;
   const footer = document.createElement('div');
   footer.className = 'mp-footer';
   // Template-only UI markup.
-  // eslint-disable-next-line no-unsanitized/property
   footer.innerHTML = `
     <div class="mp-tabs">
       <button class="mp-btn mp-tab-btn active" data-view="beautified" id="mp-view-beautified">美化</button>
@@ -314,7 +319,7 @@ const rawMessages = (d) => {
   try {
     if (Array.isArray(d?.requestData?.messages)) return cloneJson(d.requestData.messages);
     if (Array.isArray(d?.messages)) return cloneJson(d.messages);
-  } catch { }
+  } catch (caughtError) { console.warn({ source: import.meta.url, operation: "rawMessages" }, caughtError); }
   return [];
 };
 const displayContent = (content) => {
@@ -672,7 +677,7 @@ const formatPreview = (d) => {
   });
   return out;
 };
-const formatRaw = (d) => { try { const obj = cloneJson(d?.requestData ?? d); return colorXml(JSON.stringify(obj, null, 2)); } catch { try { return colorXml(String(d)); } catch { return ""; } } };
+const formatRaw = (d) => { try { if (typeof d?.requestBody === 'string') return colorXml(d.requestData == null ? d.requestBody : JSON.stringify(d.requestData, null, 2)); const obj = cloneJson(d?.requestData ?? d); return colorXml(JSON.stringify(obj, null, 2)); } catch { try { return colorXml(String(d)); } catch { return ""; } } };
 const formatBackend = (d) => { try { const obj = simulateBackendPayload(d); return colorXml(JSON.stringify(obj, null, 2)); } catch (error) { try { return colorXml(JSON.stringify({ error: error?.message || String(error) }, null, 2)); } catch { return ""; } } };
 const buildPreviewHtml = (d) => {
   const formatted = formatPreview(d);
@@ -689,32 +694,59 @@ const displayPreview = async (d) => { try { await openPopup(buildPreviewHtml(d),
 
 const pushHistory = (r) => { S.history.unshift(r); if (S.history.length > C.MAX_HISTORY) S.history.length = C.MAX_HISTORY; };
 const extractUser = (ms) => { if (!Array.isArray(ms)) return ""; for (let i = ms.length - 1; i >= 0; i--) if (ms[i]?.role === "user") return ms[i].content || ""; return ""; };
+const isBackgroundGeneration = type => type === 'quiet' || type === 'impersonate';
 
-async function recordReal(input, options) {
-  try {
-    const url = input instanceof Request ? input.url : input;
-    const body = await safeReadBodyFromInput(input, options);
-    if (!body) return;
-    const data = safeJson(body) || {}, ctx = getContext();
-    pushHistory({ url, method: options?.method || (input instanceof Request ? input.method : "POST"), requestData: data, messages: data.messages || [], model: data.model || "Unknown", timestamp: now(), messageId: ctx.chat?.length || 0, characterName: ctx.characters?.[ctx.characterId]?.name || "Unknown", userInput: extractUser(data.messages || []), isRealRequest: true });
-    setTimeout(() => { if (S.history[0] && !S.history[0].associatedMessageId) S.history[0].associatedMessageId = ctx.chat?.length || 0; }, C.ASSOC_DELAY);
-  } catch { }
+function recordReal(snapshot, generation) {
+  const history = S.history;
+  const sequence = generation ? ++generation.requestSequence : 0;
+  // Classify the copied body, never the caller's options. Capture order before
+  // decoding, and keep receipt identity on the generation even if decoding lags.
+  return snapshot.body.then(body => {
+    if (S.history !== history) return;
+    const data = safeJson(body);
+    const owner = isBackgroundGeneration(data?.type) ? null : generation;
+    if (owner?.record?.sequence > sequence) return;
+    const previous = owner?.record;
+    const record = { url: snapshot.url, method: snapshot.method, timestamp: snapshot.timestamp,
+      requestData: data, requestBody: body, associatedMessage: owner?.message ?? null, sequence };
+    const index = previous ? history.indexOf(previous) : -1;
+    if (index >= 0) history[index] = record;
+    else pushHistory(record);
+    if (owner) owner.record = record;
+  });
 }
 
 const findRec = (id) => {
-  if (!S.history.length) return null;
-  const preds = [(r) => r.associatedMessageId === id, (r) => r.messageId === id, (r) => r.messageId === id - 1, (r) => Math.abs(r.messageId - id) <= 1];
-  for (const p of preds) { const m = S.history.find(p); if (m) return m; }
-  const cs = S.history.filter((r) => r.messageId <= id + 2);
-  return cs.length ? cs.sort((a, b) => b.messageId - a.messageId)[0] : S.history[0];
+  const message = getContext().chat?.[id];
+  return message ? S.history.find(record => record.associatedMessage === message) ?? null : null;
 };
 
+function startGeneration(type, options, dryRun) {
+  // Quiet/impersonate never create an assistant floor in either supported host.
+  // They can run inside a foreground generation and must not replace its owner.
+  if (dryRun || isBackgroundGeneration(type)) return;
+  S.generation = { chat: getContext().chat, record: null, message: null, requestSequence: 0,
+    preview: S.isPreview || S.isLong };
+}
+
+function associateRecord(messageId, type) {
+  const generation = S.generation;
+  const message = getContext().chat?.[messageId];
+  if (type === 'first_message' || isBackgroundGeneration(type) || !generation || generation.chat !== getContext().chat ||
+      generation.message || !message || message.is_user) return;
+  // Retain identity, not a guessed index: deleting an earlier floor must not
+  // make this request appear on a different message.
+  generation.message = message;
+  if (generation.record) generation.record.associatedMessage = message;
+}
+
 // Improved purgePreviewArtifacts - follows SillyTavern's batch delete pattern
-async function purgePreviewArtifacts() {
+async function purgePreviewArtifacts(previewChat) {
   try {
     if (!S.pendingPurge) return;
     S.pendingPurge = false;
     const ctx = getContext();
+    if (ctx.chat !== previewChat) return;
     const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
     const start = Math.max(0, Number(S.chatLenBefore) || 0);
     if (start >= chat.length) return;
@@ -731,7 +763,7 @@ async function purgePreviewArtifacts() {
     $('#chat .mes').last().addClass('last_mes');
 
     // 4. Save chat and emit MESSAGE_DELETED event (critical for other plugins)
-    ctx.saveChat?.();
+    observeBackgroundTask(ctx.saveChat?.(), { source: import.meta.url, operation: 'purgePreviewArtifacts' });
     await eventSource.emit(event_types.MESSAGE_DELETED, start);
   } catch (e) {
     console.error('[message-preview] purgePreviewArtifacts error', e);
@@ -748,15 +780,15 @@ function oneShotOnLast(ev, handler) {
   if (typeof eventSource.makeLast === "function") {
     eventSource.makeLast(ev, wrapped);
     off = () => {
-      try { eventSource.removeListener?.(ev, wrapped); } catch { }
-      try { eventSource.off?.(ev, wrapped); } catch { }
+      try { eventSource.removeListener?.(ev, wrapped); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "oneShotOnLast" }, caughtError); }
+      try { eventSource.off?.(ev, wrapped); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "oneShotOnLast" }, caughtError); }
     };
   } else if (S.tailAPI?.onLast) {
     const disposer = S.tailAPI.onLast(ev, wrapped);
-    off = () => { try { disposer?.(); } catch { } };
+    off = () => { try { disposer?.(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "oneShotOnLast" }, caughtError); } };
   } else {
     eventSource.on(ev, wrapped);
-    off = () => { try { eventSource.removeListener?.(ev, wrapped); } catch { } };
+    off = () => { try { eventSource.removeListener?.(ev, wrapped); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "oneShotOnLast" }, caughtError); } };
   }
   return off;
 }
@@ -764,96 +796,83 @@ function oneShotOnLast(ev, handler) {
 function installEventSourceTail(es) {
   if (!es || es.__lw_tailInstalled) return es?.__lw_tailAPI || null;
   const SYM = { MW_STACK: Symbol.for("lwbox.es.emitMiddlewareStack"), BASE: Symbol.for("lwbox.es.emitBase"), ORIG_DESC: Symbol.for("lwbox.es.emit.origDesc"), COMPOSED: Symbol.for("lwbox.es.emit.composed"), ID: Symbol.for("lwbox.middleware.identity") };
-  const getFnFromDesc = (d) => { try { if (typeof d?.value === "function") return d.value; if (typeof d?.get === "function") { const v = d.get.call(es); if (typeof v === "function") return v; } } catch { } return es.emit?.bind?.(es) || es.emit; };
+  const getFnFromDesc = (d) => { try { if (typeof d?.value === "function") return d.value; if (typeof d?.get === "function") { const v = d.get.call(es); if (typeof v === "function") return v; } } catch (caughtError) { console.warn({ source: import.meta.url, operation: "getFnFromDesc" }, caughtError); } return es.emit?.bind?.(es) || es.emit; };
   const compose = (base, stack) => stack.reduce((acc, mw) => mw(acc), base);
   const tails = new Map();
   const addTail = (ev, fn) => { if (typeof fn !== "function") return () => { }; const arr = tails.get(ev) || []; arr.push(fn); tails.set(ev, arr); return () => { const a = tails.get(ev); if (!a) return; const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); }; };
-  const runTails = (ev, args) => { const arr = tails.get(ev); if (!arr?.length) return; for (const h of arr.slice()) { try { h(...args); } catch (e) { } } };
+  const runTails = (ev, args) => { const arr = tails.get(ev); if (!arr?.length) return; for (const h of arr.slice()) { try { h(...args); } catch (e) { console.warn({ source: import.meta.url, operation: "runTails" }, e); } } };
   const makeTailMw = () => { const mw = (next) => function patchedEmit(ev, ...args) { let r; try { r = next.call(this, ev, ...args); } catch (e) { queueMicrotask(() => runTails(ev, args)); throw e; } if (r && typeof r.then === "function") r.finally(() => runTails(ev, args)); else queueMicrotask(() => runTails(ev, args)); return r; }; Object.defineProperty(mw, SYM.ID, { value: true }); return Object.freeze(mw); };
-  const ensureAccessor = () => { try { const d = Object.getOwnPropertyDescriptor(es, "emit"); if (!es[SYM.ORIG_DESC]) es[SYM.ORIG_DESC] = d || null; es[SYM.BASE] ||= getFnFromDesc(d); Object.defineProperty(es, "emit", { configurable: true, enumerable: d?.enumerable ?? true, get() { return reapply(); }, set(v) { if (typeof v === "function") { es[SYM.BASE] = v; queueMicrotask(reapply); } } }); } catch { } };
+  const ensureAccessor = () => { try { const d = Object.getOwnPropertyDescriptor(es, "emit"); if (!es[SYM.ORIG_DESC]) es[SYM.ORIG_DESC] = d || null; es[SYM.BASE] ||= getFnFromDesc(d); Object.defineProperty(es, "emit", { configurable: true, enumerable: d?.enumerable ?? true, get() { return reapply(); }, set(v) { if (typeof v === "function") { es[SYM.BASE] = v; queueMicrotask(reapply); } } }); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "ensureAccessor" }, caughtError); } };
   const reapply = () => { try { const base = es[SYM.BASE] || getFnFromDesc(Object.getOwnPropertyDescriptor(es, "emit")) || es.emit.bind(es); const stack = es[SYM.MW_STACK] || (es[SYM.MW_STACK] = []); let idx = stack.findIndex((m) => m && m[SYM.ID]); if (idx === -1) { stack.push(makeTailMw()); idx = stack.length - 1; } if (idx !== stack.length - 1) { const mw = stack[idx]; stack.splice(idx, 1); stack.push(mw); } const composed = compose(base, stack) || base; if (!es[SYM.COMPOSED] || es[SYM.COMPOSED]._base !== base || es[SYM.COMPOSED]._stack !== stack) { composed._base = base; composed._stack = stack; es[SYM.COMPOSED] = composed; } return es[SYM.COMPOSED]; } catch { return es.emit; } };
   ensureAccessor();
   queueMicrotask(reapply);
-  const api = { onLast: (e, h) => addTail(e, h), removeLast: (e, h) => { const a = tails.get(e); if (!a) return; const i = a.indexOf(h); if (i >= 0) a.splice(i, 1); }, uninstall() { try { const s = es[SYM.MW_STACK]; const i = Array.isArray(s) ? s.findIndex((m) => m && m[SYM.ID]) : -1; if (i >= 0) s.splice(i, 1); const orig = es[SYM.ORIG_DESC]; if (orig) { try { Object.defineProperty(es, "emit", orig); } catch { Object.defineProperty(es, "emit", { configurable: true, enumerable: true, writable: true, value: es[SYM.BASE] || es.emit }); } } else { Object.defineProperty(es, "emit", { configurable: true, enumerable: true, writable: true, value: es[SYM.BASE] || es.emit }); } } catch { } delete es.__lw_tailInstalled; delete es.__lw_tailAPI; tails.clear(); } };
+  const api = { onLast: (e, h) => addTail(e, h), removeLast: (e, h) => { const a = tails.get(e); if (!a) return; const i = a.indexOf(h); if (i >= 0) a.splice(i, 1); }, uninstall() { try { const s = es[SYM.MW_STACK]; const i = Array.isArray(s) ? s.findIndex((m) => m && m[SYM.ID]) : -1; if (i >= 0) s.splice(i, 1); const orig = es[SYM.ORIG_DESC]; if (orig) { try { Object.defineProperty(es, "emit", orig); } catch { Object.defineProperty(es, "emit", { configurable: true, enumerable: true, writable: true, value: es[SYM.BASE] || es.emit }); } } else { Object.defineProperty(es, "emit", { configurable: true, enumerable: true, writable: true, value: es[SYM.BASE] || es.emit }); } } catch (caughtError) { console.warn({ source: import.meta.url, operation: "uninstall" }, caughtError); } delete es.__lw_tailInstalled; delete es.__lw_tailAPI; tails.clear(); } };
   Object.defineProperty(es, "__lw_tailInstalled", { value: true });
   Object.defineProperty(es, "__lw_tailAPI", { value: api });
   return api;
 }
 
-let __installed = false;
-const MW_KEY = Symbol.for("lwbox.fetchMiddlewareStack");
-const BASE_KEY = Symbol.for("lwbox.fetchBase");
-const ORIG_KEY = Symbol.for("lwbox.fetch.origDesc");
-const CMP_KEY = Symbol.for("lwbox.fetch.composed");
-const ID = Symbol.for("lwbox.middleware.identity");
-const getFetchFromDesc = (d) => { try { if (typeof d?.value === "function") return d.value; if (typeof d?.get === "function") { const v = d.get.call(window); if (typeof v === "function") return v; } } catch { } return globalThis.fetch; };
-const compose = (base, stack) => stack.reduce((acc, mw) => mw(acc), base);
-const withTimeout = (p, ms = 200) => { try { return Promise.race([p, new Promise((r) => setTimeout(r, ms))]); } catch { return p; } };
-const ensureAccessor = () => { try { const d = Object.getOwnPropertyDescriptor(window, "fetch"); if (!window[ORIG_KEY]) window[ORIG_KEY] = d || null; window[BASE_KEY] ||= getFetchFromDesc(d); Object.defineProperty(window, "fetch", { configurable: true, enumerable: d?.enumerable ?? true, get() { return reapply(); }, set(v) { if (typeof v === "function") { window[BASE_KEY] = v; queueMicrotask(reapply); } } }); } catch { } };
-const reapply = () => { try { const base = window[BASE_KEY] || getFetchFromDesc(Object.getOwnPropertyDescriptor(window, "fetch")); const stack = window[MW_KEY] || (window[MW_KEY] = []); let idx = stack.findIndex((m) => m && m[ID]); if (idx === -1) { stack.push(makeMw()); idx = stack.length - 1; } if (idx !== window[MW_KEY].length - 1) { const mw = window[MW_KEY][idx]; window[MW_KEY].splice(idx, 1); window[MW_KEY].push(mw); } const composed = compose(base, stack) || base; if (!window[CMP_KEY] || window[CMP_KEY]._base !== base || window[CMP_KEY]._stack !== stack) { composed._base = base; composed._stack = stack; window[CMP_KEY] = composed; } return window[CMP_KEY]; } catch { return globalThis.fetch; } };
-function makeMw() {
-  const mw = (next) => async function f(input, options = {}) {
-    try {
-      if (await isTarget(input, options)) {
-        if (S.isPreview || S.isLong) {
-          const url = input instanceof Request ? input.url : input;
-          return interceptPreview(url, options).catch(() => new Response(JSON.stringify({ error: { message: "拦截失败，请手动中止消息生成。" } }), { status: 200, headers: { "Content-Type": "application/json" } }));
-        } else { try { await withTimeout(recordReal(input, options)); } catch { } }
-      }
-    } catch { }
-    return Reflect.apply(next, this, arguments);
-  };
-  Object.defineProperty(mw, ID, { value: true, enumerable: false });
-  return Object.freeze(mw);
-}
+let fetchHook = null;
+
 function installFetch() {
-  if (__installed) return; __installed = true;
-  try {
-    window[MW_KEY] ||= [];
-    window[BASE_KEY] ||= getFetchFromDesc(Object.getOwnPropertyDescriptor(window, "fetch"));
-    ensureAccessor();
-    if (!window[MW_KEY].some((m) => m && m[ID])) window[MW_KEY].push(makeMw());
-    else {
-      const i = window[MW_KEY].findIndex((m) => m && m[ID]);
-      if (i !== window[MW_KEY].length - 1) {
-        const mw = window[MW_KEY][i];
-        window[MW_KEY].splice(i, 1);
-        window[MW_KEY].push(mw);
+  if (!fetchHook) {
+    const original = window.fetch;
+    const observer = function (input, options) {
+      let preview = false;
+      try {
+        if (S.active && geEnabled() && isTarget(input)) {
+          const settings = extension_settings[EXT_ID];
+          const generation = S.generation && !S.generation.message && S.generation.chat === getContext().chat ? S.generation : null;
+          preview = runtimeOptions.supportsPreview && settings.preview.enabled && (S.isPreview || S.isLong || generation?.preview);
+          if (preview || settings.recorded.enabled) {
+            const snapshot = { url: requestUrl(input), method: options?.method || (input instanceof Request ? input.method : 'GET'),
+              timestamp: now(), body: readRequestBody(input, options) };
+            if (preview) return interceptPreview(snapshot).catch(error => {
+              S.reject?.(error); S.resolve = S.reject = null;
+              throw error;
+            });
+            observeBackgroundTask(recordReal(snapshot, generation), { source: import.meta.url, operation: 'recordReal' });
+          }
+        }
+      } catch (error) {
+        // Only preview may block a request. A failed observation must never
+        // substitute a response, consume a response stream or change an error.
+        if (preview) return Promise.reject(error);
+        console.warn({ source: import.meta.url, operation: 'observeRequest' }, error);
       }
-    }
-    queueMicrotask(reapply);
-    window.addEventListener("pageshow", reapply, { passive: true });
-    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") reapply(); }, { passive: true });
-    window.addEventListener("focus", reapply, { passive: true });
-  } catch { }
+      return Reflect.apply(original, this, arguments);
+    };
+    fetchHook = { original, observer };
+    window.fetch = observer;
+  } else if (window.fetch === fetchHook.original) {
+    window.fetch = fetchHook.observer;
+  }
 }
+
 function uninstallFetch() {
-  if (!__installed) return;
-  try {
-    const s = window[MW_KEY];
-    const i = Array.isArray(s) ? s.findIndex((m) => m && m[ID]) : -1;
-    if (i >= 0) s.splice(i, 1);
-    const others = Array.isArray(window[MW_KEY]) && window[MW_KEY].length;
-    const orig = window[ORIG_KEY];
-    if (!others) {
-      if (orig) {
-        try { Object.defineProperty(window, "fetch", orig); }
-        catch { Object.defineProperty(window, "fetch", { configurable: true, enumerable: true, writable: true, value: window[BASE_KEY] || globalThis.fetch }); }
-      } else {
-        Object.defineProperty(window, "fetch", { configurable: true, enumerable: true, writable: true, value: window[BASE_KEY] || globalThis.fetch });
-      }
-    } else {
-      reapply();
-    }
-  } catch { }
-  __installed = false;
+  S.active = false;
+  // A later wrapper may have captured observer. Leave that wrapper intact;
+  // the captured function is now transparent, and re-enabling reuses it.
+  if (fetchHook && window.fetch === fetchHook.observer) window.fetch = fetchHook.original;
 }
 const setupFetch = () => { if (!S.active) { installFetch(); S.active = true; } };
-const restoreFetch = () => { if (S.active) { uninstallFetch(); S.active = false; } };
-const updateFetchState = () => { const st = getSettings(), need = (st.preview.enabled || st.recorded.enabled); if (need && !S.active) setupFetch(); if (!need && S.active) restoreFetch(); };
+const restoreFetch = () => uninstallFetch();
+const updateFetchState = () => {
+  const settings = getSettings();
+  if (!settings.preview.enabled) {
+    S.isLong = false;
+    if (S.generation) S.generation.preview = false;
+    $q('#message_preview_btn').css('color', '');
+  }
+  if (!settings.recorded.enabled) { S.history = []; if (S.generation) S.generation.record = null; }
+  if (geEnabled() && (settings.preview.enabled || settings.recorded.enabled)) setupFetch();
+  // Switches suspend observation, not the forwarding entry point. Scripts
+  // loaded while disabled still capture the same innermost observer.
+  else S.active = false;
+};
 
-async function interceptPreview(url, options) {
-  const body = await safeReadBodyFromInput(url, options);
+async function interceptPreview(snapshot) {
+  const body = await snapshot.body;
   const data = safeJson(body) || {};
   const userInput = extractUser(data?.messages || []);
   const ctx = getContext();
@@ -864,11 +883,11 @@ async function interceptPreview(url, options) {
     if (chat.length > 0 && chat[chat.length - 1]?.is_user === true) start = chat.length - 1;
     S.chatLenBefore = start;
     S.pendingPurge = true;
-    oneShotOnLast(event_types.GENERATION_ENDED, () => setTimeout(() => purgePreviewArtifacts(), 0));
+    oneShotOnLast(event_types.GENERATION_ENDED, () => setTimeout(observeAsyncCallback(() => purgePreviewArtifacts(chat), { source: import.meta.url, operation: "callback" }), 0));
   }
 
-  S.previewData = { url, method: options?.method || "POST", requestData: data, messages: data?.messages || [], model: data?.model || "Unknown", timestamp: now(), userInput, isPreview: true };
-  if (S.isLong) { setTimeout(() => { displayPreview(S.previewData); }, 100); } else if (S.resolve) { S.resolve({ success: true, data: S.previewData }); S.resolve = S.reject = null; }
+  S.previewData = { url: snapshot.url, method: snapshot.method, requestBody: body, requestData: data, timestamp: snapshot.timestamp, userInput, isPreview: true };
+  if (S.isLong) { setTimeout(() => { observeBackgroundTask(displayPreview(S.previewData), { source: import.meta.url, operation: "callback" }); }, 100); } else if (S.resolve) { S.resolve({ success: true, data: S.previewData }); S.resolve = S.reject = null; }
   const payload = S.isLong ? { choices: [{ message: { content: "【小白X】已拦截消息" }, finish_reason: "stop" }], intercepted: true } : { choices: [{ message: { content: "" }, finish_reason: "stop" }] };
   return new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } });
 }
@@ -880,10 +899,9 @@ const addHistoryButtonsDebounced = debounce(() => {
   $("#chat .mes").each(function () {
     const id = parseInt($(this).attr("mesid")), isUser = $(this).attr("is_user") === "true";
     if (id <= 0 || isUser) return;
-    // 使用 mes_button 并挂到 .mes_block .mes_buttons，与剧情总结按钮一致，跟随在原生菜单按钮后面
-    const btn = $(`<div class="mes_button mes_history_preview" title="查看历史API请求"><i class="fa-regular fa-note-sticky"></i></div>`).on("click", (e) => { e.preventDefault(); e.stopPropagation(); showHistoryPreview(id); });
+    const btn = $(`<div class="mes_btn mes_history_preview" title="查看历史API请求"><i class="fa-regular fa-note-sticky"></i></div>`).on("click", (e) => { e.preventDefault(); e.stopPropagation(); observeBackgroundTask(showHistoryPreview(id), { source: import.meta.url, operation: "callback" }); });
     if (window.registerButtonToSubContainer && window.registerButtonToSubContainer(id, btn[0])) return;
-    $(this).find(".mes_block .mes_buttons").append(btn);
+    $(this).find(".flex-container.flex1.alignitemscenter").append(btn);
   });
 }, C.DEBOUNCE);
 
@@ -893,7 +911,7 @@ function mountHistoryButton(message, messageId) {
   if (message.querySelector('.mes_history_preview')) return;
 
   const button = document.createElement('div');
-  button.className = 'mes_button mes_history_preview';
+  button.className = 'mes_btn mes_history_preview';
   button.title = '查看历史API请求';
   const icon = document.createElement('i');
   icon.className = 'fa-regular fa-note-sticky';
@@ -901,11 +919,11 @@ function mountHistoryButton(message, messageId) {
   button.addEventListener('click', event => {
     event.preventDefault();
     event.stopPropagation();
-    showHistoryPreview(messageId);
+    observeBackgroundTask(showHistoryPreview(messageId), { source: import.meta.url, operation: "callback" });
   });
 
   if (!window.registerButtonToSubContainer?.(messageId, button)) {
-    message.querySelector('.mes_block .mes_buttons')?.appendChild(button);
+    message.querySelector('.flex-container.flex1.alignitemscenter')?.appendChild(button);
   }
   return () => button.remove();
 }
@@ -913,7 +931,7 @@ function mountHistoryButton(message, messageId) {
 const disableSend = (dis = true) => {
   const $b = $q("#send_but");
   if (dis) { S.sendBtnWasDisabled = $b.prop("disabled"); $b.prop("disabled", true).off("click.preview-block").on("click.preview-block", (e) => { e.preventDefault(); e.stopImmediatePropagation(); return false; }); }
-  else { $b.prop("disabled", S.sendBtnWasDisabled).off("click.preview-block"); S.sendBtnWasDisabled = false; }
+  else if (S.sendBtnWasDisabled !== null) { $b.prop("disabled", S.sendBtnWasDisabled).off("click.preview-block"); S.sendBtnWasDisabled = null; }
 };
 const triggerSend = () => {
   const $b = $q("#send_but"), $t = $q("#send_textarea"), txt = String($t.val() || ""); if (!txt.trim()) return false;
@@ -921,45 +939,46 @@ const triggerSend = () => {
 };
 
 async function showPreview() {
-  let toast = null, backup = null;
+  let toast = null, backup = null, captured = false;
   try {
     const set = getSettings(); if (!set.preview.enabled || !geEnabled()) return toastr.warning("消息拦截功能未启用");
     const text = String($q("#send_textarea").val() || "").trim(); if (!text) return toastr.error("请先输入消息内容");
 
     backup = text; disableSend(true);
     const ctx = getContext();
+    const previewChat = ctx.chat;
     S.chatLenBefore = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
     S.isPreview = true; S.previewData = null; S.previewIds.clear(); S.previewAbort = new AbortController();
     S.pendingPurge = true;
 
     const endHandler = () => {
-      try { if (S.genEndedOff) { S.genEndedOff(); S.genEndedOff = null; } } catch { }
+      try { if (S.genEndedOff) { S.genEndedOff(); S.genEndedOff = null; } } catch (caughtError) { console.warn({ source: import.meta.url, operation: "endHandler" }, caughtError); }
       if (S.pendingPurge) {
-        setTimeout(() => purgePreviewArtifacts(), 0);
+        setTimeout(observeAsyncCallback(() => purgePreviewArtifacts(previewChat), { source: import.meta.url, operation: "callback" }), 0);
       }
     };
 
     S.genEndedOff = oneShotOnLast(event_types.GENERATION_ENDED, endHandler);
-    clearTimeout(S.cleanupFallback);
-    S.cleanupFallback = setTimeout(() => {
-      try { if (S.genEndedOff) { S.genEndedOff(); S.genEndedOff = null; } } catch { }
-      purgePreviewArtifacts();
-    }, 1500);
 
     toast = toastr.info(`正在拦截请求...（${set.preview.timeoutSeconds}秒超时）`, "消息拦截", { timeOut: 0, tapToDismiss: false });
 
     if (!triggerSend()) throw new Error("无法触发发送事件");
 
     const res = await waitIntercept().catch((e) => ({ success: false, error: e?.message || e }));
+    captured = res.success;
     if (toast) { toastr.clear(toast); toast = null; }
     if (res.success) { await displayPreview(res.data); toastr.success("拦截成功！", "", { timeOut: 3000 }); }
     else toastr.error(`拦截失败: ${res.error}`, "", { timeOut: 5000 });
   } catch (e) {
     if (toast) toastr.clear(toast); toastr.error(`拦截异常: ${e.message}`, "", { timeOut: 5000 });
   } finally {
-    try { S.previewAbort?.abort("拦截结束"); } catch { } S.previewAbort = null;
-    if (S.resolve) S.resolve({ success: false, error: "拦截已取消" }); S.resolve = S.reject = null;
-    clearTimeout(S.cleanupFallback); S.cleanupFallback = null;
+    if (!captured) {
+      S.genEndedOff?.();
+      S.genEndedOff = null;
+      S.pendingPurge = false;
+    }
+    try { S.previewAbort?.abort("拦截结束"); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "showPreview" }, caughtError); } S.previewAbort = null;
+    if (S.resolve) S.resolve({ success: false, error: REQUEST_ERRORS.previewCancelled }); S.resolve = S.reject = null;
     S.isPreview = false; S.previewData = null;
     disableSend(false); if (backup) $q("#send_textarea").val(backup);
   }
@@ -969,7 +988,7 @@ async function showHistoryPreview(messageId) {
   try {
     const set = getSettings(); if (!set.recorded.enabled || !geEnabled()) return;
     const rec = findRec(messageId);
-    if (rec?.messages?.length || rec?.requestData?.messages?.length) await openPopup(buildPreviewHtml({ ...rec, isHistoryPreview: true, targetMessageId: messageId }), `消息历史查看 - 第 ${messageId + 1} 条消息`);
+    if (rec?.requestBody != null) await openPopup(buildPreviewHtml({ ...rec, isHistoryPreview: true, targetMessageId: messageId }), `消息历史查看 - 第 ${messageId + 1} 条消息`);
     else toastr.warning(`未找到第 ${messageId + 1} 条消息的API请求记录`);
   } catch { toastr.error("查看历史消息失败"); }
 }
@@ -984,9 +1003,9 @@ const cleanupMemory = () => {
 };
 
 function onLast(ev, handler) {
-  if (typeof eventSource.makeLast === "function") { eventSource.makeLast(ev, handler); S.listeners.push({ e: ev, h: handler, off: () => { } }); return; }
+  if (typeof eventSource.makeLast === "function") { eventSource.makeLast(ev, handler); S.listeners.push({ e: ev, h: handler, off: () => OFF(ev, handler) }); return; }
   if (S.tailAPI?.onLast) { const off = S.tailAPI.onLast(ev, handler); S.listeners.push({ e: ev, h: handler, off }); return; }
-  const tail = (...args) => queueMicrotask(() => { try { handler(...args); } catch { } });
+  const tail = (...args) => queueMicrotask(() => { try { handler(...args); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "tail" }, caughtError); } });
   eventSource.on(ev, tail);
   S.listeners.push({ e: ev, h: tail, off: () => eventSource.removeListener?.(ev, tail) });
 }
@@ -997,25 +1016,15 @@ const addEvents = () => {
     { e: event_types.MESSAGE_RECEIVED, h: addHistoryButtonsDebounced },
     { e: event_types.CHARACTER_MESSAGE_RENDERED, h: addHistoryButtonsDebounced },
     { e: event_types.USER_MESSAGE_RENDERED, h: addHistoryButtonsDebounced },
-    { e: event_types.CHAT_CHANGED, h: () => { S.history = []; setTimeout(addHistoryButtonsDebounced, C.CHECK); } },
-    { e: event_types.MESSAGE_RECEIVED, h: (messageId) => setTimeout(() => { const r = S.history.find((x) => !x.associatedMessageId && now() - x.timestamp < C.REQ_WINDOW); if (r) r.associatedMessageId = messageId; }, 100) },
+    { e: event_types.CHAT_CHANGED, h: () => { S.history = []; S.generation = null; setTimeout(addHistoryButtonsDebounced, C.CHECK); } },
+    { e: event_types.MESSAGE_RECEIVED, h: associateRecord },
+    { e: event_types.GENERATION_STARTED, h: startGeneration },
+    // ENDED has no generation identity and quiet calls can emit it too. Only
+    // MESSAGE_RECEIVED closes the foreground record (including streamed replies).
+    { e: event_types.GENERATION_ENDED, h: () => { if (S.generation) S.generation.preview = false; } },
   ].forEach(({ e, h }) => onLast(e, h));
-  const late = (payload) => {
-    try {
-      const ctx = getContext();
-      pushHistory({
-        url: C.TARGET, method: "POST", requestData: payload, messages: payload?.messages || [], model: payload?.model || "Unknown",
-        timestamp: now(), messageId: ctx.chat?.length || 0, characterName: ctx.characters?.[ctx.characterId]?.name || "Unknown",
-        userInput: extractUser(payload?.messages || []), isRealRequest: true, source: "settings_ready",
-      });
-    } catch { }
-    queueMicrotask(() => updateFetchState());
-  };
-  if (typeof eventSource.makeLast === "function") { eventSource.makeLast(event_types.CHAT_COMPLETION_SETTINGS_READY, late); S.listeners.push({ e: event_types.CHAT_COMPLETION_SETTINGS_READY, h: late, off: () => { } }); }
-  else if (S.tailAPI?.onLast) { const off = S.tailAPI.onLast(event_types.CHAT_COMPLETION_SETTINGS_READY, late); S.listeners.push({ e: event_types.CHAT_COMPLETION_SETTINGS_READY, h: late, off }); }
-  else { ON(event_types.CHAT_COMPLETION_SETTINGS_READY, late); S.listeners.push({ e: event_types.CHAT_COMPLETION_SETTINGS_READY, h: late, off: () => OFF(event_types.CHAT_COMPLETION_SETTINGS_READY, late) }); queueMicrotask(() => { try { OFF(event_types.CHAT_COMPLETION_SETTINGS_READY, late); } catch { } try { ON(event_types.CHAT_COMPLETION_SETTINGS_READY, late); } catch { } }); }
 };
-const removeEvents = () => { S.listeners.forEach(({ e, h, off }) => { if (typeof off === "function") { try { off(); } catch { } } else { try { OFF(e, h); } catch { } } }); S.listeners = []; };
+const removeEvents = () => { S.listeners.forEach(({ e, h, off }) => { if (typeof off === "function") { try { off(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "removeEvents" }, caughtError); } } else { try { OFF(e, h); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "removeEvents" }, caughtError); } } }); S.listeners = []; };
 
 const toggleLong = () => {
   S.isLong = !S.isLong;
@@ -1033,7 +1042,7 @@ const bindBtn = () => {
   const $b = $q("#message_preview_btn");
   $b.on("mousedown touchstart", () => { S.longPressTimer = setTimeout(() => toggleLong(), S.longPressDelay); });
   $b.on("mouseup touchend mouseleave", () => { if (S.longPressTimer) { clearTimeout(S.longPressTimer); S.longPressTimer = null; } });
-  $b.on("click", () => { if (S.longPressTimer) { clearTimeout(S.longPressTimer); S.longPressTimer = null; return; } if (!S.isLong) showPreview(); });
+  $b.on("click", () => { if (S.longPressTimer) { clearTimeout(S.longPressTimer); S.longPressTimer = null; return; } if (!S.isLong) observeBackgroundTask(showPreview(), { source: import.meta.url, operation: "callback" }); });
 };
 
 const waitIntercept = () => new Promise((resolve, reject) => {
@@ -1041,24 +1050,30 @@ const waitIntercept = () => new Promise((resolve, reject) => {
   S.resolve = (v) => { clearTimeout(t); resolve(v); }; S.reject = (e) => { clearTimeout(t); reject(e); };
 });
 
-function cleanup() {
+function cleanup({ detachFetch = true } = {}) {
   $('#xiaobaix_preview_enabled, #xiaobaix_recorded_enabled').off('change.xbMessagePreview');
-  removeEvents(); restoreFetch(); disableSend(false);
+  removeEvents();
+  if (detachFetch) restoreFetch();
+  else S.active = false;
+  disableSend(false);
   removeOwnedHistoryButtons(); $("#message_preview_btn").remove(); cleanupMemory();
-  Object.assign(S, { resolve: null, reject: null, isPreview: false, isLong: false, interceptedIds: [], chatLenBefore: 0, sendBtnWasDisabled: false, pendingPurge: false });
+  if (S.resolve) S.resolve({ success: false, error: REQUEST_ERRORS.previewCancelled });
+  Object.assign(S, { resolve: null, reject: null, isPreview: false, isLong: false, interceptedIds: [], chatLenBefore: 0, sendBtnWasDisabled: null, pendingPurge: false, history: [], generation: null });
   if (S.cleanTimer) { clearInterval(S.cleanTimer); S.cleanTimer = null; }
   if (S.longPressTimer) { clearTimeout(S.longPressTimer); S.longPressTimer = null; }
-  if (S.restoreLong) { try { S.restoreLong(); } catch { } S.restoreLong = null; }
-  if (S.genEndedOff) { try { S.genEndedOff(); } catch { } S.genEndedOff = null; }
-  if (S.cleanupFallback) { clearTimeout(S.cleanupFallback); S.cleanupFallback = null; }
+  if (S.restoreLong) { try { S.restoreLong(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "cleanup" }, caughtError); } S.restoreLong = null; }
+  if (S.genEndedOff) { try { S.genEndedOff(); } catch (caughtError) { console.warn({ source: import.meta.url, operation: "cleanup" }, caughtError); } S.genEndedOff = null; }
 }
 
 function initMessagePreview() {
   try {
-    cleanup();
+    const history = S.history;
+    const generation = S.generation;
+    cleanup({ detachFetch: false });
     const set = getSettings();
+    if (set.recorded.enabled) { S.history = history; S.generation = generation; }
     if (!runtimeOptions.supportsPreview && set.preview.enabled) return;
-    S.tailAPI = installEventSourceTail(eventSource);
+    S.tailAPI = typeof eventSource.makeLast === 'function' ? null : installEventSourceTail(eventSource);
     const btn = $(`<div id="message_preview_btn" class="fa-regular fa-note-sticky interactable" title="预览消息"></div>`);
     $("#send_but").before(btn); bindBtn();
     $("#xiaobaix_preview_enabled").prop("checked", set.preview.enabled).on("change.xbMessagePreview", function () {
@@ -1078,11 +1093,14 @@ function initMessagePreview() {
     if (!set.preview.enabled) $("#message_preview_btn").hide();
     updateFetchState(); if (set.recorded.enabled) addHistoryButtonsDebounced();
     if (set.preview.enabled || set.recorded.enabled) addEvents();
-    if (window.registerModuleCleanup) window.registerModuleCleanup("messagePreview", cleanup);
+    if (window.registerModuleCleanup) window.registerModuleCleanup("messagePreview", () => cleanup({ detachFetch: false }));
     if (set.preview.enabled) S.cleanTimer = setInterval(cleanupMemory, C.CLEAN);
   } catch { toastr.error("模块初始化失败"); }
 }
 
+// Install before delayed UI initialization, so later fetch wrappers capture
+// this single observation point. It stays inactive until the feature is ready.
+installFetch();
 window.addEventListener("beforeunload", cleanup);
 window.messagePreviewCleanup = cleanup;
 

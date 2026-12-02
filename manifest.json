@@ -1,12 +1,12 @@
 {
-    "display_name": "Daan 二改｜小白X",
+    "display_name": "LittleWhiteBox",
     "loading_order": 10,
     "requires": [],
     "optional": [],
-    "js": "index.js",
+    "js": "dist/host/plugin.js",
     "css": "style.css",
     "author": "biex",
-    "version": "3.1.20",
+    "version": "3.3.0",
     "homePage": "https://github.com/RT15548/LittleWhiteBox",
     "generate_interceptor": "xiaobaixGenerateInterceptor",
     "hooks": {

@@ -1,6 +1,9 @@
-import { describeMemoryFile, findMemoryFileByPath } from '../memory/memory-files.js';
+import { renderComposerActions } from './composer.js';
 import { ACTIVITY_COPY as C } from './activity-copy.js';
+import { renderApiSummary } from './api-entry.js';
 import { updateChromeIcon } from './chrome-icons.js';
+import { COMPOSER_COPY } from './composer-copy.js';
+import { ASSISTANT_NARROW_QUERY, isAssistantMobileDevice } from '../../shared/window-layout.js';
 
 function appendSvgPath(svg, d) {
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
@@ -34,104 +37,18 @@ function createSaveIcon(status = 'idle') {
     return svg;
 }
 
-export function collectContextHintItems(state = {}) {
-    const workspaceSelection = state.workspaceSelectionContext || {};
-    const externalEditorContext = state.externalEditorContext || null;
-    const contextItems = [];
-    const isMemoryPanel = state.workspacePanelMode === 'memory';
-    const selectedFilePath = isMemoryPanel
-        ? String(state.selectedSkillFilePath || '').trim()
-        : String(state.selectedFilePath || '').trim();
-    const selectedTreePath = isMemoryPanel ? '' : String(state.selectedTreePath || '').trim();
-    const formatContextHint = (text) => `上下文：${text}`;
-
-    if (externalEditorContext && (externalEditorContext.filePath || externalEditorContext.note || externalEditorContext.selectionText)) {
-        const parts = [];
-        if (externalEditorContext.filePath) {
-            parts.push(`外部编辑器：${externalEditorContext.filePath}`);
-        } else {
-            parts.push('外部编辑器上下文');
-        }
-        if (externalEditorContext.lineStart) {
-            parts.push(
-                externalEditorContext.lineEnd && externalEditorContext.lineEnd !== externalEditorContext.lineStart
-                    ? `第 ${externalEditorContext.lineStart}-${externalEditorContext.lineEnd} 行`
-                    : `第 ${externalEditorContext.lineStart} 行`,
-            );
-        }
-        if (externalEditorContext.selectionText) {
-            parts.push('含选中文本');
-        }
-        contextItems.push(formatContextHint(parts.join(' · ')));
-    }
-
-    if (state.isWorkspaceOpen) {
-        if (selectedTreePath && String(selectedTreePath).endsWith('/') && (!selectedFilePath || selectedTreePath !== selectedFilePath)) {
-            const parts = [`工作区目录：${selectedTreePath}`];
-            if (!selectedFilePath) {
-                parts.push('未锁定具体文件');
-            }
-            contextItems.push(formatContextHint(parts.join(' · ')));
-        } else if (selectedFilePath) {
-            const memoryFile = isMemoryPanel ? findMemoryFileByPath(state.skillFiles, selectedFilePath) : null;
-            const memoryDescriptor = isMemoryPanel ? describeMemoryFile(memoryFile, selectedFilePath) : null;
-            const parts = [isMemoryPanel
-                ? `记忆区${memoryDescriptor.kindLabel}：${memoryDescriptor.displayName}`
-                : `工作区文件：${selectedFilePath}`];
-            if (workspaceSelection.filePath === selectedFilePath && (workspaceSelection.text || workspaceSelection.lineStart)) {
-                if (workspaceSelection.lineStart) {
-                    parts.push(
-                        workspaceSelection.lineEnd && workspaceSelection.lineEnd !== workspaceSelection.lineStart
-                            ? `已选第 ${workspaceSelection.lineStart}-${workspaceSelection.lineEnd} 行`
-                            : `已选第 ${workspaceSelection.lineStart} 行`,
-                    );
-                } else if (workspaceSelection.text) {
-                    parts.push('含选中文本');
-                }
-            }
-            contextItems.push(formatContextHint(parts.join(' · ')));
-        }
-    }
-
-    return contextItems;
-}
-
-export function renderContextHint(root, state) {
-    if (!root) return;
-    const contextHint = root.querySelector('#xb-assistant-context-hint');
-    if (!contextHint) return;
-
-    const contextItems = collectContextHintItems(state);
-    contextHint.toggleAttribute('hidden', !contextItems.length);
-    if (!contextItems.length) {
-        contextHint.replaceChildren();
-        return;
-    }
-
-    contextHint.replaceChildren();
-    contextItems.forEach((item) => {
-        const pill = document.createElement('div');
-        pill.className = 'xb-assistant-context-hint-item';
-        pill.textContent = item;
-        contextHint.appendChild(pill);
-    });
-}
-
 export function resolveWorkspaceWidth(mainBody, requestedWidth) {
     const numericWidth = Number(requestedWidth);
     const desiredWidth = Number.isFinite(numericWidth) ? Math.round(numericWidth) : 520;
     const minWorkspaceWidth = 360;
-    const minConversationWidth = 120;
+    const minConversationWidth = 336;
 
     if (!mainBody) {
         return Math.max(minWorkspaceWidth, Math.min(960, desiredWidth));
     }
 
-    const maxWorkspaceWidth = Math.max(
-        minWorkspaceWidth,
-        Math.round(mainBody.clientWidth - minConversationWidth),
-    );
-    return Math.max(minWorkspaceWidth, Math.min(maxWorkspaceWidth, desiredWidth));
+    const maxWorkspaceWidth = Math.max(0, Math.round(mainBody.clientWidth - minConversationWidth));
+    return Math.min(maxWorkspaceWidth, Math.max(minWorkspaceWidth, desiredWidth));
 }
 
 export function renderAppChrome(root, state, options = {}) {
@@ -142,15 +59,18 @@ export function renderAppChrome(root, state, options = {}) {
         getWorkspaceSummary = () => ({ fileCount: 0, modifiedFileCount: 0 }),
         renderAttachmentGallery = () => {},
         renderWorkspace = () => {},
+        apiSummary,
         onRemoveDraftAttachment = () => {},
     } = options;
 
     const sendButton = root.querySelector('#xb-assistant-send');
-    sendButton.disabled = false;
+    sendButton.disabled = !!state.isClearingConversation || !!state.isClosingAssistant;
     sendButton.classList.toggle('is-busy', state.isBusy);
-    sendButton.textContent = state.isBusy ? '■' : '➤';
-    sendButton.title = state.isBusy ? '终止' : '发送';
-    sendButton.setAttribute('aria-label', state.isBusy ? '终止' : '发送');
+    updateChromeIcon(sendButton, state.isBusy ? 'stop' : 'send');
+    renderComposerActions(root, state);
+    const sendLabel = state.isBusy ? COMPOSER_COPY.stop : COMPOSER_COPY.send;
+    sendButton.title = sendLabel;
+    sendButton.setAttribute('aria-label', sendLabel);
 
     const composeMenuToggle = root.querySelector('#xb-assistant-compose-menu-toggle');
     const composeMenu = root.querySelector('#xb-assistant-compose-menu');
@@ -159,8 +79,6 @@ export function renderAppChrome(root, state, options = {}) {
     }
     composeMenuToggle.disabled = state.isBusy;
     composeMenuToggle.setAttribute('aria-expanded', state.composeMenuOpen ? 'true' : 'false');
-    composeMenuToggle.title = state.composeMenuOpen ? '收起更多操作' : '展开更多操作';
-    composeMenuToggle.setAttribute('aria-label', state.composeMenuOpen ? '收起更多操作' : '展开更多操作');
     composeMenu.toggleAttribute('hidden', !state.composeMenuOpen);
 
     const addImageButton = root.querySelector('#xb-assistant-add-image');
@@ -186,17 +104,9 @@ export function renderAppChrome(root, state, options = {}) {
     addLocalDirectoryButton.title = supportsDirectoryImport ? '导入本地文件夹源码' : '当前环境不支持文件夹导入';
 
     const clearButton = root.querySelector('#xb-assistant-clear');
-    clearButton.disabled = state.isBusy || !state.messages.length;
+    clearButton.disabled = state.isBusy || state.isPreparingRun || state.isClearingConversation || (!state.messages.length && !state.compactions?.length);
 
-    const workspaceButton = root.querySelector('#xb-assistant-open-workspace');
-    if (workspaceButton) {
-        workspaceButton.disabled = false;
-        workspaceButton.textContent = localSourceSummary.modifiedFileCount
-            ? `工作区 ${localSourceSummary.modifiedFileCount}`
-            : '工作区';
-        workspaceButton.title = state.isWorkspaceOpen ? '关闭工作区' : '打开工作区';
-        workspaceButton.classList.toggle('is-active', !!state.isWorkspaceOpen);
-    }
+    renderApiSummary(root, apiSummary);
 
     const deletePresetButton = root.querySelector('#xb-assistant-delete-preset');
     deletePresetButton.disabled = state.isBusy || (state.config?.presetNames || []).length <= 1;
@@ -234,28 +144,8 @@ export function renderAppChrome(root, state, options = {}) {
     toast.textContent = state.toast || '';
     toast.classList.toggle('visible', !!state.toast);
 
-    const shell = root.querySelector('.xb-assistant-shell');
-    const sidebar = root.querySelector('.xb-assistant-sidebar');
-    const sidebarToggle = root.querySelector('#xb-assistant-sidebar-toggle');
-    const sidebarContent = root.querySelector('.xb-assistant-sidebar-content');
-    const mobileSettingsButton = root.querySelector('#xb-assistant-mobile-settings');
-    const mobileBackdrop = root.querySelector('#xb-assistant-mobile-backdrop');
-    const isMobile = window.matchMedia('(max-width: 900px)').matches;
-    shell?.classList.toggle('sidebar-collapsed', !!state.sidebarCollapsed);
-    sidebar?.classList.toggle('is-collapsed', !!state.sidebarCollapsed);
-    sidebarContent?.toggleAttribute('hidden', !!state.sidebarCollapsed);
-    mobileBackdrop?.toggleAttribute('hidden', !isMobile || !!state.sidebarCollapsed);
-    if (sidebarToggle) {
-        sidebarToggle.setAttribute('aria-expanded', state.sidebarCollapsed ? 'false' : 'true');
-        sidebarToggle.setAttribute('aria-label', C.settingsToggle(state.sidebarCollapsed));
-        sidebarToggle.title = C.settingsToggle(state.sidebarCollapsed);
-        updateChromeIcon(sidebarToggle, state.sidebarCollapsed ? 'settings' : 'collapse');
-    }
-    if (mobileSettingsButton) {
-        mobileSettingsButton.setAttribute('aria-expanded', state.sidebarCollapsed ? 'false' : 'true');
-        mobileSettingsButton.title = C.settingsToggle(state.sidebarCollapsed);
-        mobileSettingsButton.setAttribute('aria-label', C.settingsToggle(state.sidebarCollapsed));
-    }
+    applySidebarLayout(root, state);
+    root.querySelector('#xb-assistant-sidebar-toggle').classList.toggle('has-changes', localSourceSummary.modifiedFileCount > 0);
 
     const draftGallery = root.querySelector('#xb-assistant-draft-gallery');
     renderAttachmentGallery(draftGallery, state.draftAttachments, {
@@ -264,7 +154,6 @@ export function renderAppChrome(root, state, options = {}) {
         },
     });
 
-    renderContextHint(root, state);
 
     const importProgress = root.querySelector('#xb-assistant-import-progress');
     const importState = state.localImportProgress || {};
@@ -307,22 +196,42 @@ export function renderAppChrome(root, state, options = {}) {
         }
     }
 
-    const workspacePanel = root.querySelector('#xb-assistant-workspace-panel');
-    renderWorkspace(workspacePanel, { disabled: state.isBusy });
-
-    const workspaceShell = root.querySelector('#xb-assistant-workspace');
-    const workspaceBackdrop = root.querySelector('#xb-assistant-workspace-backdrop');
-    const mainBody = root.querySelector('.xb-assistant-main-body');
-    const workspaceWidth = resolveWorkspaceWidth(mainBody, state.workspaceWidth);
-    mainBody?.classList.toggle('workspace-open', !!state.isWorkspaceOpen);
-    mainBody?.style.setProperty('--xb-assistant-workspace-width', `${workspaceWidth}px`);
-    workspaceShell?.classList.toggle('is-open', !!state.isWorkspaceOpen);
-    workspaceShell?.setAttribute('aria-hidden', state.isWorkspaceOpen ? 'false' : 'true');
-    workspaceShell?.style.setProperty('--xb-assistant-workspace-width', `${workspaceWidth}px`);
-    workspaceBackdrop?.classList.toggle('is-open', !!state.isWorkspaceOpen && isMobile);
-    workspaceBackdrop?.toggleAttribute('hidden', !(state.isWorkspaceOpen && isMobile));
+    renderWorkspace({ disabled: state.isBusy || state.isClosingAssistant });
+    applyWorkspaceLayout(root, state);
 
     const toggleKey = root.querySelector('#xb-assistant-toggle-key');
     const apiKeyInput = root.querySelector('#xb-assistant-api-key');
     toggleKey.textContent = apiKeyInput.type === 'password' ? '显示' : '隐藏';
+}
+
+export function applySidebarLayout(root, state) {
+    const narrow = window.matchMedia(ASSISTANT_NARROW_QUERY).matches;
+    const collapsed = narrow || isAssistantMobileDevice()
+        ? state.sidebarCollapsed || state.isWorkspaceOpen : state.desktopSidebarCollapsed;
+    root.querySelector('.xb-assistant-shell').classList.toggle('sidebar-collapsed', collapsed);
+    root.querySelector('.xb-assistant-sidebar').classList.toggle('is-collapsed', collapsed);
+    root.querySelector('#xb-assistant-mobile-backdrop').hidden = !narrow || collapsed;
+    const toggle = root.querySelector('#xb-assistant-sidebar-toggle');
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.title = C.sidebarToggle(collapsed);
+    toggle.setAttribute('aria-label', toggle.title);
+}
+
+// The viewer column exists only while a file is open (isWorkspaceOpen).
+export function applyWorkspaceLayout(root, state) {
+    const workspaceShell = root.querySelector('#xb-assistant-workspace');
+    const workspaceBackdrop = root.querySelector('#xb-assistant-workspace-backdrop');
+    const mainBody = root.querySelector('.xb-assistant-main-body');
+    if (!workspaceShell || !mainBody) return;
+    const isMobile = window.matchMedia(ASSISTANT_NARROW_QUERY).matches;
+    const open = !!state.isWorkspaceOpen;
+    const workspaceWidth = resolveWorkspaceWidth(mainBody, state.workspaceWidth);
+    mainBody.classList.toggle('workspace-open', open);
+    mainBody.style.setProperty('--xb-assistant-workspace-width', `${workspaceWidth}px`);
+    workspaceShell.classList.toggle('is-open', open);
+    workspaceShell.setAttribute('aria-hidden', open ? 'false' : 'true');
+    workspaceShell.toggleAttribute('inert', !open);
+    workspaceShell.style.setProperty('--xb-assistant-workspace-width', `${workspaceWidth}px`);
+    workspaceBackdrop?.classList.toggle('is-open', open && isMobile);
+    workspaceBackdrop?.toggleAttribute('hidden', !(open && isMobile));
 }

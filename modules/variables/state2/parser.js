@@ -1,4 +1,6 @@
 import jsyaml from '../../../libs/js-yaml.mjs';
+import { parseJsonInput } from './json-input.js';
+import { parsePath, formatPath, appendPath, pathStartsWith, KEY_WILDCARD, INDEX_WILDCARD } from './path.js';
 
 /**
  * Robust <state> block matcher (no regex)
@@ -147,7 +149,7 @@ function parseSchemaBlock(basePath, schemaLines) {
                     path: curPath,
                     rule: { typeLock: 'array', arrayGrow: true },
                 });
-                walk(obj[0], curPath ? `${curPath}.[*]` : '[*]');
+                walk(obj[0], appendPath(curPath, INDEX_WILDCARD));
             }
             return;
         }
@@ -183,12 +185,12 @@ function parseSchemaBlock(basePath, schemaLines) {
 
             const wildcardTemplate = obj['*'];
             if (wildcardTemplate !== undefined) {
-                walk(wildcardTemplate, curPath ? `${curPath}.*` : '*');
+                walk(wildcardTemplate, appendPath(curPath, KEY_WILDCARD));
             }
 
             for (const k of keys) {
                 if (k === '*') continue;
-                const childPath = curPath ? `${curPath}.${k}` : k;
+                const childPath = curPath ? appendPath(curPath, k) : formatPath([k]);
                 walk(obj[k], childPath);
             }
             return;
@@ -200,7 +202,7 @@ function parseSchemaBlock(basePath, schemaLines) {
         });
 
         for (const k of keys) {
-            const childPath = curPath ? `${curPath}.${k}` : k;
+            const childPath = curPath ? appendPath(curPath, k) : formatPath([k]);
             walk(obj[k], childPath);
         }
     }
@@ -260,10 +262,13 @@ function looksLikeDataOpForSchemaPath(line, schemaPath) {
     if (colonIdx === -1) return false;
 
     const path = line.slice(0, colonIdx).trim();
-    return path === schemaPath || path.startsWith(`${schemaPath}.`) || path.startsWith(`${schemaPath}[`);
+    return pathStartsWith(parsePath(path), parsePath(schemaPath));
 }
 
 export function parseStateBlock(content) {
+    if (String(content ?? '').trimStart().startsWith('{')) {
+        return { rules: [], ops: parseJsonInput(content) };
+    }
     const lines = String(content ?? '').split(/\r?\n/);
 
     const rules = [];
@@ -492,7 +497,7 @@ export function parseInlineValue(raw) {
         try {
             const arr = JSON.parse(t.slice(1));
             if (Array.isArray(arr)) return { op: 'push', value: arr };
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "parseInlineValue" }, caughtError); }
         return { op: 'set', value: t, warning: '+[] 解析失败' };
     }
 
@@ -500,7 +505,7 @@ export function parseInlineValue(raw) {
         try {
             const obj = JSON.parse(t.slice(1));
             if (obj && typeof obj === 'object' && !Array.isArray(obj)) return { op: 'push', value: obj };
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "parseInlineValue" }, caughtError); }
         return { op: 'set', value: t, warning: '+{} 解析失败' };
     }
 
@@ -513,7 +518,7 @@ export function parseInlineValue(raw) {
         try {
             const arr = JSON.parse(t.slice(1));
             if (Array.isArray(arr)) return { op: 'pop', value: arr };
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "parseInlineValue" }, caughtError); }
         return { op: 'set', value: t, warning: '-[] 解析失败' };
     }
 
@@ -521,7 +526,7 @@ export function parseInlineValue(raw) {
         try {
             const obj = JSON.parse(t.slice(1));
             if (obj && typeof obj === 'object' && !Array.isArray(obj)) return { op: 'pop', value: obj };
-        } catch {}
+        } catch (caughtError) { console.warn({ source: import.meta.url, operation: "parseInlineValue" }, caughtError); }
         return { op: 'set', value: t, warning: '-{} 解析失败' };
     }
 

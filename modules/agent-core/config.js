@@ -1,124 +1,46 @@
 import { normalizeWebApiKey, normalizeWebBaseUrl, normalizeWebSettings } from './web/settings.js';
 import { normalizeReasoningConfig } from './reasoning-config.js';
+import { normalizeSampling } from './sampling.js';
 import { normalizeAgentApiKey } from './provider-auth.js';
-import { DEFAULT_MODEL_LIST_AUTH, normalizeModelListAuth, supportsModelListAuth } from './model-list-auth.js';
+import { DEFAULT_MODEL_LIST_AUTH } from './model-list-auth.js';
+import { normalizeVertexConfig } from './vertex-config.js';
 
 export const DEFAULT_PROVIDER = 'openai-compatible';
 export const DEFAULT_PRESET_NAME = '默认';
+export const LOGISTICS_API_LABEL = '后勤 API';
+
+function logisticsSettings(settings) {
+    return {
+        logisticsConfig: settings.logisticsConfig ? normalizeAgentPreset(settings.logisticsConfig) : null,
+        compactionApi: settings.compactionApi === 'logistics' ? 'logistics' : 'main',
+    };
+}
+
 export const DEFAULT_PERMISSION_MODE = 'default';
-export const DEFAULT_JSAPI_PERMISSION = 'deny';
+export const AGENT_PERMISSION_MODE_LABEL = '执行权限';
 export const DEFAULT_MAX_TOKENS = 32000;
-export const AGENT_SETTINGS_CONFIG_VERSION = 1;
+export const AGENT_SETTINGS_CONFIG_VERSION = 5;
 export const AGENT_PERMISSION_MODE_OPTIONS = Object.freeze([
     { value: 'default', label: '默认权限' },
     { value: 'full', label: '完全权限' },
 ]);
-export const AGENT_JSAPI_PERMISSION_OPTIONS = Object.freeze([
-    { value: 'deny', label: '禁止' },
-    { value: 'allow', label: '允许' },
-]);
-
-export const DEFAULT_MODEL_CONFIGS = {
-    'openai-responses': {
-        baseUrl: 'https://api.openai.com/v1',
-        model: 'gpt-4.1-mini',
-        apiKey: '',
-        temperature: 1,
-        maxTokens: DEFAULT_MAX_TOKENS,
-        sendTemperature: true,
-    },
-    'openai-compatible': {
-        baseUrl: 'https://api.openai.com/v1',
-        model: 'gpt-4o-mini',
-        apiKey: '',
-        temperature: 1,
-        maxTokens: DEFAULT_MAX_TOKENS,
-        sendTemperature: true,
-        toolMode: 'tagged-json',
-    },
-    'sillytavern-openai-compatible': {
-        baseUrl: '',
-        model: 'gpt-4o-mini',
-        apiKey: '',
-        temperature: 1,
-        maxTokens: DEFAULT_MAX_TOKENS,
-        sendTemperature: true,
-        toolMode: 'tagged-json',
-    },
-    'sillytavern-claude': {
-        baseUrl: '',
-        model: 'claude-sonnet-4-0',
-        apiKey: '',
-        modelListAuth: DEFAULT_MODEL_LIST_AUTH,
-        temperature: 1,
-        maxTokens: DEFAULT_MAX_TOKENS,
-        sendTemperature: true,
-    },
-    'sillytavern-google': {
-        baseUrl: '',
-        model: 'gemini-2.5-pro',
-        apiKey: '',
-        temperature: 1,
-        maxTokens: DEFAULT_MAX_TOKENS,
-        sendTemperature: true,
-    },
-    'sillytavern-vertex': {
-        baseUrl: '',
-        model: 'gemini-2.5-pro',
-        apiKey: '',
-        vertexAuthMode: 'full',
-        vertexRegion: 'us-central1',
-        serviceAccountJson: '',
-        temperature: 1,
-        maxTokens: DEFAULT_MAX_TOKENS,
-        sendTemperature: true,
-        toolMode: 'tagged-json',
-    },
-    anthropic: {
-        baseUrl: 'https://api.anthropic.com',
-        model: 'claude-sonnet-4-0',
-        apiKey: '',
-        modelListAuth: DEFAULT_MODEL_LIST_AUTH,
-        temperature: 1,
-        maxTokens: DEFAULT_MAX_TOKENS,
-        sendTemperature: true,
-    },
-    google: {
-        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-        model: 'gemini-2.5-pro',
-        apiKey: '',
-        temperature: 1,
-        maxTokens: DEFAULT_MAX_TOKENS,
-        sendTemperature: true,
-    },
-};
-
-export function cloneDefaultModelConfigs() {
-    return JSON.parse(JSON.stringify(DEFAULT_MODEL_CONFIGS));
-}
+const IMAGE_INPUT_LABEL = '模型支持识图';
+export const AGENT_IMAGE_INPUT_COPY = Object.freeze({
+    label: IMAGE_INPUT_LABEL,
+    requestFailed: `可在 API 预设里关闭「${IMAGE_INPUT_LABEL}」。`,
+});
 
 export function buildDefaultPreset() {
-    return {
-        provider: DEFAULT_PROVIDER,
-        modelConfigs: cloneDefaultModelConfigs(),
-        permissionMode: DEFAULT_PERMISSION_MODE,
-    };
+    return normalizeAgentPreset();
 }
 
 export function buildDefaultDelegateConfig(sourcePreset = buildDefaultPreset()) {
     const preset = sourcePreset && typeof sourcePreset === 'object' ? sourcePreset : buildDefaultPreset();
-    return {
-        provider: normalizeProvider(preset.provider),
-        modelConfigs: normalizeModelConfigs(preset.modelConfigs || {}),
-    };
+    return normalizeAgentPreset(preset);
 }
 
 export function normalizePermissionMode(value) {
     return value === 'full' ? 'full' : DEFAULT_PERMISSION_MODE;
-}
-
-export function normalizeJsApiPermission(value) {
-    return value === 'allow' ? 'allow' : DEFAULT_JSAPI_PERMISSION;
 }
 
 export function normalizeMaxTokens(value, fallback = DEFAULT_MAX_TOKENS) {
@@ -137,37 +59,24 @@ export function normalizePresetName(value) {
     return normalized || DEFAULT_PRESET_NAME;
 }
 
-export function normalizeModelConfigs(modelConfigs = {}) {
-    const next = cloneDefaultModelConfigs();
-    Object.keys(DEFAULT_MODEL_CONFIGS).forEach((provider) => {
-        const source = (modelConfigs && typeof modelConfigs[provider] === 'object')
-            ? modelConfigs[provider]
-            : {};
-        const defaults = DEFAULT_MODEL_CONFIGS[provider];
-        const isVertex = provider === 'sillytavern-vertex';
-        next[provider] = {
-            baseUrl: String(source.baseUrl ?? defaults.baseUrl ?? ''),
-            model: String(source.model ?? defaults.model ?? ''),
-            apiKey: normalizeAgentApiKey(source.apiKey ?? defaults.apiKey),
-            ...(supportsModelListAuth(provider) ? { modelListAuth: normalizeModelListAuth(source.modelListAuth) } : {}),
-            temperature: source.temperature ?? defaults.temperature,
-            maxTokens: normalizeMaxTokens(source.maxTokens, defaults.maxTokens),
-            sendTemperature: typeof source.sendTemperature === 'boolean'
-                ? source.sendTemperature
-                : defaults.sendTemperature,
-            ...('toolMode' in defaults
-                ? { toolMode: String(source.toolMode || defaults.toolMode || 'native') }
-                : {}),
-            reasoning: normalizeReasoningConfig(source.reasoning),
-            // provider 專用欄位：白名單外的欄位不會被 normalize 保留，這裡顯式拷貝
-            ...(isVertex ? {
-                vertexAuthMode: source.vertexAuthMode || defaults.vertexAuthMode || 'full',
-                vertexRegion: source.vertexRegion || defaults.vertexRegion || 'us-central1',
-                serviceAccountJson: String(source.serviceAccountJson || defaults.serviceAccountJson || ''),
-            } : {}),
-        };
-    });
-    return next;
+// A preset owns one complete set of fields. Provider selection never supplies
+// replacement values; adapters project only the fields their protocol accepts.
+export function normalizeAgentPreset(source = {}) {
+    return {
+        provider: normalizeProvider(source.provider),
+        baseUrl: String(source.baseUrl ?? 'https://api.openai.com/v1'),
+        model: String(source.model ?? 'gpt-4o-mini'),
+        apiKey: normalizeAgentApiKey(source.apiKey),
+        vertex: normalizeVertexConfig(source.vertex),
+        modelListAuth: String(source.modelListAuth ?? DEFAULT_MODEL_LIST_AUTH),
+        temperature: source.temperature ?? 1,
+        maxTokens: normalizeMaxTokens(source.maxTokens),
+        sendTemperature: source.sendTemperature !== false,
+        toolMode: String(source.toolMode ?? 'tagged-json'),
+        imageInput: source.imageInput !== false,
+        reasoning: normalizeReasoningConfig(source.reasoning),
+        sampling: normalizeSampling(source.sampling),
+    };
 }
 
 function normalizeProvider(provider) {
@@ -178,13 +87,9 @@ function buildPresetSource(input = {}, legacyPresetName) {
     if (input && typeof input.presets === 'object' && input.presets) {
         return input.presets;
     }
-    if (input?.modelConfigs) {
+    if (input?.provider) {
         return {
-            [legacyPresetName]: {
-                provider: input.provider || DEFAULT_PROVIDER,
-                modelConfigs: input.modelConfigs,
-                permissionMode: input.permissionMode,
-            },
+            [legacyPresetName]: input,
         };
     }
     return {};
@@ -197,11 +102,7 @@ function normalizePresets(input = {}, legacyPresetName) {
     Object.entries(presetSource).forEach(([rawName, rawPreset]) => {
         if (!rawPreset || typeof rawPreset !== 'object') return;
         const name = normalizePresetName(rawName);
-        presets[name] = {
-            provider: normalizeProvider(rawPreset.provider),
-            modelConfigs: normalizeModelConfigs(rawPreset.modelConfigs || {}),
-            permissionMode: normalizePermissionMode(rawPreset.permissionMode),
-        };
+        presets[name] = normalizeAgentPreset(rawPreset);
     });
 
     if (!Object.keys(presets).length) {
@@ -226,10 +127,7 @@ function resolveDelegatePresetName(presets, requestedName, fallbackName) {
 function normalizeDelegateConfig(input = {}, fallbackPreset = buildDefaultPreset()) {
     const fallback = buildDefaultDelegateConfig(fallbackPreset);
     const source = input && typeof input === 'object' ? input : {};
-    return {
-        provider: normalizeProvider(source.provider || fallback.provider),
-        modelConfigs: normalizeModelConfigs(source.modelConfigs || fallback.modelConfigs),
-    };
+    return buildDefaultDelegateConfig({ ...fallback, ...source });
 }
 
 function resolveDelegateConfigured(input = {}, presets = {}, currentPresetName = DEFAULT_PRESET_NAME, delegatePresetName = currentPresetName) {
@@ -244,8 +142,7 @@ function resolveDelegateConfigured(input = {}, presets = {}, currentPresetName =
     if (!source || typeof source !== 'object' || Array.isArray(source)) {
         return false;
     }
-    const hasExplicitSource = (typeof source.provider === 'string' && source.provider.trim())
-        || (source.modelConfigs && typeof source.modelConfigs === 'object' && Object.keys(source.modelConfigs).length);
+    const hasExplicitSource = Object.keys(source).length > 0;
     if (!hasExplicitSource) return false;
     if (input?.delegateConfigured === true) return true;
 
@@ -329,8 +226,8 @@ export function normalizeAgentSettings(saved = {}, options = {}) {
 
     return {
         workspaceFileName: normalizeWorkspaceName(saved.workspaceFileName || defaultWorkspaceFileName),
-        jsApiPermission: normalizeJsApiPermission(saved.jsApiPermission),
         currentPresetName,
+        ...logisticsSettings(saved),
         delegatePresetName,
         delegateConfig,
         delegateConfigured,
@@ -353,19 +250,18 @@ export function normalizeAgentConfig(config = {}) {
     const webSettings = normalizeWebSettings(config, resolveGlobalTavilySettings(config, legacyPresetName, currentPresetName));
 
     return {
+        ...currentPreset,
+        configVersion: AGENT_SETTINGS_CONFIG_VERSION,
         workspaceFileName: String(config.workspaceFileName || ''),
         updatedAt: Number(config.updatedAt) || 0,
-        jsApiPermission: normalizeJsApiPermission(config.jsApiPermission),
         currentPresetName,
+        ...logisticsSettings(config),
         delegatePresetName,
         delegateConfig,
         delegateConfigured,
         presetDraftName: normalizePresetName(config.presetDraftName || currentPresetName),
         presetNames: Object.keys(presets),
         presets,
-        provider: currentPreset.provider,
-        modelConfigs: currentPreset.modelConfigs,
-        permissionMode: normalizePermissionMode(currentPreset.permissionMode),
         ...webSettings,
     };
 }

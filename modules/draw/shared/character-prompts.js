@@ -12,6 +12,35 @@ export function joinTags(...parts) {
         .join(', ');
 }
 
+const WEIGHT_SYNTAX = /-?\d*\.?\d+::|::|[(){}[\]]/;
+
+/** 规范化 tag 用于比较：小写、下划线当空格、合并空白。 */
+function tagKey(tag) {
+    return tag.toLowerCase().replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function splitTags(text) {
+    return String(text ?? '').split(/[,，、]/).map(tag => tag.trim()).filter(Boolean);
+}
+
+/**
+ * 去掉 text 里与固定外貌（fixedText）重复的 tag，保持顺序、只留第一次出现。
+ * 固定一侧先去掉 NovelAI 权重 / 括号语法（`1.5::x::`、`(x:1.2)`、`{x}`、`[x]`）再比较；
+ * text 里自己带权重 / 括号语法的 tag 是有意的写法，一律保留。
+ */
+export function removeDuplicateTags(text, fixedText) {
+    const fixed = new Set(splitTags(String(fixedText ?? '').replace(/-?\d*\.?\d+::|::/g, ''))
+        .map(tag => tagKey(tag.replace(/[(){}[\]]/g, '').replace(/:-?\d*\.?\d+$/, ''))));
+    const seen = new Set();
+    const kept = splitTags(text).filter((tag) => {
+        const key = tagKey(tag);
+        if (!WEIGHT_SYNTAX.test(tag) && (fixed.has(key) || seen.has(key))) return false;
+        seen.add(key);
+        return true;
+    });
+    return kept.join(', ');
+}
+
 function formatDanbooruTag(tag, options = {}) {
     const value = String(tag || '').trim();
     return options.preserveDanbooruCanonical ? value : value.replace(/_/g, ' ');

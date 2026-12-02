@@ -110,3 +110,29 @@ export function resolveDrawRunUiState({
     // 必须先显示“确认中”，直到恢复器实际发现 run，才能承诺“提交后台完成”。
     return currentState === 'accepted' ? 'accepted' : 'uncertain';
 }
+
+// 随上游 3.3.0 渲染链路恢复：Draw Run 待定详情与取消动作。
+export function resolveDrawRunPendingDetail(detail, pendingState, target) {
+    const progress = pendingState.backendAccepted && !hasDrawRunProgressDetail(detail)
+        ? { ...detail, stage: 'reattaching' } : detail;
+    if (['cancelling', 'cancel_failed'].includes(detail.phase)) return progress;
+    if (pendingState.cancelling) return { ...progress, ...target, phase: 'cancelling' };
+    if (pendingState.backendAccepted) return { ...progress, ...target, phase: 'active' };
+    return progress;
+}
+
+// Optimistic feedback belongs to the clicked view. A failed journal read/write
+// may leave no durable event to recover it; restore only this still-current UI.
+
+export async function runDrawCancellationAction({ cancel, isCurrent, getState, setState }) {
+    const previous = getState();
+    try {
+        const operation = cancel();
+        if (isCurrent()) setState('cancelling');
+        return await operation;
+    } catch (error) {
+        if (isCurrent() && getState() === 'cancelling') setState(previous);
+        throw error;
+    }
+}
+
