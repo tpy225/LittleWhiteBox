@@ -3786,14 +3786,14 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/providers/novelai/novel-draw.html",
       "relativePath": "modules/draw/providers/novelai/novel-draw.html",
       "extension": ".html",
-      "sizeBytes": 325732
+      "sizeBytes": 329262
     },
     {
       "source": "littlewhitebox",
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/providers/novelai/novel-draw.js",
       "relativePath": "modules/draw/providers/novelai/novel-draw.js",
       "extension": ".js",
-      "sizeBytes": 278112
+      "sizeBytes": 284832
     },
     {
       "source": "littlewhitebox",
@@ -4564,6 +4564,13 @@
       "relativePath": "modules/draw/shared/confirmable-chat-save.js",
       "extension": ".js",
       "sizeBytes": 11499
+    },
+    {
+      "source": "littlewhitebox",
+      "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/shared/continuity-memory-entry.js",
+      "relativePath": "modules/draw/shared/continuity-memory-entry.js",
+      "extension": ".js",
+      "sizeBytes": 264
     },
     {
       "source": "littlewhitebox",
@@ -5473,7 +5480,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/shared/scene-planner-executor.js",
       "relativePath": "modules/draw/shared/scene-planner-executor.js",
       "extension": ".js",
-      "sizeBytes": 6511
+      "sizeBytes": 6941
     },
     {
       "source": "littlewhitebox",
@@ -5536,7 +5543,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/shared/scene-planner.js",
       "relativePath": "modules/draw/shared/scene-planner.js",
       "extension": ".js",
-      "sizeBytes": 16745
+      "sizeBytes": 17157
     },
     {
       "source": "littlewhitebox",
@@ -22301,7 +22308,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/scripts/build-local.mjs",
       "relativePath": "scripts/build-local.mjs",
       "extension": ".mjs",
-      "sizeBytes": 2272
+      "sizeBytes": 2218
     },
     {
       "source": "littlewhitebox",
@@ -22364,7 +22371,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/scripts/build/browser-entries.mjs",
       "relativePath": "scripts/build/browser-entries.mjs",
       "extension": ".mjs",
-      "sizeBytes": 1972
+      "sizeBytes": 2056
     },
     {
       "source": "littlewhitebox",

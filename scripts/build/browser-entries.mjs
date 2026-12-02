@@ -5,6 +5,7 @@ export const root = path.resolve(import.meta.dirname, '../..');
 export const entries = {
     'host/plugin': 'plugin-entry.js',
     'apps/novel-draw': 'modules/draw/providers/novelai/novel-draw-page.js',
+    'apps/novel-draw-continuity': 'modules/draw/shared/continuity-memory-entry.js',
     'apps/tts-settings': 'modules/tts/tts-settings-page.js',
     'apps/debug-panel': 'modules/debug-panel/debug-panel-page.js',
     'apps/ena-planner': 'modules/ena-planner/ena-planner-page.js',

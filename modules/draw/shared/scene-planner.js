@@ -15,6 +15,7 @@ import { createSceneSource, stripScenePointMarkers } from './scene-source.js';
 import { createSubmitScenePlanTool } from './scene-plan-tool.js';
 import { buildScenePlannerSystemPrompt, buildScenePlannerUserTask } from './scene-planner-frame.js';
 import { normalizeScenePlannerProfile } from './scene-planner-profile.js';
+import { normalizeScenePlanRefine } from './scene-plan-refine.js';
 import {
     applyPromptSlots,
     createPromptSlots,
@@ -326,6 +327,7 @@ async function buildScenePlannerRequest(options = {}) {
 
 export async function buildScenePlannerTask(options = {}) {
     const request = await buildScenePlannerRequest(options);
+    const refine = normalizeScenePlanRefine(options.refine);
     return createPreparedScenePlannerTask({
         version: 1,
         planner: {
@@ -334,6 +336,7 @@ export async function buildScenePlannerTask(options = {}) {
             validationContext: request.validationContext,
             presentCharacters: Array.isArray(options.presentCharacters) ? options.presentCharacters : [],
             retry: options.plannerRetry || null,
+            ...(refine ? { refine } : {}),
         },
         agent: { channel: '', providerConfig: null },
     });
@@ -362,6 +365,7 @@ export async function prepareScenePlannerInput(options = {}) {
         }
     }
 
+    const refine = normalizeScenePlanRefine(options.refine);
     return createSerializableSnapshot({
         version: 1,
         planner: {
@@ -370,6 +374,8 @@ export async function prepareScenePlannerInput(options = {}) {
             validationContext: request.validationContext,
             presentCharacters: Array.isArray(options.presentCharacters) ? options.presentCharacters : [],
             retry: options.plannerRetry || null,
+            // 规划解析完之后的收尾设置（补没写的衣着、去重）：随快照冻结，后台 Draw Run 也按它做。
+            ...(refine ? { refine } : {}),
         },
         agent: {
             channel: String(providerConfig?.provider || ''),

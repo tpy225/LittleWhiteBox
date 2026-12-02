@@ -52,7 +52,8 @@ import {
 import { getLastDrawAgentDiagnostic } from "../../shared/draw-agent.js";
 import { attachDrawAgentSettingsSurface } from "../../shared/agent-settings-surface.js";
 import { createSerialImageRequestQueue } from "../../shared/serial-image-request-queue.js";
-import { characterLibraryFromSettings } from "../../shared/character-library.js";
+import { characterLibraryFromSettings, selectEnabledCharacters } from "../../shared/character-library.js";
+import { expandCharacterForms } from "../../shared/character-forms.js";
 import {
     buildAutoLearnCreateOp,
     buildAutoLearnUpdateOp,
@@ -69,7 +70,8 @@ import {
     startGroupPresetWatcher,
 } from "../../shared/character-group-presets-runtime.js";
 import { joinTags } from "../../shared/character-prompts.js";
-import { buildContinuityBlockForRequest } from "../../shared/character-continuity.js";
+import { buildContinuityBlockForRequest, buildContinuityEntries, buildContinuityMemoryView, createContinuityNameResolver, getContinuityEditAnchor, normalizeContinuityEdits, normalizeContinuityLimits, stripEmptyCostumeText, updateContinuityEdits } from "../../shared/character-continuity.js";
+import { requestNovelImageWithRetry } from './novel-request-retry.js';
 import { resolveAutoLearnCharacter } from "./novel-character-learning.js";
 import {
     NovelImageResponseError,
@@ -2337,10 +2339,16 @@ async function runNovelImageBatch({
         }
         try {
             const base64 = await enqueueImageRequest(
-                async () => {
-                    if (await onItemStarting?.({ index }) === false) return null;
-                    return executePreparedNovelRequest(prepared[index], requestConfig, signal);
-                },
+                () => requestNovelImageWithRetry({
+                    request: async () => {
+                        if (await onItemStarting?.({ index }) === false) return null;
+                        return executePreparedNovelRequest(prepared[index], requestConfig, signal);
+                    },
+                    sendMode: requestConfig.sendMode,
+                    signal,
+                    // 429 是限速：等一个请求间隔再试，别把队列抖动直接报成失败。
+                    retryDelayMs: randomDelay(settings.requestDelay?.min, settings.requestDelay?.max),
+                }),
                 {
                     signal,
                     batchKey: queueBatch,
@@ -3067,6 +3075,7 @@ async function buildNovelScenePlannerOptions({
     useWorldbook = true,
     onStateChange,
     continuityText = '',
+    continuityRecords = null,
 }) {
     let worldbookEntries = null;
     const customPrompts = getActivePromptPreset(settings) || DEFAULT_PROMPT_CONFIG;
@@ -3087,6 +3096,16 @@ async function buildNovelScenePlannerOptions({
         sceneSource,
         presentCharacters,
         continuityText,
+        // 规划解析完之后的收尾（补没写的衣着、去重）：随规划数据送出，浏览器和后台 Draw Run 都在共用的执行函数里做。
+        refine: {
+            dedupe: true,
+            ...(continuityRecords ? {
+                continuity: {
+                    entries: buildContinuityEntries({ records: continuityRecords, presentCharacters, maxEntries: settings.continuityMaxEntries }),
+                    maxEntries: settings.continuityMaxEntries,
+                },
+            } : {}),
+        },
         useWorldInfo: useWorldbook && settings.useWorldInfo,
         customPrompts,
         promptDefaults: DEFAULT_PROMPT_CONFIG,
@@ -3394,17 +3413,16 @@ async function generateAndInsertImages({
 
         // 上镜锚点：从图片记录重建——只取本聊天、目标楼层之前、当前分支上成功生成的图，
         // 删楼/切分支/删图后锚点自然失效，不再单独维护历史账本。
-        const continuityText = settings.continuityEnabled === false
-            ? ''
-            : buildContinuityBlockForRequest({
-                records: await getContinuityImageRecords({
-                    chatId: getContext().chatId,
-                    beforeMessageId: messageId,
-                    swipeIndex: message.swipe_id ?? 0,
-                }),
-                presentCharacters,
-                bodyText: sceneSource.content,
-            });
+        const continuityRecords = settings.continuityEnabled === false ? null : await getContinuityImageRecords({
+            chatId: getContext().chatId,
+            beforeMessageId: messageId,
+            swipeIndex: message.swipe_id ?? 0,
+        });
+        const continuityText = buildContinuityBlockForRequest({
+            records: continuityRecords || [],
+            presentCharacters,
+            bodyText: sceneSource.content,
+        });
 
         // 手动生图：即使开了后端任务模式，规划也走浏览器侧，只落槽位不提交；
         // 后端 Draw Run 无法只规划不执行。
@@ -3433,6 +3451,7 @@ async function generateAndInsertImages({
                             signal,
                             onStateChange,
                             continuityText,
+                            continuityRecords,
                         }),
                         maxPlanImages,
                     });
@@ -3570,17 +3589,16 @@ async function generateSelectionImages({
         if (!selectionSource.content) throw new NovelDrawError('所选段落内容为空', ErrorType.PARSE);
 
         const presentCharacters = detectPresentCharacters(fullSource.content, characterLibraryFromSettings(settings));
-        const continuityText = settings.continuityEnabled === false
-            ? ''
-            : buildContinuityBlockForRequest({
-                records: await getContinuityImageRecords({
-                    chatId: getContext().chatId,
-                    beforeMessageId: messageId,
-                    swipeIndex: message.swipe_id ?? 0,
-                }),
-                presentCharacters,
-                bodyText: fullSource.content,
-            });
+        const continuityRecords = settings.continuityEnabled === false ? null : await getContinuityImageRecords({
+            chatId: getContext().chatId,
+            beforeMessageId: messageId,
+            swipeIndex: message.swipe_id ?? 0,
+        });
+        const continuityText = buildContinuityBlockForRequest({
+            records: continuityRecords || [],
+            presentCharacters,
+            bodyText: fullSource.content,
+        });
 
         job.phase = 'llm';
         onStateChange?.('llm', toScenePlannerProgress());
@@ -3596,6 +3614,7 @@ async function generateSelectionImages({
                 signal,
                 onStateChange,
                 continuityText,
+                continuityRecords,
             });
             plannerOptions.maxImages = 1;
             plannerOptions.easterEgg = false;
@@ -3839,6 +3858,7 @@ async function _doSendInitData() {
             autoLearnCharacters: !!settings.autoLearnCharacters,
             autoLearnMode: settings.autoLearnMode || 'new_only',
             continuityEnabled: settings.continuityEnabled !== false,
+            ...normalizeContinuityLimits(settings),
             danbooruLocalDB: !!settings.danbooruLocalDB,
             overrideSize: settings.overrideSize,
             showFloorButton: settings.showFloorButton !== false,
@@ -3877,6 +3897,97 @@ async function _doSendInitData() {
 function postStatus(state, text, target = '', extra = {}) {
     const iframe = document.getElementById('xiaobaix-novel-draw-iframe');
     if (iframe) postToIframe(iframe, { type: 'STATUS', state, text, target, ...extra }, 'LittleWhiteBox-NovelDraw');
+}
+
+// ── 沿用角色着装：记忆清单与手动修改（修改按聊天存在 chatMetadata.LittleWhiteBox.continuityEdits）──
+// 只在本次运行内排队，读图、写入和回传完成后才处理下一次操作（包括移除和重置）。
+let continuityEditQueue = Promise.resolve();
+
+function readContinuityEdits(ctx) {
+    return normalizeContinuityEdits(ctx?.chatMetadata?.LittleWhiteBox?.continuityEdits);
+}
+
+async function writeContinuityEdits(ctx, edits) {
+    const metadata = ctx?.chatMetadata;
+    if (!metadata || typeof metadata !== 'object') return;
+    const store = metadata.LittleWhiteBox && typeof metadata.LittleWhiteBox === 'object'
+        ? metadata.LittleWhiteBox
+        : (metadata.LittleWhiteBox = {});
+    if (edits.length) store.continuityEdits = edits;
+    else delete store.continuityEdits;
+    await ctx.saveMetadata?.();
+}
+
+const hasChatFloorContext = ctx => Array.isArray(ctx?.chat) && Boolean(ctx?.chatId);
+
+// 服装记忆的读取范围（设置里的数字；没设或写错就用默认）。
+function continuityLimits() {
+    const { continuityMaxFloors, continuityMaxEntries } = normalizeContinuityLimits(getRuntimeSettings());
+    return { maxFloors: continuityMaxFloors, maxEntries: continuityMaxEntries };
+}
+
+async function loadContinuityMemoryRecords(ctx, stats = null) {
+    return getContinuityImageRecords({ chat: ctx.chat, beforeMessageId: ctx.chat.length, maxFloors: continuityLimits().maxFloors, stats });
+}
+
+function allContinuityCharacters() {
+    return expandCharacterForms(selectEnabledCharacters(characterLibraryFromSettings(getRuntimeSettings())));
+}
+
+// scanned：编辑记忆时刚读过的 { records, scan, characters }（编辑只改聊天元数据，记录仍有效），带上就不用再读一遍。
+async function postContinuityMemory(scanned = null) {
+    const iframe = document.getElementById('xiaobaix-novel-draw-iframe');
+    if (!iframe) return;
+    const ctx = getContext();
+    const withChat = hasChatFloorContext(ctx);
+    const limits = continuityLimits();
+    const scan = scanned?.scan ?? {};
+    const entries = withChat
+        ? buildContinuityMemoryView(scanned?.records ?? await loadContinuityMemoryRecords(ctx, scan), readContinuityEdits(ctx), {
+            characters: scanned?.characters ?? allContinuityCharacters(),
+            beforeMessageId: ctx.chat.length,
+            maxEntries: limits.maxEntries,
+        })
+        : [];
+    postToIframe(iframe, { type: 'CONTINUITY_MEMORY', hasChat: withChat, entries, scan: withChat ? { ...scan, maxFloors: limits.maxFloors } : null }, 'LittleWhiteBox-NovelDraw');
+}
+
+function enqueueContinuityMemoryEdit(ctx, data) {
+    const chatId = ctx?.chatId;
+    const chat = ctx?.chat;
+    const isCurrentChat = () => {
+        const current = getContext();
+        return current?.chatId === chatId && current?.chat === chat;
+    };
+    continuityEditQueue = continuityEditQueue.then(async () => {
+        try {
+            let scanned = null;
+            if (hasChatFloorContext(ctx) && isCurrentChat()) {
+                const characters = allContinuityCharacters();
+                const resolver = createContinuityNameResolver(characters);
+                const scan = {};
+                const records = await loadContinuityMemoryRecords(ctx, scan);
+                // 排队或读图期间已离开这份聊天，就只刷新当前聊天，不转移未完成的修改。
+                if (isCurrentChat()) {
+                    scanned = { records, scan, characters };
+                    const next = updateContinuityEdits(readContinuityEdits(ctx), {
+                        op: data.op,
+                        name: data.name,
+                        form: data.form,
+                        appear: data.appear,
+                        costume: stripEmptyCostumeText(data.costume),
+                        afterSlotId: getContinuityEditAnchor(records),
+                    }, { resolver });
+                    await writeContinuityEdits(ctx, next);
+                }
+            }
+            await postContinuityMemory(isCurrentChat() ? scanned : null);
+        } catch (error) {
+            console.warn('[NovelDraw] 修改沿用角色着装记忆失败:', error);
+            postStatus('error', `修改服装记忆失败：${error.message || error}`);
+        }
+    });
+    return continuityEditQueue;
 }
 
 function postGroupPresetContext() {
@@ -5096,6 +5207,29 @@ async function handleFrameMessage(event) {
                 settings.continuityEnabled = enabled;
             }, enabled ? '上镜锚点已开启' : '上镜锚点已关闭');
             sendInitData();
+            break;
+        }
+
+        case 'SAVE_CONTINUITY_LIMITS': {
+            const limits = normalizeContinuityLimits({ continuityMaxFloors: data.maxFloors, continuityMaxEntries: data.maxEntries });
+            await updateSettingsPersistent((settings) => {
+                Object.assign(settings, limits);
+            }, '服装记忆的读取范围已保存');
+            sendInitData();
+            await postContinuityMemory();
+            break;
+        }
+
+        case 'CONTINUITY_MEMORY_REQUEST': {
+            try { await postContinuityMemory(); } catch (error) {
+                console.warn('[NovelDraw] 读取沿用角色着装记忆失败:', error);
+                postStatus('error', `读取服装记忆失败：${error.message || error}`);
+            }
+            break;
+        }
+
+        case 'CONTINUITY_MEMORY_EDIT': {
+            await enqueueContinuityMemoryEdit(getContext(), data);
             break;
         }
 
