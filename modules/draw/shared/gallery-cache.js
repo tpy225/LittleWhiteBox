@@ -2014,6 +2014,29 @@ export async function getRecentEasterEggTitles({ chatId, beforeMessageId = null,
     });
 }
 
+// 缩略图仅为缓存，写库失败不影响封面回包
+async function persistThumbnailQuiet(imgId, thumb) {
+    try {
+        const database = await openDB();
+        await new Promise((resolve) => {
+            const tx = database.transaction(DB_STORE, 'readwrite');
+            const store = tx.objectStore(DB_STORE);
+            const request = store.get(imgId);
+            request.onsuccess = () => {
+                const latest = request.result;
+                if (latest && !latest.thumbBase64) {
+                    latest.thumbBase64 = thumb;
+                    store.put(withGalleryMetadata(latest));
+                }
+            };
+            tx.oncomplete = () => resolve();
+            tx.onerror = tx.onabort = () => resolve();
+        });
+    } catch {
+        // 忽略写入失败
+    }
+}
+
 export async function getCharacterGalleryIndex(charName) {
     const database = await openDB();
     const latestBySlot = await new Promise((resolve) => {
