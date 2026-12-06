@@ -3450,7 +3450,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/providers/comfyui/compiler.js",
       "relativePath": "modules/draw/providers/comfyui/compiler.js",
       "extension": ".js",
-      "sizeBytes": 16634
+      "sizeBytes": 16248
     },
     {
       "source": "littlewhitebox",
@@ -3723,7 +3723,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/providers/novelai/compiler.js",
       "relativePath": "modules/draw/providers/novelai/compiler.js",
       "extension": ".js",
-      "sizeBytes": 13726
+      "sizeBytes": 13465
     },
     {
       "source": "littlewhitebox",
@@ -3793,7 +3793,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/providers/novelai/novel-draw.js",
       "relativePath": "modules/draw/providers/novelai/novel-draw.js",
       "extension": ".js",
-      "sizeBytes": 284832
+      "sizeBytes": 286135
     },
     {
       "source": "littlewhitebox",
@@ -4052,7 +4052,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/providers/sd-webui/compiler.js",
       "relativePath": "modules/draw/providers/sd-webui/compiler.js",
       "extension": ".js",
-      "sizeBytes": 5999
+      "sizeBytes": 5532
     },
     {
       "source": "littlewhitebox",
@@ -4535,7 +4535,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/shared/chat-image-session.js",
       "relativePath": "modules/draw/shared/chat-image-session.js",
       "extension": ".js",
-      "sizeBytes": 10597
+      "sizeBytes": 10894
     },
     {
       "source": "littlewhitebox",
@@ -4773,7 +4773,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/shared/draw-settings.js",
       "relativePath": "modules/draw/shared/draw-settings.js",
       "extension": ".js",
-      "sizeBytes": 12673
+      "sizeBytes": 13968
     },
     {
       "source": "littlewhitebox",
@@ -4787,7 +4787,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/shared/draw-theme.css",
       "relativePath": "modules/draw/shared/draw-theme.css",
       "extension": ".css",
-      "sizeBytes": 4679
+      "sizeBytes": 5656
     },
     {
       "source": "littlewhitebox",
@@ -4857,7 +4857,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/shared/gallery-cache.js",
       "relativePath": "modules/draw/shared/gallery-cache.js",
       "extension": ".js",
-      "sizeBytes": 99256
+      "sizeBytes": 102002
     },
     {
       "source": "littlewhitebox",
@@ -5424,7 +5424,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/shared/scene-plan-contract.js",
       "relativePath": "modules/draw/shared/scene-plan-contract.js",
       "extension": ".js",
-      "sizeBytes": 19411
+      "sizeBytes": 18680
     },
     {
       "source": "littlewhitebox",
@@ -5445,7 +5445,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/shared/scene-plan-tool.js",
       "relativePath": "modules/draw/shared/scene-plan-tool.js",
       "extension": ".js",
-      "sizeBytes": 11496
+      "sizeBytes": 11328
     },
     {
       "source": "littlewhitebox",
@@ -5487,7 +5487,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/shared/scene-planner-frame.js",
       "relativePath": "modules/draw/shared/scene-planner-frame.js",
       "extension": ".js",
-      "sizeBytes": 9619
+      "sizeBytes": 9981
     },
     {
       "source": "littlewhitebox",
@@ -5543,7 +5543,7 @@
       "publicPath": "scripts/extensions/third-party/LittleWhiteBox/modules/draw/shared/scene-planner.js",
       "relativePath": "modules/draw/shared/scene-planner.js",
       "extension": ".js",
-      "sizeBytes": 17157
+      "sizeBytes": 17384
     },
     {
       "source": "littlewhitebox",
@@ -23187,8 +23187,8 @@
     },
     {
       "source": "littlewhitebox",
-      "publicPath": "scripts/extensions/third-party/LittleWhiteBox/二改特色 4.md",
-      "relativePath": "二改特色 4.md",
+      "publicPath": "scripts/extensions/third-party/LittleWhiteBox/二改特色.md",
+      "relativePath": "二改特色.md",
       "extension": ".md",
       "sizeBytes": 6213
     },
