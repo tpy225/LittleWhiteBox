@@ -4075,27 +4075,41 @@ async function pushTestHistory() {
 }
 
 // 把画廊记录压成小体积 JPEG dataURL，作为画师串预设缩略图候选项。
+// 优先复用记录里已存的 thumbBase64（256px data URL），避免解码整张原图：
+// 批次生成时全尺寸 base64 blob 在行动端 WebView 常解碼失败，缩图会被静默丢弃。
 // 远程 savedUrl 跨域会污染画布导致导出失败，失败时返回空串由调用方跳过。
 function createThumbnailDataUrlFromPreview(record, maxDim = 160) {
     return new Promise((resolve) => {
-        const url = getPreviewDisplayUrl(record);
+        const thumbBase64 = typeof record?.thumbBase64 === 'string' ? record.thumbBase64.trim() : '';
+        const url = thumbBase64
+            ? (thumbBase64.startsWith('data:') ? thumbBase64 : `data:image/jpeg;base64,${thumbBase64}`)
+            : getPreviewDisplayUrl(record);
         if (!url || typeof Image === 'undefined') { resolve(''); return; }
         const img = new Image();
+        let settled = false;
+        const finish = (value) => { if (!settled) { settled = true; resolve(value); } };
         img.onload = () => {
             try {
-                const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-                const w = Math.max(1, Math.round(img.width * scale));
-                const h = Math.max(1, Math.round(img.height * scale));
+                const w0 = img.naturalWidth || img.width;
+                const h0 = img.naturalHeight || img.height;
+                if (!w0 || !h0) return finish('');
+                const scale = Math.min(1, maxDim / Math.max(w0, h0));
+                const w = Math.max(1, Math.round(w0 * scale));
+                const h = Math.max(1, Math.round(h0 * scale));
                 const canvas = document.createElement('canvas');
                 canvas.width = w;
                 canvas.height = h;
-                canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-                resolve(canvas.toDataURL('image/jpeg', 0.82));
+                const ctx = canvas.getContext('2d');
+                // JPEG 无 alpha 通道，先铺白底防止透明 PNG 变黑
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, w, h);
+                ctx.drawImage(img, 0, 0, w, h);
+                finish(canvas.toDataURL('image/jpeg', 0.82));
             } catch {
-                resolve('');
+                finish('');
             }
         };
-        img.onerror = () => resolve('');
+        img.onerror = () => finish('');
         img.src = url;
     });
 }
@@ -4103,7 +4117,10 @@ function createThumbnailDataUrlFromPreview(record, maxDim = 160) {
 async function pushPresetThumbCandidates(iframe, { requestId, presetId, all }) {
     const { matched, others } = await getThumbnailCandidates(presetId);
     const limit = 60;
-    const pool = (all ? [...matched, ...others] : matched).slice(0, limit);
+    // 「显示全部」按时间合并 matched+others，避免本预设记录过多时把其他图挤出 60 张上限
+    const pool = (all
+        ? [...matched, ...others].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+        : matched).slice(0, limit);
     const images = [];
     for (const record of pool) {
         const thumb = await createThumbnailDataUrlFromPreview(record);
