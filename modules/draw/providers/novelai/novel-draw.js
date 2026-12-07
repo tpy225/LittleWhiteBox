@@ -4744,7 +4744,9 @@ async function handleFrameMessage(event) {
                         maxCharactersPerImage: 0,
                         // 补齐其余默认参数
                         params: {
-                            model: 'nai-diffusion-4-5-full',
+                            model: (typeof presetData.model === 'string' && presetData.model.trim())
+                                ? presetData.model.trim()
+                                : DEFAULT_PARAMS_PRESET.params.model,
                             sampler: 'k_euler_ancestral',
                             scheduler: 'karras',
                             steps: 28,
@@ -4836,7 +4838,9 @@ async function handleFrameMessage(event) {
                 const preset = {
                     fixedPrompt: p.positivePrefix || "",
                     fixedPrompt_end: "",
-                    negativePrompt: p.negativePrefix || ""
+                    negativePrompt: p.negativePrefix || "",
+                    // 预设关联的模型（智绘姬会忽略该未知字段）
+                    model: p.params?.model || DEFAULT_PARAMS_PRESET.params.model
                 };
                 if (p.thumbnail) {
                     const imageId = `lwb-thumb-${i + 1}`;
