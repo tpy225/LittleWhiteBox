@@ -53,20 +53,28 @@ ${imageModelName} 不接收用户自定义的整图负向提示词：用户预�
 `;
 }
 
+// 彩蛋题材大类：每次由 {{random::}} 抽一项，保证不同正文的彩蛋方向分散。
+const EASTER_EGG_THEMES = '日常::节日::架空::恶作剧::换装::职业体验::宠物::收藏::运动::美食::漫画::cosplay::兽化::合照::自拍::贴纸::甜蜜';
+
 /** Built-in creative brief for the bonus image; count rules live in the limits line. */
-export function buildEasterEggSection() {
+export function buildEasterEggSection(easterEggHistory = []) {
+    const history = Array.isArray(easterEggHistory)
+        ? easterEggHistory.filter(t => typeof t === 'string' && t.trim()).slice(0, 10)
+        : [];
+    const avoidLine = history.length
+        ? `\n- 防撞车：以下是本聊天最近几次已生成过的彩蛋题材（标题），本次必须换一个明显不同的切入点，不要换皮重复：\n${history.map(t => `  - ${t.trim()}`).join('\n')}`
+        : '';
     return `## 彩蛋图
-images 的最后一项是随本次出图附赠的彩蛋，是正文登场角色的番外（外传小剧场），不是一张与正文无关的插画：
+images 的最后一项是随本次出图附赠的彩蛋，是正文登场角色的番外（外传小剧场）：
 - 角色必须入镜：characters 不得为空数组，至少包含本楼正文中出现的一个角色；纯背景、纯物件、看不到角色的画面不算彩蛋。
-- 统一按 Q 版处理：画风由系统固定为 Q 版，你不需要也不要在 scene 里写 chibi / Q 版类 tag，只需保证角色在 Q 版比例下仍可辨识（发色、眼睛、标志物）。
-- 背景保持简洁：系统已固定加 simple background，你只写必要的少量道具或氛围 tag，不要写复杂场景、室内细节、远景或宏大背景。
-- 它是轻松萌的小剧场，不是正片：允许完整构图、全身、多人互动和故事感，基调轻快诙谐即可；但不要复现正文的严肃剧情、冲突、伤势或情绪状态。
-- 番外可以跳出正片：换一个正文没发生的场景、时间或关系状态（日常、假日、架空设定等），但角色的身份、外貌、发色眼睛、标志物必须与正文和上镜锚点一致。
-- costume 写日常装或趣味服装，action 选互动性强的（追逐、戳弄、拽尾巴、叠坐、摆拍之类）；不要沿用正文当前着装与剧情动作。
-- 多角色时各自独立成组，不融合特征；避免空泛的赞美词，避免写实照片系的美式夸张变形。`;
+- 画风与画质由用户的预设决定：不要在 scene 里写画风、画师、画质类 tag，只写画面内容、道具与氛围。
+- 它是轻松的小剧场，不是正片：基调轻快诙谐即可，但不要复现正文的严肃剧情、冲突、伤势或情绪状态。
+- 番外彩蛋跳出正片：换一个正文没发生的场景、时间或关系状态（日常、假日、架空设定等），但角色的身份、外貌、发色眼睛、标志物必须与正文和上镜锚点一致。
+- 本次彩蛋限定类型：{{random::${EASTER_EGG_THEMES}}}。整张彩蛋必须围绕这个类型展开，不应与之前的彩蛋重复。
+- 多角色时各自独立成组，不融合特征；避免空泛的赞美词。${avoidLine}`;
 }
 
-export function buildScenePlannerSystemPrompt({ opening = '', guide = '', sceneRules = '', easterEgg = false, profile } = {}) {
+export function buildScenePlannerSystemPrompt({ opening = '', guide = '', sceneRules = '', easterEgg = false, easterEggHistory = [], profile } = {}) {
     const effective = normalizeScenePlannerProfile(profile);
     const guideText = String(guide || '').trim();
     const rulesText = String(sceneRules || '').trim();
@@ -75,7 +83,7 @@ export function buildScenePlannerSystemPrompt({ opening = '', guide = '', sceneR
         buildScenePlannerFrameText(effective),
         guideText ? `## ${effective.imageModelName} Tag 指南\n\n${guideText}` : '',
         rulesText ? `## 场景规则\n\n${rulesText}` : '',
-        easterEgg ? buildEasterEggSection() : '',
+        easterEgg ? buildEasterEggSection(easterEggHistory) : '',
     ]);
 }
 
