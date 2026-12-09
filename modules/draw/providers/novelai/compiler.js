@@ -213,9 +213,10 @@ export function compileNovelPromptForTask(task, recipe = {}) {
         ? task.characterPrompts.filter(Boolean)
         : assembleCharacterPrompts(task?.chars || [], recipe.knownCharacters || [], { acceptGrid: false })
             .map(({ prompt, uc, center }) => ({ prompt, uc, center }));
+    const negativePrompt = String(task?.negativePrompt ?? recipe.negativePrefix ?? '');
     return {
         scene: joinTags(recipe.positivePrefix, task?.scene),
-        negativePrompt: String(task?.negativePrompt ?? recipe.negativePrefix ?? ''),
+        negativePrompt,
         characterPrompts,
     };
 }
