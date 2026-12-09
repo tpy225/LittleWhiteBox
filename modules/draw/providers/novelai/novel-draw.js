@@ -2366,12 +2366,12 @@ async function runNovelImageBatch({
     return { mode: requestConfig.sendMode, outcomes, aborted: signal?.aborted === true };
 }
 
-async function generateNovelImage({ scene, characterPrompts, negativePrompt, params, generationConfig, signal, queueBatch, onQueueStateChange }) {
+async function generateNovelImage({ scene, characterPrompts, negativePrompt, params, vibeReferences = [], generationConfig, signal, queueBatch, onQueueStateChange }) {
     let image = null;
     let failure = null;
     const monitorGeneration = backendJobMonitors.captureGeneration();
     await runNovelImageBatch({
-        requests: [{ scene, characterPrompts, negativePrompt, params }],
+        requests: [{ scene, characterPrompts, negativePrompt, params, vibeReferences }],
         generationConfig,
         signal,
         monitorGeneration,
@@ -5413,7 +5413,10 @@ async function handleFrameMessage(event) {
                 const preset = getActiveParamsPreset();
                 const tags = (typeof data.tags === 'string' && data.tags.trim()) ? data.tags.trim() : '1girl, smile';
                 const scene = joinTags(preset?.positivePrefix, tags);
-                const base64 = await generateNovelImage({ scene, characterPrompts: [], negativePrompt: preset?.negativePrefix || '', params: preset?.params || {} });
+                // 快速测试同样带当前预设勾选的 Vibe（与正式出图一致）
+                const vibeReferences = await ensurePresetVibeReady(getRuntimeSettings(), preset);
+                const vibeNames = vibeReferences.map(v => v.name).filter(Boolean).join('、');
+                const base64 = await generateNovelImage({ scene, characterPrompts: [], negativePrompt: preset?.negativePrefix || '', params: preset?.params || {}, vibeReferences });
                 await storePreview({
                     imgId: `test-${Date.now()}`,
                     slotId: TEST_SLOT_ID,
@@ -5425,6 +5428,7 @@ async function handleFrameMessage(event) {
                     source: 'quick-test',
                     presetId: preset?.id || '',
                     presetName: preset?.name || '',
+                    vibeNames,
                 });
                 await pushTestHistory();
                 postStatus('success', `完成 ${((Date.now() - t0) / 1000).toFixed(1)}s`);
