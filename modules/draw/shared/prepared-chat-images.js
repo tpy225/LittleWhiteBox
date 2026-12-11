@@ -48,6 +48,7 @@ export function prepareNativeChatImages(provider, input) {
 // batch runner. This is the only owner of pre-request chat placement for them.
 export async function submitPreparedChatImages({ ctx, message, messageId, sourceText,
     tasks, metadata, backend, run, prepareItem, signal, onStateChange, onPlacement, nativeMessage = false, onPrepared, placementSource, filePrefix,
+    presetId = '', presetName = '', vibeNames = '',
     swipeIndex = message.swipe_id ?? 0, manual = false, followReloadedSlot = false }) {
     const chatId = String(ctx.chatId);
     const chatIdentity = getImageChatIdentity(ctx);
@@ -63,6 +64,10 @@ export async function submitPreparedChatImages({ ctx, message, messageId, source
     const owner = {};
     const items = metadata.map((data, index) => ({ ...data, ...ids[index], messageId,
         chatId, characterName: message.name || '',
+        // 记录生成时的画师串预设，供画廊「只显示本预设」筛选（彩蛋项自带预设优先）
+        presetId: String(data.presetId || presetId || ''),
+        presetName: String(data.presetName || presetName || ''),
+        vibeNames: String(data.vibeNames || vibeNames || ''),
         placement: existingSlots ? null : captureImagePlacement(chatIdentity, sourceText, swipeIndex, tasks[index].placement, index),
         delivery: { mode: 'slots', chatId, messageId: String(messageId), swipeIndex,
             // A provider result is already paid work. If chat persistence or

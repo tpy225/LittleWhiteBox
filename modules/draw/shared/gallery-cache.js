@@ -634,6 +634,7 @@ export async function storePreview(opts) {
         easterEgg = false,
         providerMetadata,
         presetId = '',
+        presetName = '',
         vibeNames = '',
     } = opts;
     const ctx = getContext();
@@ -667,7 +668,8 @@ export async function storePreview(opts) {
                 const attachment = prior ? prior.placement : placement;
                 store.put(withGalleryMetadata({
                     imgId, slotId: resolvedSlotId, messageId, chatId: resolvedChatId,
-                    characterName: resolvedCharacterName, source, presetId, bookId, bookTitle, chapterPath, chapterTitle,
+                    characterName: resolvedCharacterName, source, presetId, presetName: String(presetName || ''),
+                    bookId, bookTitle, chapterPath, chapterTitle,
                     base64: workingBase64, tags, title: String(title || ''), positive, savedUrl, status, errorType,
                     errorMessage, characterPrompts, negativePrompt, postPrompt, orientation,
                     continuityChars: Array.isArray(continuityChars) ? continuityChars : null,
@@ -715,6 +717,8 @@ export async function storeFailedPlaceholder(opts) {
         negativePrompt: opts.negativePrompt ?? null,
         postPrompt: opts.postPrompt ?? null,
         orientation: opts.orientation ?? null,
+        presetId: opts.presetId || '',
+        presetName: opts.presetName || '',
         vibeNames: opts.vibeNames || '',
         providerMetadata: opts.providerMetadata,
     });
