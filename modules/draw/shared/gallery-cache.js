@@ -13,7 +13,9 @@ import { hasPreviewImage, DRAW_SLOT_COPY, PreviewStatus } from './image-record.j
 const DB_NAME = 'xb_novel_draw_previews';
 const DB_STORE = 'previews';
 const DB_SELECTIONS_STORE = 'selections';
-const DB_VERSION = 3;
+// 生图统计账本：与预览记录分开存放，清理画廊缓存不会删除，因此统计可长期累计。
+const DB_STATS_STORE = 'gen_stats';
+const DB_VERSION = 4;
 const CACHE_TTL = 5 * 60 * 1000;
 const PREVIEW_CACHE_LIMIT = 64;
 const PREVIEW_OBJECT_URL_LIMIT = 128;
@@ -607,7 +609,10 @@ export async function openDB() {
     if (dbOpening) return dbOpening;
 
     if (isDbValid() && (dbOpenFallback || db.objectStoreNames.contains(DB_SELECTIONS_STORE))) {
-        return db;
+        if (dbOpenFallback || db.objectStoreNames.contains(DB_STATS_STORE)) return db;
+        // 旧库缺少统计账本：关闭后按新版本重开，触发 onupgradeneeded 建表。
+        try { db.close(); } catch {}
+        db = null;
     }
 
     if (db) {
@@ -661,6 +666,9 @@ export async function openDB() {
             }
             if (!database.objectStoreNames.contains(DB_SELECTIONS_STORE)) {
                 database.createObjectStore(DB_SELECTIONS_STORE, { keyPath: 'slotId' });
+            }
+            if (!database.objectStoreNames.contains(DB_STATS_STORE)) {
+                database.createObjectStore(DB_STATS_STORE, { keyPath: 'imgId' });
             }
         };
     });
@@ -943,6 +951,10 @@ export async function storePreview(opts) {
             tx.oncomplete = () => {
                 invalidateCache(resolvedSlotId);
                 publishCacheChange([resolvedSlotId]);
+                // 成功生图就记入独立统计账本（清理缓存不影响），失败占位不计数。
+                if (status !== 'failed' && (workingBase64 || savedUrl)) {
+                    bumpGenerationStat(imgId, Date.now(), !!savedUrl);
+                }
                 // 回傳最終存儲的 base64（含 JPEG 轉換結果），讓聊天卡的 displayUrl 與快取一致，
                 // 避免消息內嵌原圖 PNG 而快取是 JPEG 的「格式分裂」。
                 resolve(workingBase64);
@@ -1355,6 +1367,7 @@ export async function updatePreviewSavedUrl(imgId, savedUrl) {
                 revokePreviewObjectUrl(imgId);
                 invalidateCache(preview.slotId);
                 publishCacheChange([preview.slotId]);
+                markGenerationStatSaved(imgId);
                 resolve();
             };
             tx.onerror = () => reject(tx.error);
@@ -1417,6 +1430,109 @@ function galleryLocalDayKey(date) {
     return `${y}-${m}-${d}`;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// 生图统计账本
+// 每条成功生图在 gen_stats 里留一条小记录（imgId 为键，天然去重），
+// 与预览记录分离，所以「清理缓存」「删图」都不会让历史统计减少。
+// ═══════════════════════════════════════════════════════════════════════════
+
+const STATS_META_ID = '__meta__';
+
+function hasStatsStore(database) {
+    try {
+        return !!database && database.objectStoreNames.contains(DB_STATS_STORE);
+    } catch {
+        return false;
+    }
+}
+
+function bumpGenerationStat(imgId, timestamp = Date.now(), saved = false) {
+    const key = String(imgId || '').trim();
+    const database = db;
+    if (!key || !hasStatsStore(database)) return;
+    try {
+        const date = new Date(timestamp);
+        const tx = database.transaction(DB_STATS_STORE, 'readwrite');
+        tx.objectStore(DB_STATS_STORE).put({
+            imgId: key,
+            day: galleryLocalDayKey(date),
+            hour: date.getHours(),
+            saved: !!saved,
+            timestamp,
+        });
+    } catch {
+        // 统计写入失败不影响生图主流程
+    }
+}
+
+function markGenerationStatSaved(imgId) {
+    const key = String(imgId || '').trim();
+    const database = db;
+    if (!key || !hasStatsStore(database)) return;
+    try {
+        const tx = database.transaction(DB_STATS_STORE, 'readwrite');
+        const store = tx.objectStore(DB_STATS_STORE);
+        const getReq = store.get(key);
+        getReq.onsuccess = () => {
+            const record = getReq.result;
+            if (record && !record.saved) {
+                record.saved = true;
+                store.put(record);
+            }
+        };
+    } catch {
+        // 忽略
+    }
+}
+
+// 升级到账本表后，把已有预览记录一次性回填，避免历史数据丢失。
+async function migrateLegacyDayStats(database) {
+    if (!hasStatsStore(database)) return;
+    const meta = await new Promise((resolve) => {
+        try {
+            const tx = database.transaction(DB_STATS_STORE, 'readonly');
+            const req = tx.objectStore(DB_STATS_STORE).get(STATS_META_ID);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+        } catch { resolve(null); }
+    });
+    if (meta?.migrated) return;
+
+    await new Promise((resolve) => {
+        try {
+            const tx = database.transaction([DB_STORE, DB_STATS_STORE], 'readwrite');
+            const statsStore = tx.objectStore(DB_STATS_STORE);
+            tx.objectStore(DB_STORE).openCursor().onsuccess = (e) => {
+                const cursor = e.target.result;
+                if (!cursor) return;
+                const item = cursor.value;
+                if (item.status !== 'failed' && item.imgId && (item.base64 || item.savedUrl)) {
+                    const timestamp = Number(item.timestamp) || Date.now();
+                    const date = new Date(timestamp);
+                    try {
+                        statsStore.put({
+                            imgId: item.imgId,
+                            day: galleryLocalDayKey(date),
+                            hour: date.getHours(),
+                            saved: !!item.savedUrl,
+                            timestamp,
+                        });
+                    } catch {}
+                }
+                cursor.continue();
+            };
+            tx.oncomplete = () => {
+                try {
+                    const metaTx = database.transaction(DB_STATS_STORE, 'readwrite');
+                    metaTx.objectStore(DB_STATS_STORE).put({ imgId: STATS_META_ID, migrated: true });
+                } catch {}
+                resolve();
+            };
+            tx.onerror = () => resolve();
+        } catch { resolve(); }
+    });
+}
+
 // 画廊生图统计：按本地日期汇总成功图片的张数 / 已存酒馆数，另附今天的 24 小时分布。
 export async function getGalleryDayStats() {
     const database = await openDB();
@@ -1424,6 +1540,36 @@ export async function getGalleryDayStats() {
     const savedDays = {};
     const hours = new Array(24).fill(0);
     const todayKey = galleryLocalDayKey(new Date());
+
+    if (hasStatsStore(database)) {
+        await migrateLegacyDayStats(database);
+        return new Promise((resolve) => {
+            try {
+                const tx = database.transaction(DB_STATS_STORE, 'readonly');
+                const store = tx.objectStore(DB_STATS_STORE);
+                store.openCursor().onsuccess = (e) => {
+                    const cursor = e.target.result;
+                    if (!cursor) return;
+                    const item = cursor.value;
+                    if (item.imgId !== STATS_META_ID && item.day) {
+                        days[item.day] = (days[item.day] || 0) + 1;
+                        if (item.saved) savedDays[item.day] = (savedDays[item.day] || 0) + 1;
+                        if (item.day === todayKey) {
+                            const hour = Math.min(23, Math.max(0, Number(item.hour) || 0));
+                            hours[hour] += 1;
+                        }
+                    }
+                    cursor.continue();
+                };
+                tx.oncomplete = () => resolve({ days, savedDays, hours, todayKey });
+                tx.onerror = () => resolve({ days, savedDays, hours, todayKey });
+            } catch {
+                resolve({ days, savedDays, hours, todayKey });
+            }
+        });
+    }
+
+    // 回退：库被更高版本扩展占用时没有账本表，只能按现存预览记录现算（会被清理影响）。
     return new Promise((resolve) => {
         try {
             const tx = database.transaction(DB_STORE, 'readonly');
