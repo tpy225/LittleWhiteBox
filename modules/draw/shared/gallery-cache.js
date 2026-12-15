@@ -1410,6 +1410,46 @@ export async function getCacheStats() {
     });
 }
 
+function galleryLocalDayKey(date) {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+}
+
+// 画廊生图统计：按本地日期汇总成功图片的张数 / 已存酒馆数，另附今天的 24 小时分布。
+export async function getGalleryDayStats() {
+    const database = await openDB();
+    const days = {};
+    const savedDays = {};
+    const hours = new Array(24).fill(0);
+    const todayKey = galleryLocalDayKey(new Date());
+    return new Promise((resolve) => {
+        try {
+            const tx = database.transaction(DB_STORE, 'readonly');
+            const store = tx.objectStore(DB_STORE);
+            store.openCursor().onsuccess = (e) => {
+                const cursor = e.target.result;
+                if (!cursor) return;
+                const item = cursor.value;
+                const timestamp = Number(item.timestamp) || 0;
+                if (timestamp && item.status !== 'failed' && (item.base64 || item.savedUrl)) {
+                    const date = new Date(timestamp);
+                    const key = galleryLocalDayKey(date);
+                    days[key] = (days[key] || 0) + 1;
+                    if (item.savedUrl) savedDays[key] = (savedDays[key] || 0) + 1;
+                    if (key === todayKey) hours[date.getHours()] += 1;
+                }
+                cursor.continue();
+            };
+            tx.oncomplete = () => resolve({ days, savedDays, hours, todayKey });
+            tx.onerror = () => resolve({ days, savedDays, hours, todayKey });
+        } catch {
+            resolve({ days, savedDays, hours, todayKey });
+        }
+    });
+}
+
 export async function clearExpiredCache(cacheDays = 3) {
     const cutoff = Date.now() - cacheDays * 24 * 60 * 60 * 1000;
     const database = await openDB();

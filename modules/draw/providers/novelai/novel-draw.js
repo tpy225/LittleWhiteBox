@@ -27,6 +27,7 @@ import {
     clearExpiredCache,
     clearAllCache,
     getGallerySummary,
+    getGalleryDayStats,
     getCharacterGalleryIndex,
     openGallery,
     closeGallery,
@@ -3819,7 +3820,7 @@ async function _doSendInitData() {
     const settings = getRuntimeSettings();
     console.log('[NovelDraw] sendInitData: autoLearn=%s, advancedMode=%s, promptPresets=%d',
         settings.autoLearnCharacters, settings.advancedMode, settings.promptPresets?.length);
-    const buildPayload = (stats = { count: 0, sizeMB: 0 }, gallerySummary = {}) => ({
+    const buildPayload = (stats = { count: 0, sizeMB: 0 }, gallerySummary = {}, galleryDayStats = {}) => ({
         type: 'INIT_DATA',
         settings: {
             enabled: moduleInitialized,
@@ -3875,19 +3876,23 @@ async function _doSendInitData() {
         defaultPrompts: { ...DEFAULT_PROMPT_CONFIG },
         cacheStats: stats,
         gallerySummary,
+        galleryDayStats,
     });
     postToIframe(iframe, buildPayload(), 'LittleWhiteBox-NovelDraw');
 
     let stats = { count: 0, sizeMB: 0 };
     let gallerySummary = {};
+    let galleryDayStats = {};
     try { stats = await getCacheStats(); } catch (e) { console.warn('[NovelDraw] getCacheStats failed:', e); }
     try { gallerySummary = await getGallerySummary(); } catch (e) { console.warn('[NovelDraw] getGallerySummary failed:', e); }
+    try { galleryDayStats = await getGalleryDayStats(); } catch (e) { console.warn('[NovelDraw] getGalleryDayStats failed:', e); }
     const currentIframe = document.getElementById('xiaobaix-novel-draw-iframe');
     if (currentIframe?.contentWindow === iframe.contentWindow) {
         postToIframe(currentIframe, {
             type: 'CACHE_DATA',
             cacheStats: stats,
             gallerySummary,
+            galleryDayStats,
         }, 'LittleWhiteBox-NovelDraw');
     }
 }
