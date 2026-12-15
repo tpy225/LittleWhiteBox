@@ -15,7 +15,7 @@ export function createMultimodalFrontendTransport(provider, { fetchImage = (...a
     const adapter = protocol.protocols[provider];
     if (!queues.has(provider)) queues.set(provider, createSerialImageRequestQueue());
     const queue = queues.get(provider);
-    const requestImage = (context, item, { signal, onStarting, onQueued } = {}) => queue.enqueue(async () => {
+    const requestImage = (context, item, { signal, cooldownMs, onStarting, onQueued } = {}) => queue.enqueue(async () => {
         const attempt = createImageRequestAttempt();
         let timeout;
         try {
@@ -68,14 +68,17 @@ export function createMultimodalFrontendTransport(provider, { fetchImage = (...a
                 ? { code: protocol.OPENAI_IMAGE_CODES.timedOut } : error;
             throw attempt.failure(provider === 'openai' ? formatOpenAiImageError(result, item.request.referenceImages?.length) : result);
         }
-    }, { signal, onQueued });
+    }, { signal, cooldownMs, onQueued });
 
     return {
         requestImage,
-        runBatch({ compiledBatch: { context, items }, signal, checkChat, onStateChange, onItemStarting, onItemReady, onItemSettled }) {
+        runBatch({ compiledBatch: { context, items, delay }, signal, checkChat, onStateChange, onItemStarting, onItemReady, onItemSettled }) {
+            // 把批次的请求间隔交给供应商级队列，避免连发把中转打崩。
+            const cooldownMs = Math.max(0, Number(delay?.min) || 0);
             return runSequentialImageBatch({ count: items.length, signal, onItemReady, onItemSettled,
                 request: index => requestImage(context, items[index], {
                     signal,
+                    cooldownMs,
                     onQueued: detail => onStateChange?.('queued', detail),
                     async onStarting() {
                         checkChat?.();

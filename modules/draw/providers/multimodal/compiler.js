@@ -58,9 +58,12 @@ export function buildMultimodalRequest(provider, input) {
     };
 }
 
+// 中转站对连续请求很敏感，批量出图必须留出真实间隔，否则后面的图会被掐断成「结果未知」。
+const MULTIMODAL_REQUEST_DELAY_MS = 3000;
+
 export function createGenerationRecipe(provider, settings, overrides = {}) {
     return {
-        apiBaseUrl: settings.apiBaseUrl, apiKey: settings.apiKey, timeout: settings.timeout, delayMs: 1,
+        apiBaseUrl: settings.apiBaseUrl, apiKey: settings.apiKey, timeout: settings.timeout, delayMs: MULTIMODAL_REQUEST_DELAY_MS,
         ...(provider === 'openai' ? validateOpenAiImageApi(settings) : {}),
         params: getEffectiveParams(provider, settings, overrides.params || overrides.paramsOverride || {}),
         referenceImages: references.validateReferenceImages(overrides.referenceImages),
