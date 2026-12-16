@@ -609,10 +609,10 @@ export async function openDB() {
     if (dbOpening) return dbOpening;
 
     if (isDbValid() && (dbOpenFallback || db.objectStoreNames.contains(DB_SELECTIONS_STORE))) {
-        if (dbOpenFallback || db.objectStoreNames.contains(DB_STATS_STORE)) return db;
-        // 旧库缺少统计账本：关闭后按新版本重开，触发 onupgradeneeded 建表。
-        try { db.close(); } catch {}
-        db = null;
+        // 不在这里关闭重开：连接一旦被关闭，其它正在进行的写入事务会全部失败。
+        // 版本升级由本会话首次 indexedDB.open(DB_VERSION) 的 onupgradeneeded 完成；
+        // 若库已被更高版本扩展占用（dbOpenFallback），没有账本表则统计走回退现算。
+        return db;
     }
 
     if (db) {
