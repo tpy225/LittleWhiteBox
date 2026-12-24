@@ -54,7 +54,7 @@ ${imageModelName} 不接收用户自定义的整图负向提示词：用户预�
 }
 
 // 彩蛋题材大类：每次由 {{random::}} 抽一项，保证不同正文的彩蛋方向分散。
-const EASTER_EGG_THEMES = '日常::节日::架空::恶作剧::换装::职业体验::宠物::收藏::运动::美食::漫画::cosplay::兽化::合照::自拍::贴纸::甜蜜';
+const EASTER_EGG_THEMES = '日常::节日::架空::恶作剧::换装::职业体验::穿越时空::怪诞::西幻::未来::古代::艺术::表情包::换装玩偶::人偶::诱惑::恶作剧::暧昧::小时候::游乐场::书本::庆祝::童话故事::宠物::收藏::运动::美食::漫画::cosplay::kiss::情侣日常::兽化::合照::自拍::贴纸风格::玩偶化::狗血剧情::取景框::icon::杂志封面::搞笑::Q版化::玩游戏::占卜::另一视觉的她/他::拍戏::角色扮演::甜蜜';
 
 /** Built-in creative brief for the bonus image; count rules live in the limits line. */
 export function buildEasterEggSection(easterEggHistory = []) {
