@@ -6118,91 +6118,314 @@ document.addEventListener('DOMContentLoaded', () => {
     // 时序关键：相册文件的 File 必须在 change 回调里同步启动读取（缩略图同款 readAsDataURL），
     // 先 await / 清空 input 再读会在 TT 的 iOS 相册路径原生崩溃；文件 App 路径不受影响。
     // 读取完成后所有操作都基于 dataURL，不再二次触碰 file 对象
+    // ═══ 图片导入：PNG 内嵌参数解析（内联版，pngx 前缀防撞名）═══
+    // 曾以 shared/png-params-import*.js 动态 import 实现，TT iOS 相册路径在
+    // 「onload 回调 → await import」的微任务边界原生崩溃（诊断止步于 3 读取完成）；
+    // 改为内联纯同步实现：onload 内不出现任何 await / file / input 触碰。
+    function pngxDecodeLatin1(bytes) {
+        let out = '';
+        const CHUNK = 0x8000;
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+            out += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+        }
+        return out;
+    }
+
+    // 返回 [{keyword, text}]；只认 PNG 签名，坏文件返回空数组
+    function pngxTextChunks(arrayBuffer) {
+        const bytes = new Uint8Array(arrayBuffer);
+        if (bytes.length < 16) return [];
+        if (bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4E || bytes[3] !== 0x47) return [];
+        const view = new DataView(arrayBuffer);
+        const entries = [];
+        let offset = 8;
+        while (offset + 12 <= bytes.length) {
+            const length = view.getUint32(offset);
+            const type = pngxDecodeLatin1(bytes.subarray(offset + 4, offset + 8));
+            const dataStart = offset + 8;
+            if (dataStart + length + 4 > bytes.length) break;
+            if (type === 'IEND') break;
+            if (type === 'tEXt' || type === 'iTXt') {
+                const data = bytes.subarray(dataStart, dataStart + length);
+                const nullIndex = data.indexOf(0);
+                if (nullIndex > 0) {
+                    const keyword = pngxDecodeLatin1(data.subarray(0, nullIndex));
+                    let text = null;
+                    if (type === 'tEXt') {
+                        text = pngxDecodeLatin1(data.subarray(nullIndex + 1));
+                    } else {
+                        // iTXt 只取未压缩（flag=0）的 UTF-8 正文；压缩块跳过
+                        const flag = data[nullIndex + 1];
+                        const langEnd = data.indexOf(0, nullIndex + 3);
+                        if (flag === 0 && langEnd >= 0) {
+                            const transEnd = data.indexOf(0, langEnd + 1);
+                            if (transEnd >= 0) {
+                                const body = data.subarray(transEnd + 1);
+                                try { text = new TextDecoder('utf-8').decode(body); } catch { text = pngxDecodeLatin1(body); }
+                            }
+                        }
+                    }
+                    if (text != null) entries.push({ keyword, text });
+                }
+            }
+            offset = dataStart + length + 4;
+        }
+        return entries;
+    }
+
+    function pngxJsonOrText(text) {
+        if (typeof text !== 'string') return null;
+        try {
+            const parsed = JSON.parse(text);
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+        } catch {
+            return null;
+        }
+    }
+
+    function pngxNumber(value) {
+        const n = typeof value === 'number' ? value : (typeof value === 'string' ? Number(value) : NaN);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    function pngxText(value) {
+        return typeof value === 'string' && value.trim() ? value.trim() : null;
+    }
+
+    const PNGX_SOURCE_HASH_MODEL = {
+        '0ADF9AB7': 'nai-diffusion-5-full',
+        'DB276663': 'nai-diffusion-5-curated',
+        '70AB5786': 'nai-diffusion-5-full-medium',
+        'B5A2A797': 'nai-diffusion-4-5-curated',
+        'C02D4F98': 'nai-diffusion-4-5-full',
+        'F6E18726': 'nai-diffusion-4-curated',
+        'C1E1DE52': 'nai-diffusion-3',
+        '9CC2F394': 'nai-diffusion-3',
+        '4BE8C60C': 'nai-diffusion-furry-3',
+    };
+    const PNGX_SUPPORTED_MODELS = new Set([
+        'nai-diffusion-5-full', 'nai-diffusion-5-full-medium', 'nai-diffusion-5-curated',
+        'nai-diffusion-4-5-full', 'nai-diffusion-4-5-curated', 'nai-diffusion-4-full',
+        'nai-diffusion-3', 'nai-diffusion-furry-3',
+    ]);
+
+    function pngxModelFromSource(raw) {
+        const text = pngxText(raw);
+        if (!text) return null;
+        const hash = (text.match(/[0-9A-F]{8}/) || [])[0];
+        const lowered = text.toLowerCase();
+        const curated = lowered.includes('curated');
+        let model = hash ? PNGX_SOURCE_HASH_MODEL[hash.toUpperCase()] || null : null;
+        if (!model) {
+            if (lowered.includes('furry')) model = 'nai-diffusion-furry-3';
+            else if (lowered.includes('v5') || lowered.includes('diffusion v5')) model = curated ? 'nai-diffusion-5-curated' : 'nai-diffusion-5-full';
+            else if (lowered.includes('4.5') || lowered.includes('v4_5') || lowered.includes('diffusion v4.5')) model = curated ? 'nai-diffusion-4-5-curated' : 'nai-diffusion-4-5-full';
+            else if (lowered.includes('diffusion v4') || lowered.includes('diffusion-4')) model = curated ? 'nai-diffusion-4-curated' : 'nai-diffusion-4-full';
+            else if (lowered.includes('anime v3') || lowered.includes('v3')) model = 'nai-diffusion-3';
+        }
+        if (lowered.includes('medium')) model = 'nai-diffusion-5-full-medium';
+        return model;
+    }
+
+    const PNGX_SAMPLER_IDS = new Set([
+        'k_euler_ancestral', 'k_euler', 'k_dpmpp_2s_ancestral', 'k_dpmpp_sde',
+        'k_dpmpp_2m', 'k_dpmpp_2m_sde', 'ddim_v3',
+    ]);
+    const PNGX_SD_SAMPLER_MAP = {
+        'euler a': 'k_euler_ancestral', 'euler ancestral': 'k_euler_ancestral', 'euler': 'k_euler',
+        'dpm++ 2m': 'k_dpmpp_2m', 'dpm++ 2m karras': 'k_dpmpp_2m',
+        'dpm++ sde': 'k_dpmpp_sde', 'dpm++ sde karras': 'k_dpmpp_sde',
+        'dpm++ 2s a': 'k_dpmpp_2s_ancestral', 'dpm++ 2s a karras': 'k_dpmpp_2s_ancestral',
+        'ddim': 'ddim_v3',
+    };
+    const PNGX_NOISE_SCHEDULES = new Set(['native', 'karras', 'exponential', 'polyexponential']);
+
+    function pngxParseNovelAi(entries) {
+        const meta = {};
+        for (const entry of entries) meta[entry.keyword] = entry.text;
+        if (pngxText(meta.Software)?.toLowerCase() !== 'novelai') return null;
+        const comment = pngxJsonOrText(meta.Comment) || {};
+        const warnings = [];
+        const v4Caption = comment.v4_prompt?.caption;
+        const v4NegativeCaption = comment.v4_negative_prompt?.caption;
+        const positive = pngxText(comment.prompt) ?? pngxText(meta.Description) ?? pngxText(meta.Title)
+            ?? pngxText(v4Caption?.base_caption) ?? '';
+        const negative = pngxText(comment.uc) ?? pngxText(v4NegativeCaption?.base_caption) ?? '';
+        const charCount = Array.isArray(v4Caption?.char_captions) ? v4Caption.char_captions.length : 0;
+        if (charCount > 0) warnings.push(`原图含 ${charCount} 个角色提示词，预设仅导入全局固定串，角色词不导入`);
+        if (!positive && !negative) warnings.push('原图未找到正面/负面提示词');
+
+        const params = {};
+        const resolvedModel = pngxModelFromSource(meta.Source) || pngxModelFromSource(comment.model);
+        if (resolvedModel && PNGX_SUPPORTED_MODELS.has(resolvedModel)) params.model = resolvedModel;
+        else if (resolvedModel) warnings.push(`原图模型「${resolvedModel}」不在支持列表，已保留当前模型设置`);
+        else warnings.push('未能识别原图模型，已保留当前模型设置');
+        const steps = pngxNumber(comment.steps);
+        if (steps) params.steps = Math.round(Math.max(1, Math.min(50, steps)));
+        const scale = pngxNumber(comment.scale ?? comment.cfgScale ?? comment.cfg_scale);
+        if (scale != null) params.scale = scale;
+        if (pngxNumber(comment.width) > 0) params.width = Math.round(pngxNumber(comment.width));
+        if (pngxNumber(comment.height) > 0) params.height = Math.round(pngxNumber(comment.height));
+        const seed = pngxNumber(comment.seed);
+        if (seed != null && seed >= 0) params.seed = Math.round(seed);
+        const sampler = pngxText(comment.sampler);
+        if (sampler && PNGX_SAMPLER_IDS.has(sampler)) params.sampler = sampler;
+        else if (sampler) warnings.push(`采样器「${sampler}」不在支持列表，已保留当前设置`);
+        const scheduler = pngxText(comment.noise_schedule ?? comment.noiseSchedule);
+        if (scheduler && PNGX_NOISE_SCHEDULES.has(scheduler)) params.scheduler = scheduler;
+        if (comment.cfg_rescale != null && pngxNumber(comment.cfg_rescale) != null) params.cfg_rescale = pngxNumber(comment.cfg_rescale);
+        if (typeof comment.qualityToggle === 'boolean') params.qualityToggle = comment.qualityToggle;
+        if ([0, 1, 2, 3].includes(pngxNumber(comment.ucPreset))) params.ucPreset = pngxNumber(comment.ucPreset);
+        if (typeof comment.sm === 'boolean') params.sm = comment.sm;
+        if (typeof comment.sm_dyn === 'boolean') params.sm_dyn = comment.sm_dyn;
+        if (comment.skip_cfg_above != null) params.decrisper = true;
+        if (typeof comment.variety_boost === 'boolean') params.variety_boost = comment.variety_boost;
+        if (typeof comment.autoSmea === 'boolean') params.autoSmea = comment.autoSmea;
+
+        if (!Object.keys(params).some((k) => k !== 'model') && !positive && !negative) return null;
+        return { positive, negative, params, warnings, generator: 'NovelAI' };
+    }
+
+    function pngxParseSd(text) {
+        if (!text) return null;
+        const lines = String(text).split(/\r?\n/);
+        const negIndex = lines.findIndex((l) => /^Negative prompt:/i.test(l.trim()));
+        const stepsIndex = lines.findIndex((l) => /(^|,\s*)Steps:\s*\d+/.test(l) && !/^Negative prompt:/i.test(l));
+        if (stepsIndex < 0 && negIndex < 0 && lines.length !== 1) return null;
+        const positive = (negIndex > 0 ? lines.slice(0, negIndex) : lines.slice(0, stepsIndex < 0 ? lines.length : stepsIndex)).join('\n').trim();
+        const negativeLines = [];
+        if (negIndex >= 0) {
+            const firstLine = lines[negIndex].trim().replace(/^Negative prompt:\s*/i, '');
+            if (firstLine) negativeLines.push(firstLine);
+            const end = stepsIndex > negIndex ? stepsIndex : lines.length;
+            for (let i = negIndex + 1; i < end; i++) negativeLines.push(lines[i]);
+        }
+        const negative = negativeLines.join('\n').trim();
+        const tail = stepsIndex >= 0 ? lines.slice(stepsIndex).join(' ') : '';
+        const pairs = {};
+        for (const match of tail.matchAll(/([A-Za-z0-9_ ]+?)\s*:\s*("[^"]*"|[^,]*?)(?=,\s*[A-Za-z0-9_ ]+:|$)/g)) {
+            pairs[match[1].trim()] = match[2].trim().replace(/^"|"$/g, '');
+        }
+        const warnings = [];
+        const params = {};
+        const steps = pngxNumber(pairs.Steps);
+        if (steps) params.steps = Math.round(Math.max(1, Math.min(50, steps)));
+        const cfg = pngxNumber(pairs['CFG scale']);
+        if (cfg != null) params.scale = cfg;
+        if (pairs.Seed != null && pngxNumber(pairs.Seed) != null) params.seed = Math.round(pngxNumber(pairs.Seed));
+        const size = String(pairs.Size || '').match(/(\d+)\s*x\s*(\d+)/i);
+        if (size) {
+            params.width = Number(size[1]);
+            params.height = Number(size[2]);
+        }
+        if (pairs.Model) warnings.push(`原图为 SD 底模「${pairs.Model}」，不适用于 NAI，已保留当前模型设置`);
+        const sampler = String(pairs.Sampler || '').trim();
+        const mapped = PNGX_SD_SAMPLER_MAP[sampler.toLowerCase()];
+        if (mapped) params.sampler = mapped;
+        else if (sampler) warnings.push(`采样器「${sampler}」不在支持列表，已保留当前设置`);
+        const schedule = String(pairs['Schedule type'] || '').toLowerCase();
+        if (PNGX_NOISE_SCHEDULES.has(schedule)) params.scheduler = schedule;
+        if (!positive && !negative && !Object.keys(params).length) return null;
+        return { positive, negative, params, warnings, generator: 'SD WebUI' };
+    }
+
+    // base64 dataURL → 字节 → 解析（纯同步）
+    function pngxParseFromDataUrl(dataUrl) {
+        const raw = String(dataUrl || '');
+        const base64 = raw.includes(',') ? raw.slice(raw.indexOf(',') + 1) : raw;
+        const binary = atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        const entries = pngxTextChunks(bytes.buffer);
+        if (!entries.length) return null;
+        const nai = pngxParseNovelAi(entries);
+        if (nai) return nai;
+        const parameters = entries.find((e2) => e2.keyword === 'parameters');
+        return parameters ? pngxParseSd(parameters.text) : null;
+    }
+
+    // 从图片导入：解析 AI 原图内嵌的生成参数（NovelAI / SD WebUI），确认后一键创建新参数预设
     $('nd_params_img_import')?.addEventListener('change', (e) => {
-        // 轻量插桩：每个关键步骤经宿主页 toastr 可见，崩前最后一条数字即崩溃点
+        // 诊断插桩：崩前最后一条数字即崩溃点，经宿主页 toastr 可见
         const report = (tag, extra) => {
             const text = `[图片导入诊断] ${tag}${extra ? ' ' + extra : ''}`;
             console.log('[NovelDraw]', text);
             try { (window.parent.toastr || window.parent.parent.toastr)?.info?.(text, '小白X'); } catch {}
         };
-        report('1 进入回调');
-        const file = e.target.files?.[0];
+        const input = e.target;
+        const file = input.files?.[0];
         if (!file) return;
-        report('2 即将读取', `${file.name} ${(file.size / 1048576).toFixed(1)}MB ${file.type || '(无type)'}`);
+        // 同步栈内取出 File 元信息；此后不再触碰 file / input
+        const fileName = String(file.name || '');
+        const fileSizeMb = Math.round((file.size / 1048576) * 10) / 10;
+        report('1 进入回调');
+        report('2 即将读取', `${fileName} ${fileSizeMb}MB ${file.type || '(无type)'}`);
         const reader = new FileReader();
-        reader.onload = async () => {
+        reader.onerror = () => report('2.5 读图失败');
+        reader.onload = () => {
             report('3 读取完成', `dataURL ${Math.round(String(reader.result || '').length / 1024)}KB`);
             const dataUrl = String(reader.result || '');
-            e.target.value = '';
             let parsed = null;
             try {
-                const mod = await import('../../shared/png-params-import-v2.js');
-                report('4 模块导入完成', Object.keys(mod).join(','));
-                try {
-                    parsed = mod.parseImageGenParamsFromDataUrl(dataUrl);
-                } catch (decodeErr) {
-                    report('5 解码/解析异常', String(decodeErr?.message || decodeErr));
-                    alert('读取图片参数失败：' + (decodeErr?.message || decodeErr));
-                    return;
-                }
-                report('6 解析完成', parsed ? parsed.generator : '未识别参数');
+                parsed = pngxParseFromDataUrl(dataUrl); // 纯同步，无 await
             } catch (err) {
-                report('4.5 导入模块异常', String(err?.message || err));
-                console.error('[NovelDraw] 从图片导入参数失败:', err);
+                report('5 解析异常', String(err?.message || err));
                 alert('读取图片参数失败：' + (err?.message || err));
                 return;
             }
+            report('6 解析完成', parsed ? parsed.generator : '未识别参数');
             if (!parsed) {
                 alert('未在这张图片里找到可导入的生成参数（可能是非 AI 原图，或经平台压缩后元数据已丢失）。');
                 return;
             }
-        const modelLabels = {
-            'nai-diffusion-5-full': 'NAI V5 Full',
-            'nai-diffusion-5-full-medium': 'NAI V5 Full Medium',
-            'nai-diffusion-5-curated': 'NAI V5 Curated',
-            'nai-diffusion-4-5-full': 'NAI V4.5 Full',
-            'nai-diffusion-4-5-curated': 'NAI V4.5 Curated',
-            'nai-diffusion-4-full': 'NAI V4 Full',
-            'nai-diffusion-3': 'NAI V3',
-            'nai-diffusion-furry-3': 'Furry V3',
+            const modelLabels = {
+                'nai-diffusion-5-full': 'NAI V5 Full',
+                'nai-diffusion-5-full-medium': 'NAI V5 Full Medium',
+                'nai-diffusion-5-curated': 'NAI V5 Curated',
+                'nai-diffusion-4-5-full': 'NAI V4.5 Full',
+                'nai-diffusion-4-5-curated': 'NAI V4.5 Curated',
+                'nai-diffusion-4-full': 'NAI V4 Full',
+                'nai-diffusion-3': 'NAI V3',
+                'nai-diffusion-furry-3': 'Furry V3',
+            };
+            const p = parsed.params || {};
+            const cut = (s, n) => {
+                const t = String(s || '').trim();
+                return t ? (t.length > n ? t.slice(0, n) + '…' : t) : '（空）';
+            };
+            const lines = [
+                `来源：${parsed.generator}`,
+                `正面：${cut(parsed.positive, 160)}`,
+                `负面：${cut(parsed.negative, 160)}`,
+                `模型：${modelLabels[p.model] || p.model || '保留当前设置'}`,
+                `尺寸：${p.width && p.height ? `${p.width}x${p.height}` : '保留当前设置'}　步数：${p.steps ?? '保留当前'}　CFG：${p.scale ?? '保留当前'}`,
+                `采样器：${p.sampler || '保留当前'}　调度：${p.scheduler || '保留当前'}　种子：${p.seed ?? '随机'}`,
+            ];
+            if (parsed.warnings?.length) lines.push('', '注意：', ...parsed.warnings.map(w => `- ${w}`));
+            const presetName = `导入-${fileName.replace(/\.[^.]+$/, '').slice(0, 24)}`.trim();
+            lines.push('', `将创建新预设「${presetName}」，上传图降采样后作为预设缩略图；确认导入即保存，名称可用「重命名」修改。`);
+            if (!confirm(lines.join('\n'))) return;
+            report('7 确认导入');
+            // 缩略图基于已读出的 dataURL 缩放（纯内存），完成后发送；不二次读取 file
+            downscaleImageSrcToDataUrl(dataUrl, 256, 'image/jpeg', 0.8)
+                .catch(() => '')
+                .then((thumbnail) => {
+                    postToParent({
+                        type: 'IMPORT_PARAMS_PRESET',
+                        preset: {
+                            name: presetName,
+                            positivePrefix: parsed.positive || '',
+                            negativePrefix: parsed.negative || '',
+                            params: parsed.params || {},
+                        },
+                        thumbnail,
+                    });
+                    report('8 已发送导入保存');
+                });
         };
-        const p = parsed.params || {};
-        const cut = (s, n) => {
-            const t = String(s || '').trim();
-            return t ? (t.length > n ? t.slice(0, n) + '…' : t) : '（空）';
-        };
-        const lines = [
-            `来源：${parsed.generator}`,
-            `正面：${cut(parsed.positive, 160)}`,
-            `负面：${cut(parsed.negative, 160)}`,
-            `模型：${modelLabels[p.model] || p.model || '保留当前设置'}`,
-            `尺寸：${p.width && p.height ? `${p.width}x${p.height}` : '保留当前设置'}　步数：${p.steps ?? '保留当前'}　CFG：${p.scale ?? '保留当前'}`,
-            `采样器：${p.sampler || '保留当前'}　调度：${p.scheduler || '保留当前'}　种子：${p.seed ?? '随机'}`,
-        ];
-        if (parsed.warnings?.length) lines.push('', '注意：', ...parsed.warnings.map(w => `- ${w}`));
-        const presetName = `导入-${(file.name || '图片').replace(/\.[^.]+$/, '').slice(0, 24)}`.trim();
-        lines.push('', `将创建新预设「${presetName}」，上传图降采样后作为预设缩略图；确认导入即保存，名称可用「重命名」修改。`);
-        if (!confirm(lines.join('\n'))) return;
-        let thumbnail = '';
-        try {
-            // 从已读出的 dataURL 缩放，避免再次读取 file（相册文件二次读取有崩溃风险）
-            thumbnail = await downscaleImageSrcToDataUrl(dataUrl, 256, 'image/jpeg', 0.8);
-        } catch {}
-        postToParent({
-            type: 'IMPORT_PARAMS_PRESET',
-            preset: {
-                name: presetName,
-                positivePrefix: parsed.positive || '',
-                negativePrefix: parsed.negative || '',
-                params: parsed.params || {},
-            },
-            thumbnail,
-        });
-        report('7 已发送导入保存');
-        };
-        reader.onerror = () => report('2.5 读图失败');
-        // change 回调内同步启动读取（vibe/缩略图同款时序）
+        // change 回调内同步启动读取，随后同步清空 input（缩略图上传同款顺序，TT 已验证稳定）
         reader.readAsDataURL(file);
+        input.value = '';
     });
 
     // ═══════════════════════════════════════════════════════════════════════
