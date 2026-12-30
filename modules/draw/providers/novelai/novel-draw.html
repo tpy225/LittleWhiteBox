@@ -6394,12 +6394,12 @@ document.addEventListener('DOMContentLoaded', () => {
             try { (window.parent.toastr || window.parent.parent.toastr)?.info?.(text, '小白X'); } catch {}
         };
         const file = e.target.files?.[0];
-        e.target.value = '';
         if (!file) return;
         report('读取中', `${String(file.name || '')} ${Math.round((file.size / 1048576) * 10) / 10}MB`);
         const reader = new FileReader();
         reader.onerror = () => alert('读图失败，请重试。');
         reader.onload = () => {
+            report('读取完成', `${Math.round(String(reader.result || '').length / 1024)}KB`);
             const dataUrl = String(reader.result || '');
             let parsed = null;
             try {
@@ -6456,7 +6456,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     report('已发送导入保存');
                 });
         };
+        // 时序关键：相册 File 是 security-scoped——先清 input.value 会让引用失效，
+        // readAsDataURL 时原生崩；必须在启动读取之后才清（缩略图 handler 同款顺序）
         reader.readAsDataURL(file);
+        e.target.value = '';
     });
 
     // ═══════════════════════════════════════════════════════════════════════
