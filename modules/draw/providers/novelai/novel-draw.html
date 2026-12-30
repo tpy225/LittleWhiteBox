@@ -6381,93 +6381,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 从图片导入：解析 AI 原图内嵌的生成参数（NovelAI / SD WebUI），确认后一键创建新参数预设
     $('nd_params_img_import')?.addEventListener('change', (e) => {
-        // 诊断插桩：localStorage 断点跨闪退存活——重启后第一步弹窗报出真实崩点
-    // （toastr 在瞬时闪退下可能来不及渲染，显示位置≠真实崩点，八版教训）
-    const report = (tag, extra) => {
-        try { localStorage.setItem('lwb_pngx_last', tag); } catch {}
-        const text = `[图片导入诊断] ${tag}${extra ? ' ' + extra : ''}`;
-        console.log('[NovelDraw]', text);
-        try { (window.parent.toastr || window.parent.parent.toastr)?.info?.(text, '小白X'); } catch {}
-    };
-    try {
-        const _pngxLast = localStorage.getItem('lwb_pngx_last');
-        if (_pngxLast) {
-            localStorage.removeItem('lwb_pngx_last');
-            setTimeout(() => alert(`[图片导入诊断] 上次导入中断于: ${_pngxLast}\n若刚闪退过，这就是真实崩点，请回报该数字。`), 800);
-        }
-    } catch {}
-    const file = e.target.files?.[0];
+        // v10 二分诊断版：与缩略图上传逐行同构的最小形，alert 断点同步阻塞——
+        // 崩前最后一个弹窗即精确崩点（alert 不受渲染时序影响）
+        const file = e.target.files?.[0];
         if (!file) return;
-        report('1 进入回调');
-        const fileName = String(file.name || '');
-        report('2 即将读取', `${fileName} ${Math.round((file.size / 1048576) * 10) / 10}MB ${file.type || '(无type)'}`);
-        // readAsDataURL 是唯一实证安全的整文件读取（缩略图同款）；字节解码走手写 JS，
-        // 绝不触碰 atob / arrayBuffer / fetch(blob:)（TT iOS 相册文件这些原语全崩）
+        try { localStorage.setItem('lwb_pngx_last', 'A 进入回调'); } catch {}
+        alert(`A 进入回调 ${file.name} ${(file.size / 1048576).toFixed(1)}MB`); // 断点1
         const reader = new FileReader();
-        reader.onerror = () => report('2.5 读图失败');
+        reader.onerror = () => alert('读图失败（onerror 触发）');
         reader.onload = () => {
-            const dataUrl = String(reader.result || '');
-            report('3 读取完成', `base64 ${(Math.round(dataUrl.length / 1024 / 10) / 10).toFixed(1)}万字符`);
-            let parsed = null;
-            try {
-                parsed = pngxParseFromDataUrl(dataUrl); // 手写 base64 解码 + 解析，纯同步
-            } catch (err) {
-                report('5 解析异常', String(err?.message || err));
-                alert('读取图片参数失败：' + (err?.message || err));
-                return;
-            }
-            report('3.5 解码解析完成');
-            report('6 解析完成', parsed ? parsed.generator : '未识别参数');
-            if (!parsed) {
-                alert('未在这张图片里找到可导入的生成参数（可能是非 AI 原图，或经平台压缩后元数据已丢失）。');
-                return;
-            }
-            const modelLabels = {
-                'nai-diffusion-5-full': 'NAI V5 Full',
-                'nai-diffusion-5-full-medium': 'NAI V5 Full Medium',
-                'nai-diffusion-5-curated': 'NAI V5 Curated',
-                'nai-diffusion-4-5-full': 'NAI V4.5 Full',
-                'nai-diffusion-4-5-curated': 'NAI V4.5 Curated',
-                'nai-diffusion-4-full': 'NAI V4 Full',
-                'nai-diffusion-3': 'NAI V3',
-                'nai-diffusion-furry-3': 'Furry V3',
-            };
-            const p = parsed.params || {};
-            const cut = (s, n) => {
-                const t = String(s || '').trim();
-                return t ? (t.length > n ? t.slice(0, n) + '…' : t) : '（空）';
-            };
-            const lines = [
-                `来源：${parsed.generator}`,
-                `正面：${cut(parsed.positive, 160)}`,
-                `负面：${cut(parsed.negative, 160)}`,
-                `模型：${modelLabels[p.model] || p.model || '保留当前设置'}`,
-                `尺寸：${p.width && p.height ? `${p.width}x${p.height}` : '保留当前设置'}　步数：${p.steps ?? '保留当前'}　CFG：${p.scale ?? '保留当前'}`,
-                `采样器：${p.sampler || '保留当前'}　调度：${p.scheduler || '保留当前'}　种子：${p.seed ?? '随机'}`,
-            ];
-            if (parsed.warnings?.length) lines.push('', '注意：', ...parsed.warnings.map(w => `- ${w}`));
-            const presetName = `导入-${fileName.replace(/\.[^.]+$/, '').slice(0, 24)}`.trim();
-            lines.push('', `将创建新预设「${presetName}」，上传图降采样后作为预设缩略图；确认导入即保存，名称可用「重命名」修改。`);
-            if (!confirm(lines.join('\n'))) return;
-            report('7 确认导入');
-            // 缩略图基于 readAsDataURL 的 dataURL 绘制（img/canvas，安全路径），完成后发送
-            downscaleImageSrcToDataUrl(dataUrl, 256, 'image/jpeg', 0.8)
-                .catch(() => '')
-                .then((thumbnail) => {
-                    postToParent({
-                        type: 'IMPORT_PARAMS_PRESET',
-                        preset: {
-                            name: presetName,
-                            positivePrefix: parsed.positive || '',
-                            negativePrefix: parsed.negative || '',
-                            params: parsed.params || {},
-                        },
-                        thumbnail,
-                    });
-                    report('8 已发送导入保存');
-                });
+            try { localStorage.setItem('lwb_pngx_last', 'C 读取完成'); } catch {}
+            alert(`C 读取完成 ${Math.round(String(reader.result || '').length / 1024)}KB`); // 断点3
+            alert('读取链路没问题！请把此结果回报开发者，下一版恢复解析/确认/保存逻辑。');
         };
-        // change 回调内同步启动读取（缩略图同款时序），随后同步清空 input
+        try { localStorage.setItem('lwb_pngx_last', 'B 即将 readAsDataURL'); } catch {}
+        alert('B 即将 readAsDataURL'); // 断点2
         reader.readAsDataURL(file);
         e.target.value = '';
     });
