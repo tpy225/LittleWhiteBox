@@ -1420,7 +1420,8 @@ button.nd-vibe-badge:disabled { cursor: default; }
                         <button id="nd_params_cloud" class="btn btn-icon" title="云端预设" style="color:#d4a574;"><i class="fa-solid fa-cloud-arrow-down"></i></button>
                         <button id="nd_params_export" class="btn btn-icon" title="导出所有预设（智绘姬互通，含模型参数与 Vibe）"><i class="fa-solid fa-share-from-square"></i></button>
                         <label class="btn btn-icon" title="导入预设文件（自动恢复模型参数与 Vibe）" style="cursor:pointer;"><i class="fa-solid fa-file-import"></i><input type="file" id="nd_params_import" accept=".json" style="display:none;"></label>
-                        <label class="btn btn-icon" title="从图片导入参数（读取 AI 原图内嵌的生成参数，一键创建新预设）" style="cursor:pointer;"><i class="fa-solid fa-wand-magic-sparkles"></i><input type="file" id="nd_params_img_import" accept="image/*" style="display:none;"></label>
+                        <button type="button" class="btn btn-icon" id="nd_params_img_import_btn" title="从图片导入参数（读取 AI 原图内嵌的生成参数，一键创建新预设）"><i class="fa-solid fa-wand-magic-sparkles"></i></button>
+                        <input type="file" id="nd_params_img_import" accept="image/*" hidden>
                         <button id="nd_params_del" class="btn btn-danger btn-icon" title="删除"><i class="fa-solid fa-trash"></i></button>
                     </div>
                     <div id="nd_params_status" class="status-text inline-status"></div>
@@ -6380,24 +6381,82 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // 从图片导入：解析 AI 原图内嵌的生成参数（NovelAI / SD WebUI），确认后一键创建新参数预设
+    // 从图片导入：解析 AI 原图内嵌的生成参数（NovelAI / SD WebUI），确认后一键创建新参数预设
+    // ═══ 十版复盘定论 ═══ 崩溃原凶是「<label> 包裹的 file input + iOS 相册 PHPicker」
+    // 组合——PHPicker 返回文件时原生崩溃，change 派发前 JS 完全没机会执行，改任何
+    // 读取/解码 JS 均无效（v1-v9 全无效，v10 alert 未弹即崩）。实证安全模式 =
+    // hidden 直挂 input + JS click() 触发（缩略图/Vibe 同款，相册选择从未崩过）。
+    $('nd_params_img_import_btn')?.addEventListener('click', () => $('nd_params_img_import')?.click());
     $('nd_params_img_import')?.addEventListener('change', (e) => {
-        // v10 二分诊断版：与缩略图上传逐行同构的最小形，alert 断点同步阻塞——
-        // 崩前最后一个弹窗即精确崩点（alert 不受渲染时序影响）
-        const file = e.target.files?.[0];
-        if (!file) return;
-        try { localStorage.setItem('lwb_pngx_last', 'A 进入回调'); } catch {}
-        alert(`A 进入回调 ${file.name} ${(file.size / 1048576).toFixed(1)}MB`); // 断点1
-        const reader = new FileReader();
-        reader.onerror = () => alert('读图失败（onerror 触发）');
-        reader.onload = () => {
-            try { localStorage.setItem('lwb_pngx_last', 'C 读取完成'); } catch {}
-            alert(`C 读取完成 ${Math.round(String(reader.result || '').length / 1024)}KB`); // 断点3
-            alert('读取链路没问题！请把此结果回报开发者，下一版恢复解析/确认/保存逻辑。');
+        const report = (tag, extra) => {
+            const text = `[图片导入] ${tag}${extra ? ' ' + extra : ''}`;
+            console.log('[NovelDraw]', text);
+            try { (window.parent.toastr || window.parent.parent.toastr)?.info?.(text, '小白X'); } catch {}
         };
-        try { localStorage.setItem('lwb_pngx_last', 'B 即将 readAsDataURL'); } catch {}
-        alert('B 即将 readAsDataURL'); // 断点2
-        reader.readAsDataURL(file);
+        const file = e.target.files?.[0];
         e.target.value = '';
+        if (!file) return;
+        report('读取中', `${String(file.name || '')} ${Math.round((file.size / 1048576) * 10) / 10}MB`);
+        const reader = new FileReader();
+        reader.onerror = () => alert('读图失败，请重试。');
+        reader.onload = () => {
+            const dataUrl = String(reader.result || '');
+            let parsed = null;
+            try {
+                parsed = pngxParseFromDataUrl(dataUrl); // 只解码头部 256KB，绝不物化整图字节
+            } catch (err) {
+                console.error('[NovelDraw] 图片参数解析异常:', err);
+                alert('读取图片参数失败：' + (err?.message || err));
+                return;
+            }
+            if (!parsed) {
+                alert('未在这张图片里找到可导入的生成参数（可能是非 AI 原图，或经平台压缩后元数据已丢失）。');
+                return;
+            }
+            const modelLabels = {
+                'nai-diffusion-5-full': 'NAI V5 Full',
+                'nai-diffusion-5-full-medium': 'NAI V5 Full Medium',
+                'nai-diffusion-5-curated': 'NAI V5 Curated',
+                'nai-diffusion-4-5-full': 'NAI V4.5 Full',
+                'nai-diffusion-4-5-curated': 'NAI V4.5 Curated',
+                'nai-diffusion-4-full': 'NAI V4 Full',
+                'nai-diffusion-3': 'NAI V3',
+                'nai-diffusion-furry-3': 'Furry V3',
+            };
+            const p = parsed.params || {};
+            const cut = (s, n) => {
+                const t = String(s || '').trim();
+                return t ? (t.length > n ? t.slice(0, n) + '…' : t) : '（空）';
+            };
+            const lines = [
+                `来源：${parsed.generator}`,
+                `正面：${cut(parsed.positive, 160)}`,
+                `负面：${cut(parsed.negative, 160)}`,
+                `模型：${modelLabels[p.model] || p.model || '保留当前设置'}`,
+                `尺寸：${p.width && p.height ? `${p.width}x${p.height}` : '保留当前设置'}　步数：${p.steps ?? '保留当前'}　CFG：${p.scale ?? '保留当前'}`,
+                `采样器：${p.sampler || '保留当前'}　调度：${p.scheduler || '保留当前'}　种子：${p.seed ?? '随机'}`,
+            ];
+            if (parsed.warnings?.length) lines.push('', '注意：', ...parsed.warnings.map(w => `- ${w}`));
+            const presetName = `导入-${String(file.name || '图片').replace(/\.[^.]+$/, '').slice(0, 24)}`.trim();
+            lines.push('', `将创建新预设「${presetName}」，上传图降采样后作为预设缩略图；确认导入即保存，名称可用「重命名」修改。`);
+            if (!confirm(lines.join('\n'))) return;
+            downscaleImageSrcToDataUrl(dataUrl, 256, 'image/jpeg', 0.8)
+                .catch(() => '')
+                .then((thumbnail) => {
+                    postToParent({
+                        type: 'IMPORT_PARAMS_PRESET',
+                        preset: {
+                            name: presetName,
+                            positivePrefix: parsed.positive || '',
+                            negativePrefix: parsed.negative || '',
+                            params: parsed.params || {},
+                        },
+                        thumbnail,
+                    });
+                    report('已发送导入保存');
+                });
+        };
+        reader.readAsDataURL(file);
     });
 
     // ═══════════════════════════════════════════════════════════════════════
