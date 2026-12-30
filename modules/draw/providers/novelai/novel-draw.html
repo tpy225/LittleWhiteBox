@@ -6269,8 +6269,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (scale != null) params.scale = scale;
         if (pngxNumber(comment.width) > 0) params.width = Math.round(pngxNumber(comment.width));
         if (pngxNumber(comment.height) > 0) params.height = Math.round(pngxNumber(comment.height));
-        const seed = pngxNumber(comment.seed);
-        if (seed != null && seed >= 0) params.seed = Math.round(seed);
+        // 种子不导入：预设里缺省为 -1（随机）
         const sampler = pngxText(comment.sampler);
         if (sampler && PNGX_SAMPLER_IDS.has(sampler)) params.sampler = sampler;
         else if (sampler) warnings.push(`采样器「${sampler}」不在支持列表，已保留当前设置`);
@@ -6315,7 +6314,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (steps) params.steps = Math.round(Math.max(1, Math.min(50, steps)));
         const cfg = pngxNumber(pairs['CFG scale']);
         if (cfg != null) params.scale = cfg;
-        if (pairs.Seed != null && pngxNumber(pairs.Seed) != null) params.seed = Math.round(pngxNumber(pairs.Seed));
+        // 种子不导入：预设里缺省为 -1（随机）
         const size = String(pairs.Size || '').match(/(\d+)\s*x\s*(\d+)/i);
         if (size) {
             params.width = Number(size[1]);
@@ -6483,7 +6482,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     `负面：${cut(parsed.negative, 160)}`,
                     `模型：${modelLabels[p.model] || p.model || '保留当前设置'}`,
                     `尺寸：${p.width && p.height ? `${p.width}x${p.height}` : '保留当前设置'}　步数：${p.steps ?? '保留当前'}　CFG：${p.scale ?? '保留当前'}`,
-                    `采样器：${p.sampler || '保留当前'}　调度：${p.scheduler || '保留当前'}　种子：${p.seed ?? '随机'}`,
+                    `采样器：${p.sampler || '保留当前'}　调度：${p.scheduler || '保留当前'}　种子：随机（不导入）`,
                 ];
                 if (parsed.warnings?.length) lines.push('', '注意：', ...parsed.warnings.map(w => `- ${w}`));
                 const presetName = `导入-${String(file.name || '图片').replace(/\.[^.]+$/, '').slice(0, 24)}`.trim();
