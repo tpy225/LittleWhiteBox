@@ -6119,10 +6119,11 @@ document.addEventListener('DOMContentLoaded', () => {
     // 先 await / 清空 input 再读会在 TT 的 iOS 相册路径原生崩溃；文件 App 路径不受影响。
     // 读取完成后所有操作都基于 dataURL，不再二次触碰 file 对象
     // ═══ 图片导入：PNG 内嵌参数解析（内联版，pngx 前缀防撞名）═══
-    // TT iOS 相册文件崩溃规律（七版实证）：任何把原始字节读进 JS 堆的 API 都原生崩
-    // （slice/arrayBuffer/readAsArrayBuffer/fetch(blob:)），atob 解码大 base64 同样崩；
-    // 唯一安全形态是 readAsDataURL 产出的 base64 ASCII 字符串（缩略图同款，已实证）。
-    // 因此字节解码用手写 JS 循环，全程不触碰 WebKit 的字节读取/解码原语。
+    // TT iOS 相册文件七版实证规律：只要把「整图字节」物化进内存就原生闪退
+    // （atob / arrayBuffer / fetch(blob:) / 手写全量解码全中），与 API 无关；
+    // readAsDataURL 产出的大 base64 字符串安全（缩略图同款）。因此整图读成
+    // base64 后只手写解码头部 ~350K 字符（≈256KB 字节）——元数据块（tEXt/iTXt）
+    // 总在 IDAT 之前，头部足够，绝不物化整图字节。
     function pngxDecodeLatin1(bytes) {
         let out = '';
         const CHUNK = 0x8000;
@@ -6367,22 +6368,35 @@ document.addEventListener('DOMContentLoaded', () => {
         return out.subarray(0, o);
     }
 
-    // dataURL → 手写解码 → 文本块 → 解析（纯同步，全程零 WebKit 字节原语）
+    // dataURL → 只解码头部 → 文本块 → 解析（纯同步；绝不物化整图字节）
     function pngxParseFromDataUrl(dataUrl) {
-        const bytes = pngxBase64ToBytes(dataUrl);
+        const raw = String(dataUrl || '');
+        const comma = raw.indexOf(',');
+        const base64 = raw.startsWith('data:') && comma >= 0 ? raw.slice(comma + 1) : raw;
+        // 35 万 base64 字符 ≈ 262KB 字节；尾部截断的半组由解码器按可得位输出，无害
+        const bytes = pngxBase64ToBytes(base64.slice(0, 350000));
         if (bytes.length < 16) return null;
         return pngxParseFromBuffer(bytes.buffer);
     }
 
     // 从图片导入：解析 AI 原图内嵌的生成参数（NovelAI / SD WebUI），确认后一键创建新参数预设
     $('nd_params_img_import')?.addEventListener('change', (e) => {
-        // 诊断插桩：崩前最后一条数字即崩溃点，经宿主页 toastr 可见
-        const report = (tag, extra) => {
-            const text = `[图片导入诊断] ${tag}${extra ? ' ' + extra : ''}`;
-            console.log('[NovelDraw]', text);
-            try { (window.parent.toastr || window.parent.parent.toastr)?.info?.(text, '小白X'); } catch {}
-        };
-        const file = e.target.files?.[0];
+        // 诊断插桩：localStorage 断点跨闪退存活——重启后第一步弹窗报出真实崩点
+    // （toastr 在瞬时闪退下可能来不及渲染，显示位置≠真实崩点，八版教训）
+    const report = (tag, extra) => {
+        try { localStorage.setItem('lwb_pngx_last', tag); } catch {}
+        const text = `[图片导入诊断] ${tag}${extra ? ' ' + extra : ''}`;
+        console.log('[NovelDraw]', text);
+        try { (window.parent.toastr || window.parent.parent.toastr)?.info?.(text, '小白X'); } catch {}
+    };
+    try {
+        const _pngxLast = localStorage.getItem('lwb_pngx_last');
+        if (_pngxLast) {
+            localStorage.removeItem('lwb_pngx_last');
+            setTimeout(() => alert(`[图片导入诊断] 上次导入中断于: ${_pngxLast}\n若刚闪退过，这就是真实崩点，请回报该数字。`), 800);
+        }
+    } catch {}
+    const file = e.target.files?.[0];
         if (!file) return;
         report('1 进入回调');
         const fileName = String(file.name || '');
