@@ -6119,9 +6119,9 @@ document.addEventListener('DOMContentLoaded', () => {
     // 先 await / 清空 input 再读会在 TT 的 iOS 相册路径原生崩溃；文件 App 路径不受影响。
     // 读取完成后所有操作都基于 dataURL，不再二次触碰 file 对象
     // ═══ 图片导入：PNG 内嵌参数解析（内联版，pngx 前缀防撞名）═══
-    // 曾以 shared/png-params-import*.js 动态 import 实现，TT iOS 相册路径在
-    // 「onload 回调 → await import」的微任务边界原生崩溃（诊断止步于 3 读取完成）；
-    // 改为内联纯同步实现：onload 内不出现任何 await / file / input 触碰。
+    // TT iOS 相册路径实证结论：readAsArrayBuffer（含 slice/arrayBuffer）与 atob 大 base64
+    // 解码都会原生崩溃整个 app；已验证安全的原语只有 createObjectURL（vibe 同款）与
+    // fetch 原生解码。读取走 fetch(blob:)，不得改回 FileReader.arrayBuffer / atob。
     function pngxDecodeLatin1(bytes) {
         let out = '';
         const CHUNK = 0x8000;
@@ -6329,14 +6329,9 @@ document.addEventListener('DOMContentLoaded', () => {
         return { positive, negative, params, warnings, generator: 'SD WebUI' };
     }
 
-    // base64 dataURL → 字节 → 解析（纯同步）
-    function pngxParseFromDataUrl(dataUrl) {
-        const raw = String(dataUrl || '');
-        const base64 = raw.includes(',') ? raw.slice(raw.indexOf(',') + 1) : raw;
-        const binary = atob(base64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-        const entries = pngxTextChunks(bytes.buffer);
+    // ArrayBuffer → 文本块 → 解析（纯同步；不经过 atob，大 base64 解码在 TT iOS 原生崩溃）
+    function pngxParseFromBuffer(arrayBuffer) {
+        const entries = pngxTextChunks(arrayBuffer);
         if (!entries.length) return null;
         const nai = pngxParseNovelAi(entries);
         if (nai) return nai;
@@ -6352,30 +6347,32 @@ document.addEventListener('DOMContentLoaded', () => {
             console.log('[NovelDraw]', text);
             try { (window.parent.toastr || window.parent.parent.toastr)?.info?.(text, '小白X'); } catch {}
         };
-        const input = e.target;
-        const file = input.files?.[0];
+        const file = e.target.files?.[0];
         if (!file) return;
-        // 同步栈内取出 File 元信息；此后不再触碰 file / input
-        const fileName = String(file.name || '');
-        const fileSizeMb = Math.round((file.size / 1048576) * 10) / 10;
         report('1 进入回调');
-        report('2 即将读取', `${fileName} ${fileSizeMb}MB ${file.type || '(无type)'}`);
-        const reader = new FileReader();
-        reader.onerror = () => report('2.5 读图失败');
-        reader.onload = () => {
-            report('3 读取完成', `dataURL ${Math.round(String(reader.result || '').length / 1024)}KB`);
-            const dataUrl = String(reader.result || '');
+        const fileName = String(file.name || '');
+        // 读取只用在 TT iOS 实证安全的原语：createObjectURL（vibe 同款）+ fetch 原生解码
+        const objUrl = URL.createObjectURL(file);
+        report('2 即将读取', `${fileName} ${Math.round((file.size / 1048576) * 10) / 10}MB ${file.type || '(无type)'}`);
+        e.target.value = '';
+        (async () => {
+            const res = await fetch(objUrl);
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const buf = await res.arrayBuffer();
+            report('3 读取完成', `${(buf.byteLength / 1048576).toFixed(1)}MB`);
             let parsed = null;
             try {
-                parsed = pngxParseFromDataUrl(dataUrl); // 纯同步，无 await
+                parsed = pngxParseFromBuffer(buf); // 纯同步
             } catch (err) {
                 report('5 解析异常', String(err?.message || err));
                 alert('读取图片参数失败：' + (err?.message || err));
+                URL.revokeObjectURL(objUrl);
                 return;
             }
             report('6 解析完成', parsed ? parsed.generator : '未识别参数');
             if (!parsed) {
                 alert('未在这张图片里找到可导入的生成参数（可能是非 AI 原图，或经平台压缩后元数据已丢失）。');
+                URL.revokeObjectURL(objUrl);
                 return;
             }
             const modelLabels = {
@@ -6404,10 +6401,13 @@ document.addEventListener('DOMContentLoaded', () => {
             if (parsed.warnings?.length) lines.push('', '注意：', ...parsed.warnings.map(w => `- ${w}`));
             const presetName = `导入-${fileName.replace(/\.[^.]+$/, '').slice(0, 24)}`.trim();
             lines.push('', `将创建新预设「${presetName}」，上传图降采样后作为预设缩略图；确认导入即保存，名称可用「重命名」修改。`);
-            if (!confirm(lines.join('\n'))) return;
+            if (!confirm(lines.join('\n'))) {
+                URL.revokeObjectURL(objUrl);
+                return;
+            }
             report('7 确认导入');
-            // 缩略图基于已读出的 dataURL 缩放（纯内存），完成后发送；不二次读取 file
-            downscaleImageSrcToDataUrl(dataUrl, 256, 'image/jpeg', 0.8)
+            // 缩略图基于 blob URL 绘制（img/canvas，vibe 同款安全路径），完成后发送
+            downscaleImageSrcToDataUrl(objUrl, 256, 'image/jpeg', 0.8)
                 .catch(() => '')
                 .then((thumbnail) => {
                     postToParent({
@@ -6420,12 +6420,14 @@ document.addEventListener('DOMContentLoaded', () => {
                         },
                         thumbnail,
                     });
+                    URL.revokeObjectURL(objUrl);
                     report('8 已发送导入保存');
                 });
-        };
-        // change 回调内同步启动读取，随后同步清空 input（缩略图上传同款顺序，TT 已验证稳定）
-        reader.readAsDataURL(file);
-        input.value = '';
+        })().catch((err) => {
+            URL.revokeObjectURL(objUrl);
+            report('3.5 读取异常', String(err?.message || err));
+            alert('读取图片失败：' + (err?.message || err));
+        });
     });
 
     // ═══════════════════════════════════════════════════════════════════════
