@@ -1420,6 +1420,7 @@ button.nd-vibe-badge:disabled { cursor: default; }
                         <button id="nd_params_cloud" class="btn btn-icon" title="云端预设" style="color:#d4a574;"><i class="fa-solid fa-cloud-arrow-down"></i></button>
                         <button id="nd_params_export" class="btn btn-icon" title="导出所有预设（智绘姬互通，含模型参数与 Vibe）"><i class="fa-solid fa-share-from-square"></i></button>
                         <label class="btn btn-icon" title="导入预设文件（自动恢复模型参数与 Vibe）" style="cursor:pointer;"><i class="fa-solid fa-file-import"></i><input type="file" id="nd_params_import" accept=".json" style="display:none;"></label>
+                        <label class="btn btn-icon" title="从图片导入参数（读取 AI 原图内嵌的生成参数，一键创建新预设）" style="cursor:pointer;"><i class="fa-solid fa-wand-magic-sparkles"></i><input type="file" id="nd_params_img_import" accept="image/png" style="display:none;"></label>
                         <button id="nd_params_del" class="btn btn-danger btn-icon" title="删除"><i class="fa-solid fa-trash"></i></button>
                     </div>
                     <div id="nd_params_status" class="status-text inline-status"></div>
@@ -6101,6 +6102,67 @@ document.addEventListener('DOMContentLoaded', () => {
             alert('读取文件失败，可能不是合法的 JSON: ' + err.message);
         }
         e.target.value = ''; // 清空选择，允许重复选同一个文件
+    });
+
+    // 从图片导入：解析 AI 原图内嵌的生成参数（NovelAI / SD WebUI），确认后一键创建新参数预设
+    $('nd_params_img_import')?.addEventListener('change', async (e) => {
+        const file = e.target.files?.[0];
+        e.target.value = '';
+        if (!file) return;
+        let parsed = null;
+        try {
+            const { parseImageGenParamsFromBuffer } = await import('../../shared/png-params-import.js');
+            parsed = await parseImageGenParamsFromBuffer(await file.arrayBuffer());
+        } catch (err) {
+            console.error('[NovelDraw] 从图片导入参数失败:', err);
+            alert('读取图片参数失败：' + (err?.message || err));
+            return;
+        }
+        if (!parsed) {
+            alert('未在这张图片里找到可导入的生成参数（可能是非 AI 原图，或经平台压缩后元数据已丢失）。');
+            return;
+        }
+        const modelLabels = {
+            'nai-diffusion-5-full': 'NAI V5 Full',
+            'nai-diffusion-5-full-medium': 'NAI V5 Full Medium',
+            'nai-diffusion-5-curated': 'NAI V5 Curated',
+            'nai-diffusion-4-5-full': 'NAI V4.5 Full',
+            'nai-diffusion-4-5-curated': 'NAI V4.5 Curated',
+            'nai-diffusion-4-full': 'NAI V4 Full',
+            'nai-diffusion-3': 'NAI V3',
+            'nai-diffusion-furry-3': 'Furry V3',
+        };
+        const p = parsed.params || {};
+        const cut = (s, n) => {
+            const t = String(s || '').trim();
+            return t ? (t.length > n ? t.slice(0, n) + '…' : t) : '（空）';
+        };
+        const lines = [
+            `来源：${parsed.generator}`,
+            `正面：${cut(parsed.positive, 160)}`,
+            `负面：${cut(parsed.negative, 160)}`,
+            `模型：${modelLabels[p.model] || p.model || '保留当前设置'}`,
+            `尺寸：${p.width && p.height ? `${p.width}x${p.height}` : '保留当前设置'}　步数：${p.steps ?? '保留当前'}　CFG：${p.scale ?? '保留当前'}`,
+            `采样器：${p.sampler || '保留当前'}　调度：${p.scheduler || '保留当前'}　种子：${p.seed ?? '随机'}`,
+        ];
+        if (parsed.warnings?.length) lines.push('', '注意：', ...parsed.warnings.map(w => `- ${w}`));
+        const presetName = `导入-${(file.name || '图片').replace(/\.[^.]+$/, '').slice(0, 24)}`.trim();
+        lines.push('', `将创建新预设「${presetName}」，上传图降采样后作为预设缩略图；确认导入即保存，名称可用「重命名」修改。`);
+        if (!confirm(lines.join('\n'))) return;
+        let thumbnail = '';
+        try {
+            thumbnail = await downscaleFileToDataUrl(file, 256, 'image/jpeg', 0.8);
+        } catch {}
+        postToParent({
+            type: 'IMPORT_PARAMS_PRESET',
+            preset: {
+                name: presetName,
+                positivePrefix: parsed.positive || '',
+                negativePrefix: parsed.negative || '',
+                params: parsed.params || {},
+            },
+            thumbnail,
+        });
     });
 
     // ═══════════════════════════════════════════════════════════════════════

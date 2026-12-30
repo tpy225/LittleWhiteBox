@@ -4543,6 +4543,33 @@ async function handleFrameMessage(event) {
             break;
         }
 
+        // 从 AI 原图导入：页面已解析参数并生成缩略图，这里规范化入库并选中
+        case 'IMPORT_PARAMS_PRESET': {
+            const incoming = data.preset && typeof data.preset === 'object' && !Array.isArray(data.preset) ? data.preset : null;
+            if (!incoming) {
+                postStatus('error', '导入数据无效', 'params');
+                break;
+            }
+            const id = generateSlotId();
+            const ok = await updateSettingsPersistent((settings) => {
+                const preset = normalizeParamsPreset({
+                    ...incoming,
+                    id,
+                    thumbnail: String(incoming.thumbnail || data.thumbnail || ''),
+                }, settings.paramsPresets.length);
+                settings.paramsPresets.push(preset);
+                settings.selectedParamsPresetId = preset.id;
+            }, '已导入', { target: 'params' });
+            if (ok) {
+                sendInitData();
+                try {
+                    const { refreshPresetSelect } = await import('./floating-panel.js');
+                    refreshPresetSelect?.();
+                } catch {}
+            }
+            break;
+        }
+
         case 'DEL_PARAMS_PRESET': {
             const s = getSettings();
             if (s.paramsPresets.length <= 1) {
