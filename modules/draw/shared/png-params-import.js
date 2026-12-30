@@ -246,19 +246,25 @@ export function parseImageGenParamsFromBuffer(arrayBuffer) {
     return parseImageGenParams(readPngTextChunks(arrayBuffer));
 }
 
-// 从 File/Blob 安全读取：走 FileReader（缩略图上传同路径已在 TT 验证稳定），
-// 不用 File.slice / Blob.arrayBuffer（iOS WKWebView 对相册文件调用会原生崩溃）
+// 从 File/Blob 安全读取：必须走 readAsDataURL——iOS WKWebView 里相册来源的 File
+// 调 readAsArrayBuffer 会原生崩溃（文件 App 沙盒路径不受影响），readAsDataURL
+// 是缩略图上传的既有稳定路径；拿到 base64 后再解码为字节解析。
 export function parseImageGenParamsFromFile(file) {
     return new Promise((resolve) => {
         const reader = new FileReader();
         reader.onload = () => {
             try {
-                resolve(parseImageGenParamsFromBuffer(reader.result));
+                const result = String(reader.result || '');
+                const base64 = result.includes(',') ? result.slice(result.indexOf(',') + 1) : result;
+                const binary = atob(base64);
+                const bytes = new Uint8Array(binary.length);
+                for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+                resolve(parseImageGenParamsFromBuffer(bytes.buffer));
             } catch {
                 resolve(null);
             }
         };
         reader.onerror = () => resolve(null);
-        reader.readAsArrayBuffer(file);
+        reader.readAsDataURL(file);
     });
 }

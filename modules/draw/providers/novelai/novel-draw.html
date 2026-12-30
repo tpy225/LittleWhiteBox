@@ -6112,7 +6112,7 @@ document.addEventListener('DOMContentLoaded', () => {
         let parsed = null;
         try {
             const { parseImageGenParamsFromFile } = await import('../../shared/png-params-import.js');
-            // FileReader 读图（缩略图上传同路径，TT 已验证稳定）；不用 slice/arrayBuffer 原生方法
+            // readAsDataURL 读图（iOS 相册文件 readAsArrayBuffer 会原生崩溃，缩略图同路径稳定）
             parsed = await parseImageGenParamsFromFile(file);
         } catch (err) {
             console.error('[NovelDraw] 从图片导入参数失败:', err);
