@@ -6381,80 +6381,135 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // 从图片导入：解析 AI 原图内嵌的生成参数（NovelAI / SD WebUI），确认后一键创建新参数预设
-    // 从图片导入：解析 AI 原图内嵌的生成参数（NovelAI / SD WebUI），确认后一键创建新参数预设
-    // ═══ 十版复盘定论 ═══ 崩溃原凶是「<label> 包裹的 file input + iOS 相册 PHPicker」
-    // 组合——PHPicker 返回文件时原生崩溃，change 派发前 JS 完全没机会执行，改任何
-    // 读取/解码 JS 均无效（v1-v9 全无效，v10 alert 未弹即崩）。实证安全模式 =
-    // hidden 直挂 input + JS click() 触发（缩略图/Vibe 同款，相册选择从未崩过）。
+    // ═══ 相册路径要点 ═══
+    // 1) hidden 直挂 input + JS click() 触发（缩略图/Vibe 同款），不要用 <label> 包 input。
+    // 2) change 里同步启动 readAsDataURL 再清 value（缩略图 handler 同款顺序）。
+    // 3) 全程不用原生 alert/confirm，也不从相册回调里调父窗口 toastr：PHPicker 收起动画
+    //    还没结束时弹原生对话框 / 跨窗口操作会在 TT iOS 原生闪退，改为页面内 DOM 浮层。
+    // 4) onload 后延后 350ms 再解析/弹浮层，等 PHPicker 收起完成。
+    function pngxShowDialog(lines, { okText = '确认导入', cancelText = '取消', onOk, onCancel } = {}) {
+        const old = $('nd_pngx_dialog_overlay');
+        if (old) old.remove();
+        const overlay = document.createElement('div');
+        overlay.id = 'nd_pngx_dialog_overlay';
+        overlay.className = 'nd-thumbpick-overlay visible';
+        overlay.style.zIndex = '2100';
+        const dialog = document.createElement('div');
+        dialog.className = 'nd-thumbpick-dialog';
+        dialog.setAttribute('role', 'dialog');
+        dialog.setAttribute('aria-modal', 'true');
+        const pre = document.createElement('div');
+        pre.style.cssText = 'flex:1;min-height:0;padding:14px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.7;color:var(--text-primary);';
+        pre.textContent = lines;
+        const actions = document.createElement('div');
+        actions.style.cssText = 'display:flex;gap:10px;justify-content:flex-end;padding:12px 14px;border-top:1px solid var(--border);';
+        const close = (cb) => { overlay.remove(); if (cb) cb(); };
+        if (cancelText) {
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'nd-thumbpick-toggle';
+            cancelBtn.textContent = cancelText;
+            cancelBtn.addEventListener('click', () => close(onCancel));
+            actions.appendChild(cancelBtn);
+        }
+        const okBtn = document.createElement('button');
+        okBtn.type = 'button';
+        okBtn.className = 'nd-thumbpick-toggle';
+        okBtn.textContent = okText;
+        okBtn.addEventListener('click', () => close(onOk));
+        actions.appendChild(okBtn);
+        dialog.appendChild(pre);
+        dialog.appendChild(actions);
+        overlay.appendChild(dialog);
+        overlay.addEventListener('click', (ev) => { if (ev.target === overlay) close(onCancel); });
+        (document.querySelector('.app-container') || document.body).appendChild(overlay);
+        return overlay;
+    }
+
+    function pngxNotify(text) {
+        return pngxShowDialog(text, { okText: '好', cancelText: '' });
+    }
+
     $('nd_params_img_import_btn')?.addEventListener('click', () => $('nd_params_img_import')?.click());
     $('nd_params_img_import')?.addEventListener('change', (e) => {
-        const report = (tag, extra) => {
-            const text = `[图片导入] ${tag}${extra ? ' ' + extra : ''}`;
-            console.log('[NovelDraw]', text);
-            try { (window.parent.toastr || window.parent.parent.toastr)?.info?.(text, '小白X'); } catch {}
-        };
         const file = e.target.files?.[0];
         if (!file) return;
-        report('读取中', `${String(file.name || '')} ${Math.round((file.size / 1048576) * 10) / 10}MB`);
+        const sizeText = `${String(file.name || '')} ${Math.round((file.size / 1048576) * 10) / 10}MB`;
+        console.log('[NovelDraw] 图片导入读取中:', sizeText);
+        updateStatus($('nd_params_status'), 'loading', `读取图片中… ${sizeText}`);
         const reader = new FileReader();
-        reader.onerror = () => alert('读图失败，请重试。');
+        reader.onerror = () => {
+            updateStatus($('nd_params_status'), 'error', '读图失败，请重试。');
+            setTimeout(() => pngxNotify('读图失败，请重试。'), 350);
+        };
         reader.onload = () => {
-            report('读取完成', `${Math.round(String(reader.result || '').length / 1024)}KB`);
             const dataUrl = String(reader.result || '');
-            let parsed = null;
-            try {
-                parsed = pngxParseFromDataUrl(dataUrl); // 只解码头部 256KB，绝不物化整图字节
-            } catch (err) {
-                console.error('[NovelDraw] 图片参数解析异常:', err);
-                alert('读取图片参数失败：' + (err?.message || err));
-                return;
-            }
-            if (!parsed) {
-                alert('未在这张图片里找到可导入的生成参数（可能是非 AI 原图，或经平台压缩后元数据已丢失）。');
-                return;
-            }
-            const modelLabels = {
-                'nai-diffusion-5-full': 'NAI V5 Full',
-                'nai-diffusion-5-full-medium': 'NAI V5 Full Medium',
-                'nai-diffusion-5-curated': 'NAI V5 Curated',
-                'nai-diffusion-4-5-full': 'NAI V4.5 Full',
-                'nai-diffusion-4-5-curated': 'NAI V4.5 Curated',
-                'nai-diffusion-4-full': 'NAI V4 Full',
-                'nai-diffusion-3': 'NAI V3',
-                'nai-diffusion-furry-3': 'Furry V3',
-            };
-            const p = parsed.params || {};
-            const cut = (s, n) => {
-                const t = String(s || '').trim();
-                return t ? (t.length > n ? t.slice(0, n) + '…' : t) : '（空）';
-            };
-            const lines = [
-                `来源：${parsed.generator}`,
-                `正面：${cut(parsed.positive, 160)}`,
-                `负面：${cut(parsed.negative, 160)}`,
-                `模型：${modelLabels[p.model] || p.model || '保留当前设置'}`,
-                `尺寸：${p.width && p.height ? `${p.width}x${p.height}` : '保留当前设置'}　步数：${p.steps ?? '保留当前'}　CFG：${p.scale ?? '保留当前'}`,
-                `采样器：${p.sampler || '保留当前'}　调度：${p.scheduler || '保留当前'}　种子：${p.seed ?? '随机'}`,
-            ];
-            if (parsed.warnings?.length) lines.push('', '注意：', ...parsed.warnings.map(w => `- ${w}`));
-            const presetName = `导入-${String(file.name || '图片').replace(/\.[^.]+$/, '').slice(0, 24)}`.trim();
-            lines.push('', `将创建新预设「${presetName}」，上传图降采样后作为预设缩略图；确认导入即保存，名称可用「重命名」修改。`);
-            if (!confirm(lines.join('\n'))) return;
-            downscaleImageSrcToDataUrl(dataUrl, 256, 'image/jpeg', 0.8)
-                .catch(() => '')
-                .then((thumbnail) => {
-                    postToParent({
-                        type: 'IMPORT_PARAMS_PRESET',
-                        preset: {
-                            name: presetName,
-                            positivePrefix: parsed.positive || '',
-                            negativePrefix: parsed.negative || '',
-                            params: parsed.params || {},
-                        },
-                        thumbnail,
-                    });
-                    report('已发送导入保存');
+            console.log('[NovelDraw] 图片导入读取完成:', Math.round(dataUrl.length / 1024) + 'KB');
+            updateStatus($('nd_params_status'), 'loading', `已读取 ${Math.round(dataUrl.length / 1024)}KB，解析中…`);
+            setTimeout(() => {
+                let parsed = null;
+                try {
+                    parsed = pngxParseFromDataUrl(dataUrl); // 只解码头部 256KB，绝不物化整图字节
+                } catch (err) {
+                    console.error('[NovelDraw] 图片参数解析异常:', err);
+                    updateStatus($('nd_params_status'), 'error', '读取图片参数失败：' + (err?.message || err));
+                    pngxNotify('读取图片参数失败：' + (err?.message || err));
+                    return;
+                }
+                if (!parsed) {
+                    updateStatus($('nd_params_status'), 'error', '未找到可导入的生成参数。');
+                    pngxNotify('未在这张图片里找到可导入的生成参数（可能是非 AI 原图，或经平台压缩后元数据已丢失）。');
+                    return;
+                }
+                updateStatus($('nd_params_status'), '', '参数解析完成，等待确认');
+                const modelLabels = {
+                    'nai-diffusion-5-full': 'NAI V5 Full',
+                    'nai-diffusion-5-full-medium': 'NAI V5 Full Medium',
+                    'nai-diffusion-5-curated': 'NAI V5 Curated',
+                    'nai-diffusion-4-5-full': 'NAI V4.5 Full',
+                    'nai-diffusion-4-5-curated': 'NAI V4.5 Curated',
+                    'nai-diffusion-4-full': 'NAI V4 Full',
+                    'nai-diffusion-3': 'NAI V3',
+                    'nai-diffusion-furry-3': 'Furry V3',
+                };
+                const p = parsed.params || {};
+                const cut = (s, n) => {
+                    const t = String(s || '').trim();
+                    return t ? (t.length > n ? t.slice(0, n) + '…' : t) : '（空）';
+                };
+                const lines = [
+                    `来源：${parsed.generator}`,
+                    `正面：${cut(parsed.positive, 160)}`,
+                    `负面：${cut(parsed.negative, 160)}`,
+                    `模型：${modelLabels[p.model] || p.model || '保留当前设置'}`,
+                    `尺寸：${p.width && p.height ? `${p.width}x${p.height}` : '保留当前设置'}　步数：${p.steps ?? '保留当前'}　CFG：${p.scale ?? '保留当前'}`,
+                    `采样器：${p.sampler || '保留当前'}　调度：${p.scheduler || '保留当前'}　种子：${p.seed ?? '随机'}`,
+                ];
+                if (parsed.warnings?.length) lines.push('', '注意：', ...parsed.warnings.map(w => `- ${w}`));
+                const presetName = `导入-${String(file.name || '图片').replace(/\.[^.]+$/, '').slice(0, 24)}`.trim();
+                lines.push('', `将创建新预设「${presetName}」，上传图降采样后作为预设缩略图；确认导入即保存，名称可用「重命名」修改。`);
+                pngxShowDialog(lines.join('\n'), {
+                    okText: '确认导入',
+                    cancelText: '取消',
+                    onOk: () => {
+                        downscaleImageSrcToDataUrl(dataUrl, 256, 'image/jpeg', 0.8)
+                            .catch(() => '')
+                            .then((thumbnail) => {
+                                postToParent({
+                                    type: 'IMPORT_PARAMS_PRESET',
+                                    preset: {
+                                        name: presetName,
+                                        positivePrefix: parsed.positive || '',
+                                        negativePrefix: parsed.negative || '',
+                                        params: parsed.params || {},
+                                    },
+                                    thumbnail,
+                                });
+                                console.log('[NovelDraw] 图片导入已发送保存');
+                            });
+                    },
                 });
+            }, 350);
         };
         // 时序关键：相册 File 是 security-scoped——先清 input.value 会让引用失效，
         // readAsDataURL 时原生崩；必须在启动读取之后才清（缩略图 handler 同款顺序）
