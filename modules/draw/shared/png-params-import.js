@@ -26,7 +26,7 @@ export function readPngTextChunks(arrayBuffer) {
         const type = decodeLatin1(bytes.subarray(offset + 4, offset + 8));
         const dataStart = offset + 8;
         if (dataStart + length + 4 > bytes.length) break;
-        if (type === 'IEND') break;
+        if (type === 'IEND') break; // 只扫 chunk 头（视图无拷贝），个别工具把文本块写在 IDAT 后
         if (type === 'tEXt' || type === 'iTXt') {
             const data = bytes.subarray(dataStart, dataStart + length);
             const nullIndex = data.indexOf(0);
@@ -246,10 +246,19 @@ export function parseImageGenParamsFromBuffer(arrayBuffer) {
     return parseImageGenParams(readPngTextChunks(arrayBuffer));
 }
 
-// 从 File/Blob 安全读取：元数据块只可能出现在 PNG 头部，截取前 2MB，
-// 避免把几十 MB 的原图整体读进内存（移动端 WKWebView 会因内存峰值闪退）
-export async function parseImageGenParamsFromFile(file) {
-    const HEAD_BYTES = 2 * 1024 * 1024;
-    const buffer = await file.slice(0, HEAD_BYTES).arrayBuffer();
-    return parseImageGenParamsFromBuffer(buffer);
+// 从 File/Blob 安全读取：走 FileReader（缩略图上传同路径已在 TT 验证稳定），
+// 不用 File.slice / Blob.arrayBuffer（iOS WKWebView 对相册文件调用会原生崩溃）
+export function parseImageGenParamsFromFile(file) {
+    return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+            try {
+                resolve(parseImageGenParamsFromBuffer(reader.result));
+            } catch {
+                resolve(null);
+            }
+        };
+        reader.onerror = () => resolve(null);
+        reader.readAsArrayBuffer(file);
+    });
 }

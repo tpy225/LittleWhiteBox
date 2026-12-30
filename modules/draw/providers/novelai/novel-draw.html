@@ -1420,7 +1420,7 @@ button.nd-vibe-badge:disabled { cursor: default; }
                         <button id="nd_params_cloud" class="btn btn-icon" title="云端预设" style="color:#d4a574;"><i class="fa-solid fa-cloud-arrow-down"></i></button>
                         <button id="nd_params_export" class="btn btn-icon" title="导出所有预设（智绘姬互通，含模型参数与 Vibe）"><i class="fa-solid fa-share-from-square"></i></button>
                         <label class="btn btn-icon" title="导入预设文件（自动恢复模型参数与 Vibe）" style="cursor:pointer;"><i class="fa-solid fa-file-import"></i><input type="file" id="nd_params_import" accept=".json" style="display:none;"></label>
-                        <label class="btn btn-icon" title="从图片导入参数（读取 AI 原图内嵌的生成参数，一键创建新预设）" style="cursor:pointer;"><i class="fa-solid fa-wand-magic-sparkles"></i><input type="file" id="nd_params_img_import" accept="image/png" style="display:none;"></label>
+                        <label class="btn btn-icon" title="从图片导入参数（读取 AI 原图内嵌的生成参数，一键创建新预设）" style="cursor:pointer;"><i class="fa-solid fa-wand-magic-sparkles"></i><input type="file" id="nd_params_img_import" accept="image/*" style="display:none;"></label>
                         <button id="nd_params_del" class="btn btn-danger btn-icon" title="删除"><i class="fa-solid fa-trash"></i></button>
                     </div>
                     <div id="nd_params_status" class="status-text inline-status"></div>
@@ -6112,7 +6112,7 @@ document.addEventListener('DOMContentLoaded', () => {
         let parsed = null;
         try {
             const { parseImageGenParamsFromFile } = await import('../../shared/png-params-import.js');
-            // 只读头部 2MB 解析元数据，避免整图入内存（TT 内整图读取会内存峰值闪退）
+            // FileReader 读图（缩略图上传同路径，TT 已验证稳定）；不用 slice/arrayBuffer 原生方法
             parsed = await parseImageGenParamsFromFile(file);
         } catch (err) {
             console.error('[NovelDraw] 从图片导入参数失败:', err);
