@@ -1,6 +1,7 @@
-// PNG 内嵌生成参数解析：读取 tEXt / iTXt / zTXt 文本块，识别 NovelAI 与 SD WebUI
+// PNG 内嵌生成参数解析：读取头部 tEXt / iTXt 文本块，识别 NovelAI 与 SD WebUI
 // 两种主流格式，输出参数预设可直接消费的字段（正面/负面固定串 + params）。
-// 纯函数模块，不依赖 DOM；解压用 DecompressionStream，环境不支持时静默跳过 zTXt。
+// 只解析不压缩的文本块（NAI/SD 均用 tEXt），不做整文件解压/大缓冲操作，
+// 避免移动端 WKWebView 记忆体峰值引发整个应用崩溃（见画廊缩略图闪退教训）。
 
 function decodeLatin1(bytes) {
     let out = '';
@@ -11,19 +12,8 @@ function decodeLatin1(bytes) {
     return out;
 }
 
-async function inflateZlib(data) {
-    if (typeof DecompressionStream !== 'function') return null;
-    try {
-        const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate'));
-        const buffer = await new Response(stream).arrayBuffer();
-        return decodeLatin1(new Uint8Array(buffer));
-    } catch {
-        return null;
-    }
-}
-
 // 返回 [{keyword, text}]；只认 PNG 签名，坏文件返回空数组
-export async function readPngTextChunks(arrayBuffer) {
+export function readPngTextChunks(arrayBuffer) {
     const bytes = new Uint8Array(arrayBuffer);
     if (bytes.length < 16) return [];
     // PNG 签名 89 50 4E 47 0D 0A 1A 0A
@@ -37,7 +27,7 @@ export async function readPngTextChunks(arrayBuffer) {
         const dataStart = offset + 8;
         if (dataStart + length + 4 > bytes.length) break;
         if (type === 'IEND') break;
-        if (type === 'tEXt' || type === 'iTXt' || type === 'zTXt') {
+        if (type === 'tEXt' || type === 'iTXt') {
             const data = bytes.subarray(dataStart, dataStart + length);
             const nullIndex = data.indexOf(0);
             if (nullIndex > 0) {
@@ -45,26 +35,17 @@ export async function readPngTextChunks(arrayBuffer) {
                 let text = null;
                 if (type === 'tEXt') {
                     text = decodeLatin1(data.subarray(nullIndex + 1));
-                } else if (type === 'zTXt') {
-                    // zTXt: keyword\0 compression_method(1B) 压缩数据
-                    if (data[nullIndex + 1] === 0) {
-                        text = await inflateZlib(data.subarray(nullIndex + 2));
-                    }
                 } else {
                     // iTXt: keyword\0 compression_flag compression_method language\0 translated\0 text
+                    // 只取未压缩（flag=0）的 UTF-8 正文；压缩块跳过，不引入解压依赖
                     const flag = data[nullIndex + 1];
-                    let cursor = nullIndex + 3;
                     const nextNull = (from) => data.indexOf(0, from);
-                    const langEnd = nextNull(cursor);
-                    if (langEnd >= 0) {
+                    const langEnd = nextNull(nullIndex + 3);
+                    if (flag === 0 && langEnd >= 0) {
                         const transEnd = nextNull(langEnd + 1);
                         if (transEnd >= 0) {
                             const body = data.subarray(transEnd + 1);
-                            if (flag === 1) {
-                                text = await inflateZlib(body);
-                            } else {
-                                try { text = new TextDecoder('utf-8').decode(body); } catch { text = decodeLatin1(body); }
-                            }
+                            try { text = new TextDecoder('utf-8').decode(body); } catch { text = decodeLatin1(body); }
                         }
                     }
                 }
@@ -261,6 +242,14 @@ export function parseImageGenParams(entries) {
     return null;
 }
 
-export async function parseImageGenParamsFromBuffer(arrayBuffer) {
-    return parseImageGenParams(await readPngTextChunks(arrayBuffer));
+export function parseImageGenParamsFromBuffer(arrayBuffer) {
+    return parseImageGenParams(readPngTextChunks(arrayBuffer));
+}
+
+// 从 File/Blob 安全读取：元数据块只可能出现在 PNG 头部，截取前 2MB，
+// 避免把几十 MB 的原图整体读进内存（移动端 WKWebView 会因内存峰值闪退）
+export async function parseImageGenParamsFromFile(file) {
+    const HEAD_BYTES = 2 * 1024 * 1024;
+    const buffer = await file.slice(0, HEAD_BYTES).arrayBuffer();
+    return parseImageGenParamsFromBuffer(buffer);
 }

@@ -6111,8 +6111,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!file) return;
         let parsed = null;
         try {
-            const { parseImageGenParamsFromBuffer } = await import('../../shared/png-params-import.js');
-            parsed = await parseImageGenParamsFromBuffer(await file.arrayBuffer());
+            const { parseImageGenParamsFromFile } = await import('../../shared/png-params-import.js');
+            // 只读头部 2MB 解析元数据，避免整图入内存（TT 内整图读取会内存峰值闪退）
+            parsed = await parseImageGenParamsFromFile(file);
         } catch (err) {
             console.error('[NovelDraw] 从图片导入参数失败:', err);
             alert('读取图片参数失败：' + (err?.message || err));
