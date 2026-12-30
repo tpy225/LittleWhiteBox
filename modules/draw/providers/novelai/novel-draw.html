@@ -6118,33 +6118,44 @@ document.addEventListener('DOMContentLoaded', () => {
     // 时序关键：相册文件的 File 必须在 change 回调里同步启动读取（缩略图同款 readAsDataURL），
     // 先 await / 清空 input 再读会在 TT 的 iOS 相册路径原生崩溃；文件 App 路径不受影响。
     // 读取完成后所有操作都基于 dataURL，不再二次触碰 file 对象
-    $('nd_params_img_import')?.addEventListener('change', async (e) => {
+    $('nd_params_img_import')?.addEventListener('change', (e) => {
+        // 轻量插桩：每个关键步骤经宿主页 toastr 可见，崩前最后一条数字即崩溃点
+        const report = (tag, extra) => {
+            const text = `[图片导入诊断] ${tag}${extra ? ' ' + extra : ''}`;
+            console.log('[NovelDraw]', text);
+            try { (window.parent.toastr || window.parent.parent.toastr)?.info?.(text, '小白X'); } catch {}
+        };
+        report('1 进入回调');
         const file = e.target.files?.[0];
         if (!file) return;
-        const dataUrl = await new Promise((resolve) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result || ''));
-            reader.onerror = () => resolve('');
-            reader.readAsDataURL(file);
-        });
-        e.target.value = '';
-        if (!dataUrl) {
-            alert('读取图片失败，请重试。');
-            return;
-        }
-        let parsed = null;
-        try {
-            const { parseImageGenParamsFromDataUrl } = await import('../../shared/png-params-import.js');
-            parsed = parseImageGenParamsFromDataUrl(dataUrl);
-        } catch (err) {
-            console.error('[NovelDraw] 从图片导入参数失败:', err);
-            alert('读取图片参数失败：' + (err?.message || err));
-            return;
-        }
-        if (!parsed) {
-            alert('未在这张图片里找到可导入的生成参数（可能是非 AI 原图，或经平台压缩后元数据已丢失）。');
-            return;
-        }
+        report('2 即将读取', `${file.name} ${(file.size / 1048576).toFixed(1)}MB ${file.type || '(无type)'}`);
+        const reader = new FileReader();
+        reader.onload = async () => {
+            report('3 读取完成', `dataURL ${Math.round(String(reader.result || '').length / 1024)}KB`);
+            const dataUrl = String(reader.result || '');
+            e.target.value = '';
+            let parsed = null;
+            try {
+                const mod = await import('../../shared/png-params-import-v2.js');
+                report('4 模块导入完成', Object.keys(mod).join(','));
+                try {
+                    parsed = mod.parseImageGenParamsFromDataUrl(dataUrl);
+                } catch (decodeErr) {
+                    report('5 解码/解析异常', String(decodeErr?.message || decodeErr));
+                    alert('读取图片参数失败：' + (decodeErr?.message || decodeErr));
+                    return;
+                }
+                report('6 解析完成', parsed ? parsed.generator : '未识别参数');
+            } catch (err) {
+                report('4.5 导入模块异常', String(err?.message || err));
+                console.error('[NovelDraw] 从图片导入参数失败:', err);
+                alert('读取图片参数失败：' + (err?.message || err));
+                return;
+            }
+            if (!parsed) {
+                alert('未在这张图片里找到可导入的生成参数（可能是非 AI 原图，或经平台压缩后元数据已丢失）。');
+                return;
+            }
         const modelLabels = {
             'nai-diffusion-5-full': 'NAI V5 Full',
             'nai-diffusion-5-full-medium': 'NAI V5 Full Medium',
@@ -6187,6 +6198,11 @@ document.addEventListener('DOMContentLoaded', () => {
             },
             thumbnail,
         });
+        report('7 已发送导入保存');
+        };
+        reader.onerror = () => report('2.5 读图失败');
+        // change 回调内同步启动读取（vibe/缩略图同款时序）
+        reader.readAsDataURL(file);
     });
 
     // ═══════════════════════════════════════════════════════════════════════
