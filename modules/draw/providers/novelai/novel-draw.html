@@ -4531,9 +4531,9 @@ function saveVibeLibrary() {
     postToParent({ type: 'SAVE_VIBE_LIBRARY', vibeLibrary: state.vibeLibrary });
 }
 
-function downscaleFileToDataUrl(file, maxDim, mime, quality) {
+// 按 dataURL/objectURL 等图片 src 缩放到指定最大边长的 dataURL
+function downscaleImageSrcToDataUrl(src, maxDim, mime, quality) {
     return new Promise((resolve, reject) => {
-        const url = URL.createObjectURL(file);
         const img = new Image();
         img.onload = () => {
             try {
@@ -4544,18 +4544,28 @@ function downscaleFileToDataUrl(file, maxDim, mime, quality) {
                 canvas.width = w;
                 canvas.height = h;
                 canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-                URL.revokeObjectURL(url);
                 resolve(canvas.toDataURL(mime, quality));
             } catch (e) {
-                URL.revokeObjectURL(url);
                 reject(e);
             }
         };
-        img.onerror = () => {
-            URL.revokeObjectURL(url);
-            reject(new Error('图片读取失败'));
-        };
-        img.src = url;
+        img.onerror = () => reject(new Error('图片读取失败'));
+        img.src = src;
+    });
+}
+
+function downscaleFileToDataUrl(file, maxDim, mime, quality) {
+    return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        downscaleImageSrcToDataUrl(url, maxDim, mime, quality)
+            .then((dataUrl) => {
+                URL.revokeObjectURL(url);
+                resolve(dataUrl);
+            })
+            .catch((e) => {
+                URL.revokeObjectURL(url);
+                reject(e);
+            });
     });
 }
 
@@ -6105,15 +6115,27 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // 从图片导入：解析 AI 原图内嵌的生成参数（NovelAI / SD WebUI），确认后一键创建新参数预设
+    // 时序关键：相册文件的 File 必须在 change 回调里同步启动读取（缩略图同款 readAsDataURL），
+    // 先 await / 清空 input 再读会在 TT 的 iOS 相册路径原生崩溃；文件 App 路径不受影响。
+    // 读取完成后所有操作都基于 dataURL，不再二次触碰 file 对象
     $('nd_params_img_import')?.addEventListener('change', async (e) => {
         const file = e.target.files?.[0];
-        e.target.value = '';
         if (!file) return;
+        const dataUrl = await new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => resolve('');
+            reader.readAsDataURL(file);
+        });
+        e.target.value = '';
+        if (!dataUrl) {
+            alert('读取图片失败，请重试。');
+            return;
+        }
         let parsed = null;
         try {
-            const { parseImageGenParamsFromFile } = await import('../../shared/png-params-import.js');
-            // readAsDataURL 读图（iOS 相册文件 readAsArrayBuffer 会原生崩溃，缩略图同路径稳定）
-            parsed = await parseImageGenParamsFromFile(file);
+            const { parseImageGenParamsFromDataUrl } = await import('../../shared/png-params-import.js');
+            parsed = parseImageGenParamsFromDataUrl(dataUrl);
         } catch (err) {
             console.error('[NovelDraw] 从图片导入参数失败:', err);
             alert('读取图片参数失败：' + (err?.message || err));
@@ -6152,7 +6174,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!confirm(lines.join('\n'))) return;
         let thumbnail = '';
         try {
-            thumbnail = await downscaleFileToDataUrl(file, 256, 'image/jpeg', 0.8);
+            // 从已读出的 dataURL 缩放，避免再次读取 file（相册文件二次读取有崩溃风险）
+            thumbnail = await downscaleImageSrcToDataUrl(dataUrl, 256, 'image/jpeg', 0.8);
         } catch {}
         postToParent({
             type: 'IMPORT_PARAMS_PRESET',

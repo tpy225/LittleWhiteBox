@@ -246,25 +246,13 @@ export function parseImageGenParamsFromBuffer(arrayBuffer) {
     return parseImageGenParams(readPngTextChunks(arrayBuffer));
 }
 
-// 从 File/Blob 安全读取：必须走 readAsDataURL——iOS WKWebView 里相册来源的 File
-// 调 readAsArrayBuffer 会原生崩溃（文件 App 沙盒路径不受影响），readAsDataURL
-// 是缩略图上传的既有稳定路径；拿到 base64 后再解码为字节解析。
-export function parseImageGenParamsFromFile(file) {
-    return new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => {
-            try {
-                const result = String(reader.result || '');
-                const base64 = result.includes(',') ? result.slice(result.indexOf(',') + 1) : result;
-                const binary = atob(base64);
-                const bytes = new Uint8Array(binary.length);
-                for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-                resolve(parseImageGenParamsFromBuffer(bytes.buffer));
-            } catch {
-                resolve(null);
-            }
-        };
-        reader.onerror = () => resolve(null);
-        reader.readAsDataURL(file);
-    });
+// 从 readAsDataURL 的结果解析：浏览器端把 base64 还原为字节后走同一解析入口。
+// 调用方必须在 change 回调里同步启动 FileReader（详见 novel-draw.html 的时序注释）。
+export function parseImageGenParamsFromDataUrl(dataUrl) {
+    const raw = String(dataUrl || '');
+    const base64 = raw.includes(',') ? raw.slice(raw.indexOf(',') + 1) : raw;
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return parseImageGenParamsFromBuffer(bytes.buffer);
 }
