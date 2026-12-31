@@ -6379,6 +6379,123 @@ document.addEventListener('DOMContentLoaded', () => {
         return pngxParseFromBuffer(bytes.buffer);
     }
 
+    // ═══ alpha 通道像素隐写（NovelAI stealth_pngcomp / A1111 stealth pnginfo）═══
+    // NAI 开「隐藏元数据」导出时不写任何 tEXt 文本块，参数藏在 RGBA alpha 最低位：
+    // 列优先（alpha.T）取 LSB → magic「stealth_pngcomp」→ 32 位大端比特长度 → gzip JSON
+    //（官方 novelai-image-metadata/nai_sig.py 同款算法）。A1111 系扩展为行优先、
+    // 明文或压缩。canvas getImageData 与缩略图同款 API，TT iOS 安全。
+    function pngxStealthLoadImage(dataUrl) {
+        return new Promise((resolve, reject) => {
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = () => reject(new Error('图片解码失败'));
+            img.src = dataUrl;
+        });
+    }
+
+    // 返回 alpha LSB 位读取器；columnMajor=true 按列优先（NAI 官方序），false 按行优先
+    function pngxStealthReader(img, columnMajor) {
+        const w = img.naturalWidth || img.width || 0;
+        const h = img.naturalHeight || img.height || 0;
+        if (!w || !h || w * h < 256) return null;
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return null;
+        ctx.drawImage(img, 0, 0);
+        let data;
+        try { data = ctx.getImageData(0, 0, w, h).data; } catch { return null; }
+        const totalBits = w * h;
+        let cursor = 0;
+        const readBits = (count) => {
+            let v = 0;
+            for (let k = 0; k < count; k++) {
+                const i = cursor++;
+                let bit;
+                if (columnMajor) {
+                    const x = Math.floor(i / h);
+                    const y = i % h;
+                    bit = data[(y * w + x) * 4 + 3] & 1;
+                } else {
+                    bit = data[i * 4 + 3] & 1;
+                }
+                v = (v << 1) | bit;
+            }
+            return v >>> 0;
+        };
+        const readBytes = (count) => {
+            const out = new Uint8Array(count);
+            for (let i = 0; i < count; i++) out[i] = readBits(8);
+            return out;
+        };
+        return { readBits, readBytes, remaining: () => totalBits - cursor };
+    }
+
+    async function pngxStealthGunzipText(bytes) {
+        if (typeof DecompressionStream !== 'function') throw new Error('当前环境不支持 gzip 解压（DecompressionStream）');
+        const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+        const buf = await new Response(stream).arrayBuffer();
+        return new TextDecoder('utf-8').decode(buf);
+    }
+
+    // stealth JSON → 与文本块解析同构的结果（复用 pngxParseNovelAi / SD 映射）
+    function pngxParseStealthObject(obj) {
+        const software = pngxText(obj.Software) || pngxText(obj.software);
+        if (software && software.toLowerCase() === 'novelai') {
+            const entries = Object.keys(obj).map((k) => ({
+                keyword: k,
+                text: typeof obj[k] === 'string' ? obj[k] : JSON.stringify(obj[k]),
+            }));
+            return pngxParseNovelAi(entries);
+        }
+        if (pngxText(obj.prompt)) {
+            const params = {};
+            const steps = pngxNumber(obj.steps);
+            if (steps) params.steps = Math.round(Math.max(1, Math.min(50, steps)));
+            const scale = pngxNumber(obj.scale ?? obj.cfg_scale ?? obj.cfgScale ?? obj.guidance);
+            if (scale != null) params.scale = scale;
+            if (pngxNumber(obj.width) > 0) params.width = Math.round(pngxNumber(obj.width));
+            if (pngxNumber(obj.height) > 0) params.height = Math.round(pngxNumber(obj.height));
+            const negative = pngxText(obj.negative_prompt) ?? pngxText(obj.uc) ?? '';
+            const positive = pngxText(obj.prompt);
+            if (!positive && !negative && !Object.keys(params).length) return null;
+            return { positive, negative, params, warnings: [], generator: 'SD（像素隐写）' };
+        }
+        return null;
+    }
+
+    async function pngxParseStealthFromDataUrl(dataUrl) {
+        let img;
+        try { img = await pngxStealthLoadImage(dataUrl); } catch { return null; }
+        for (const columnMajor of [true, false]) {
+            const reader = pngxStealthReader(img, columnMajor);
+            if (!reader) continue;
+            let magic = '';
+            try { magic = pngxDecodeLatin1(reader.readBytes(15)); } catch { continue; }
+            if (magic !== 'stealth_pngcomp' && magic !== 'stealth_pnginfo') continue;
+            const bitLen = reader.readBits(32);
+            if (!bitLen || bitLen % 8 !== 0 || bitLen > 8 * 1048576 || reader.remaining() < bitLen) continue;
+            const payload = reader.readBytes(bitLen / 8);
+            let text = '';
+            if (magic === 'stealth_pngcomp') {
+                // NAI 官方为 gzip；个别工具同名魔法但不压缩，gzip 失败退回明文
+                try { text = await pngxStealthGunzipText(payload); } catch { text = new TextDecoder('utf-8').decode(payload); }
+            } else {
+                text = new TextDecoder('utf-8').decode(payload);
+            }
+            const obj = pngxJsonOrText(text);
+            if (obj) {
+                const parsed = pngxParseStealthObject(obj);
+                if (parsed) return parsed;
+                continue;
+            }
+            const sd = pngxParseSd(text); // stealth_pnginfo 明文兼容 SD parameters 串
+            if (sd) return sd;
+        }
+        return null;
+    }
+
     // 从图片导入：解析 AI 原图内嵌的生成参数（NovelAI / SD WebUI），确认后一键创建新参数预设
     // ═══ 相册路径要点 ═══
     // 1) hidden 直挂 input + JS click() 触发（缩略图/Vibe 同款），不要用 <label> 包 input。
@@ -6445,10 +6562,12 @@ document.addEventListener('DOMContentLoaded', () => {
             const dataUrl = String(reader.result || '');
             console.log('[NovelDraw] 图片导入读取完成:', Math.round(dataUrl.length / 1024) + 'KB');
             updateStatus($('nd_params_status'), 'loading', `已读取 ${Math.round(dataUrl.length / 1024)}KB，解析中…`);
-            setTimeout(() => {
+            setTimeout(async () => {
                 let parsed = null;
                 try {
                     parsed = pngxParseFromDataUrl(dataUrl); // 只解码头部 256KB，绝不物化整图字节
+                    // 文本块解析不出（如 NAI 开「隐藏元数据」导出）→ 尝试 alpha 像素隐写
+                    if (!parsed) parsed = await pngxParseStealthFromDataUrl(dataUrl);
                 } catch (err) {
                     console.error('[NovelDraw] 图片参数解析异常:', err);
                     updateStatus($('nd_params_status'), 'error', '读取图片参数失败：' + (err?.message || err));
